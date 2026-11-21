@@ -20,6 +20,17 @@ Requires Node.js 22.5 or later. Copy `.env.example` to `.env`, set the secrets a
 
 In Stripe test mode, enable PromptPay and register `https://YOUR_DOMAIN/webhooks/stripe` for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, and `checkout.session.expired`. Store the generated signing secret as `STRIPE_WEBHOOK_SECRET`.
 
+### Run the central service with Docker Compose on Windows
+
+The central service can run in Docker Desktop with its SQLite database stored in a named Docker volume. The host port is bound to `127.0.0.1` so it is not directly exposed to the venue network; a local HTTPS tunnel or reverse proxy can forward to `http://127.0.0.1:8080`.
+
+1. Copy `.env.example` to `.env` and set the Stripe secrets, a strong `ADMIN_TOKEN`, and the public HTTPS `PUBLIC_BASE_URL`.
+2. From the repository folder, run `docker compose up -d --build`.
+3. Check `docker compose ps` and open `http://127.0.0.1:8080/health` on the Windows machine.
+4. View logs with `docker compose logs -f payments` and stop the service with `docker compose down`.
+
+The LumaBooth bridge should run as a native Windows process on each booth PC, not in the central-service container, so its `127.0.0.1` LumaBooth API URL reaches the LumaBooth application on that same PC. Keep `.env` on the server machine only and never commit it.
+
 The dashboard can register booths and offers. It displays a newly created booth token once; store it in that machine's local bridge configuration. Do not send the token to the kiosk page.
 
 ## Run a Windows booth bridge
