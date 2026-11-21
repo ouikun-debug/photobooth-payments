@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Photo Booth — Dashboard</title>
+  <style>
+    :root{font-family:Inter,"Noto Sans Thai",system-ui,sans-serif;color:#17212b;background:#f4f6f8;font-synthesis:none}
+    *{box-sizing:border-box}body{margin:0}header{background:#10252a;color:#fff;padding:22px max(22px,calc((100vw - 1220px)/2));display:flex;align-items:center;justify-content:space-between;gap:18px}
+    h1{font-size:21px;margin:0}header p{margin:3px 0 0;color:#b9c9c9;font-size:13px}.wrap{max-width:1220px;margin:26px auto;padding:0 22px}
+    .toolbar,.panel,.card{background:white;border:1px solid #e1e7e9;border-radius:12px}.toolbar{padding:16px;display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin-bottom:18px}
+    label{font-size:12px;color:#536166;display:grid;gap:5px}input,select,button{font:inherit;border:1px solid #cbd5d8;border-radius:8px;padding:9px 11px;background:white;color:#17212b}button{cursor:pointer;background:#006c67;border-color:#006c67;color:white;font-weight:650}button.secondary{background:white;color:#006c67}button:hover{filter:brightness(.96)}
+    .cards{display:grid;grid-template-columns:repeat(5,minmax(140px,1fr));gap:12px;margin-bottom:18px}.card{padding:17px}.card span{display:block;color:#68777c;font-size:12px}.card strong{display:block;font-size:23px;margin-top:9px;font-variant-numeric:tabular-nums}
+    .grid{display:grid;grid-template-columns:1fr 1.6fr;gap:16px}.panel{padding:18px;overflow:auto}.panel h2{font-size:16px;margin:0 0 14px}.panel-head{display:flex;justify-content:space-between;align-items:center;gap:10px}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}th,td{text-align:left;padding:10px 9px;border-bottom:1px solid #edf0f1}th{color:#617075;font-weight:600}td.amount{text-align:right;font-variant-numeric:tabular-nums}.status{border-radius:99px;background:#edf5f3;padding:4px 8px;font-size:11px}.status.failed,.status.expired,.status.start_failed{background:#fff0ee;color:#a23d30}.muted{color:#768489}.stack{display:grid;gap:16px}.form-row{display:flex;gap:7px;align-items:center;margin-top:10px}.form-row input,.form-row select{min-width:0;width:100%}.message{font-size:12px;color:#52656b;min-height:16px;margin-top:8px}.auth{max-width:450px;margin:9vh auto;background:white;border:1px solid #e1e7e9;border-radius:14px;padding:24px}.auth h2{margin-top:0}.auth .row{display:flex;gap:8px}.auth input{flex:1;min-width:0}.hide{display:none!important}
+    @media(max-width:950px){.cards{grid-template-columns:repeat(2,1fr)}.grid{grid-template-columns:1fr}}@media(max-width:500px){.cards{grid-template-columns:1fr 1fr}.card strong{font-size:19px}.wrap{padding:0 12px}.toolbar>*{flex:1}}
+  </style>
+</head>
+<body>
+  <header><div><h1>Photo Booth Dashboard</h1><p>รายได้และสถานะระบบทุกเครื่อง</p></div><button id="logout" class="secondary hide">ออกจากระบบ</button></header>
+  <section id="auth" class="auth"><h2>เข้าสู่ dashboard</h2><p class="muted">กรอก Admin token ของระบบ</p><div class="row"><input id="token" type="password" placeholder="Admin token" autocomplete="current-password"><button id="login">เข้าใช้งาน</button></div><div id="authMsg" class="message"></div></section>
+  <main id="main" class="wrap hide">
+    <section class="toolbar">
+      <label>ตั้งแต่<input id="from" type="date"></label><label>ถึง<input id="to" type="date"></label>
+      <label>เครื่อง<select id="boothFilter"><option value="">ทุกเครื่อง</option></select></label>
+      <button id="refresh">อัปเดตข้อมูล</button><span id="updated" class="muted"></span>
+    </section>
+    <section class="cards">
+      <div class="card"><span>ยอดขายรวมที่จ่ายแล้ว</span><strong id="gross">฿0</strong></div>
+      <div class="card"><span>รายการชำระสำเร็จ</span><strong id="paid">0</strong></div>
+      <div class="card"><span>เซสชันที่จบ</span><strong id="sessions">0</strong></div>
+      <div class="card"><span>รอชำระ</span><strong id="pending">0</strong></div>
+      <div class="card"><span>ไม่สำเร็จ/หมดอายุ</span><strong id="failed">0</strong></div>
+    </section>
+    <section class="grid">
+      <div class="stack">
+        <section class="panel"><div class="panel-head"><h2>เครื่องบูธ</h2><span id="boothCount" class="muted"></span></div><div style="overflow:auto"><table><thead><tr><th>เครื่อง</th><th>สถานะ</th><th>ยอดขาย</th><th>จ่ายแล้ว</th><th>เซสชัน</th></tr></thead><tbody id="booths"></tbody></table></div></section>
+        <section class="panel"><h2>เพิ่มเครื่อง</h2><div class="form-row"><input id="newBoothId" placeholder="รหัส เช่น booth-05"><input id="newBoothName" placeholder="ชื่อที่แสดง"></div><div class="form-row"><button id="addBooth">ลงทะเบียนเครื่อง</button></div><div id="boothMsg" class="message"></div></section>
+        <section class="panel"><h2>เพิ่มแพ็กเกจ</h2><div class="form-row"><input id="offerId" placeholder="รหัสแพ็กเกจ"><input id="offerLabel" placeholder="ชื่อแพ็กเกจ"></div><div class="form-row"><input id="offerAmount" type="number" min="10" step="1" placeholder="ราคา บาท"><select id="offerMode"><option value="print">Print</option><option value="gif">GIF</option><option value="boomerang">Boomerang</option><option value="video">Video</option></select></div><div class="form-row"><button id="addOffer">เพิ่มแพ็กเกจ</button></div><div id="offerMsg" class="message"></div></section>
+      </div>
+      <section class="panel"><h2>รายการล่าสุด</h2><div style="overflow:auto"><table><thead><tr><th>เวลา</th><th>เครื่อง</th><th>แพ็กเกจ</th><th>ยอด</th><th>ชำระ</th><th>เซสชัน</th></tr></thead><tbody id="orders"></tbody></table></div><p class="muted">แสดง 100 รายการล่าสุดตามตัวกรอง</p></section>
+    </section>
+  </main>
+<script>
+  const $ = id => document.getElementById(id);
+  let token = sessionStorage.getItem('adminToken') || '';
+  const baht = amount => new Intl.NumberFormat('th-TH',{style:'currency',currency:'THB',maximumFractionDigits:2}).format((amount||0)/100);
+  const when = value => value ? new Intl.DateTimeFormat('th-TH',{dateStyle:'short',timeStyle:'short'}).format(new Date(value)) : '—';
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  async function api(url, options={}) {
+    const response = await fetch(url,{...options,headers:{'Content-Type':'application/json','Authorization':`Bearer ${token}`,...options.headers}});
+    const data = await response.json().catch(()=>({})); if(!response.ok) throw Error(data.error||`HTTP ${response.status}`); return data;
+  }
+  function showApp(){ $('auth').classList.add('hide');$('main').classList.remove('hide');$('logout').classList.remove('hide'); }
+  async function load(){
+    const params=new URLSearchParams(); if($('from').value)params.set('from',new Date($('from').value+'T00:00:00').toISOString());if($('to').value)params.set('to',new Date($('to').value+'T23:59:59').toISOString());if($('boothFilter').value)params.set('boothId',$('boothFilter').value);
+    const data=await api('/api/admin/overview?'+params.toString());
+    $('gross').textContent=baht(data.totals.gross_satang);$('paid').textContent=data.totals.paid_orders||0;$('sessions').textContent=data.totals.completed_sessions||0;$('pending').textContent=data.totals.pending_orders||0;$('failed').textContent=data.totals.failed_orders||0;
+    $('boothCount').textContent=`${data.booths.length} เครื่องที่ลงทะเบียน`;
+    $('booths').innerHTML=data.booths.map(b=>{const online=b.last_seen_at&&Date.now()-new Date(b.last_seen_at).getTime()<90000;return `<tr><td><b>${esc(b.name)}</b><br><small class="muted">${esc(b.id)}</small></td><td><span class="status">${!b.enabled?'ปิดใช้งาน':online?'ออนไลน์':'ออฟไลน์'}</span></td><td class="amount">${baht(b.gross_satang)}</td><td>${b.paid_orders||0}</td><td>${b.completed_sessions||0}</td></tr>`}).join('')||'<tr><td colspan="5" class="muted">ยังไม่มีเครื่อง</td></tr>';
+    $('orders').innerHTML=data.recent.map(o=>`<tr><td>${when(o.created_at)}</td><td>${esc(o.booth_name)}</td><td>${esc(o.offer_label)}</td><td class="amount">${baht(o.amount)}</td><td><span class="status ${esc(o.payment_status)}">${esc(o.payment_status)}</span></td><td><span class="status ${esc(o.fulfillment_status)}">${esc(o.fulfillment_status)}</span>${o.error?`<br><small class="muted">${esc(o.error)}</small>`:''}</td></tr>`).join('')||'<tr><td colspan="6" class="muted">ไม่มีรายการในช่วงเวลานี้</td></tr>';
+    $('updated').textContent='อัปเดต '+when(new Date().toISOString());
+  }
+  async function loadBooths(){const booths=await api('/api/admin/booths');const selected=$('boothFilter').value;$('boothFilter').innerHTML='<option value="">ทุกเครื่อง</option>'+booths.map(b=>`<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('');$('boothFilter').value=selected;}
+  $('login').onclick=async()=>{token=$('token').value.trim();try{await api('/api/admin/booths');sessionStorage.setItem('adminToken',token);showApp();await loadBooths();await load();}catch(e){$('authMsg').textContent='เข้าไม่ได้: '+e.message;}};
+  $('token').onkeydown=e=>{if(e.key==='Enter')$('login').click()};$('refresh').onclick=()=>load().catch(e=>alert(e.message));$('boothFilter').onchange=()=>load().catch(e=>alert(e.message));
+  $('logout').onclick=()=>{sessionStorage.removeItem('adminToken');location.reload()};
+  $('addBooth').onclick=async()=>{const msg=$('boothMsg');try{const result=await api('/api/admin/booths',{method:'POST',body:JSON.stringify({id:$('newBoothId').value.trim(),name:$('newBoothName').value.trim()})});msg.innerHTML=`เครื่อง ${esc(result.id)} ลงทะเบียนแล้ว<br><b>บันทึก device token นี้ตอนนี้</b> — ระบบจะแสดงเพียงครั้งเดียว<br><code>${esc(result.deviceToken)}</code>`;await loadBooths();await load();}catch(e){msg.textContent='เพิ่มเครื่องไม่สำเร็จ: '+e.message;}};
+  $('addOffer').onclick=async()=>{const msg=$('offerMsg');try{await api('/api/admin/offers',{method:'POST',body:JSON.stringify({id:$('offerId').value.trim(),label:$('offerLabel').value.trim(),amount:Math.round(Number($('offerAmount').value)*100),mode:$('offerMode').value})});msg.textContent='เพิ่มแพ็กเกจแล้ว';await load();}catch(e){msg.textContent='เพิ่มแพ็กเกจไม่สำเร็จ: '+e.message;}};
+  $('from').value=new Date(Date.now()-6*86400000).toISOString().slice(0,10);$('to').value=new Date().toISOString().slice(0,10);
+  if(token){$('token').value=token;$('login').click();}
+</script>
+</body></html>

@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+!.env.agent.example
+node_modules/
+data/
+logs/
+*.db
+*.sqlite*
+dist/

@@ -1,0 +1,16 @@
+{
+  "name": "photobooth-payments",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.5" },
+  "scripts": {
+    "start": "node --env-file=.env src/server.mjs",
+    "start:agent": "node --env-file=.env.agent src/agent.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.2.0",
+    "express": "^5.1.0",
+    "stripe": "^18.4.0"
+  }
+}
