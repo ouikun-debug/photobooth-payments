@@ -17,7 +17,7 @@ function decodeDataUrl(dataUrl) {
 }
 
 export function createPrinter({
-  defaultPrinterName = process.env.PRINTER_NAME || '',
+  defaultPrinterName = process.env.PRINTER_NAME || process.env.WINDOWS_PRINTER_NAME || '',
   dryRun = process.env.PRINT_DRY_RUN === 'true',
 } = {}) {
   function isConfigured() {
@@ -53,7 +53,9 @@ export function createPrinter({
           '$img = [System.Drawing.Image]::FromFile($env:PB_PRINT_FILE);',
           '$doc = New-Object System.Drawing.Printing.PrintDocument;',
           'if ($env:PB_PRINTER_NAME) { $doc.PrinterSettings.PrinterName = $env:PB_PRINTER_NAME }',
+          'if (-not $doc.PrinterSettings.IsValid) { throw ("Invalid or unavailable printer: " + $doc.PrinterSettings.PrinterName) }',
           '$doc.PrinterSettings.Copies = [int16]$env:PB_PRINT_COPIES;',
+          '$doc.DefaultPageSettings.Landscape = ($img.Width -gt $img.Height);',
           '$doc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0,0,0,0);',
           '$doc.add_PrintPage({ param($s,$e) $e.Graphics.DrawImage($img, $e.PageBounds); $e.HasMorePages = $false });',
           '$doc.Print();',

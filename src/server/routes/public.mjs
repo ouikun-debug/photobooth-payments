@@ -1,9 +1,32 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { mergeBoothConfig } from '../defaults.mjs';
 import { getGlobalBoothConfig, nowIso } from '../db.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '../../..');
+
+function readServerBuildInfo() {
+  for (const candidate of [path.join(repoRoot, 'version.json'), path.join(repoRoot, 'package.json')]) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+        return {
+          version: String(parsed.version || '1.0.0'),
+          commit: typeof parsed.commit === 'string' ? parsed.commit : null,
+        };
+      }
+    } catch {
+      // ignore malformed json
+    }
+  }
+  return { version: '1.0.0', commit: null };
+}
+
+const serverBuildInfo = readServerBuildInfo();
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -152,7 +175,13 @@ export function createPublicRouter({ db, mediaStore, mailer, publicLimiter, publ
   router.get('/health', (_req, res) => {
     try {
       db.prepare('SELECT 1 AS ok').get();
-      return res.json({ ok: true, db: 'ok', at: nowIso() });
+      return res.json({
+        ok: true,
+        db: 'ok',
+        version: serverBuildInfo.version,
+        commit: serverBuildInfo.commit,
+        at: nowIso(),
+      });
     } catch {
       return res.status(503).json({ ok: false, db: 'unavailable', at: nowIso() });
     }

@@ -1,12 +1,13 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { BarChart3, Image, LogOut, Monitor, Ticket } from 'lucide-react';
+import { BarChart3, Download, Image, LogOut, Monitor, Ticket } from 'lucide-react';
 import { adminApi } from './api';
 import { OverviewTab } from './components/OverviewTab';
 import { BoothsBrandingTab } from './components/BoothsBrandingTab';
 import { FramesTab } from './components/FramesTab';
 import { VouchersTicketsTab } from './components/VouchersTicketsTab';
+import { ReleasesTab } from './components/ReleasesTab';
 
-type TabKey = 'overview' | 'booths' | 'frames' | 'vouchers';
+type TabKey = 'overview' | 'booths' | 'frames' | 'vouchers' | 'releases';
 
 export default function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
@@ -119,6 +120,13 @@ export default function App() {
         >
           <Ticket size={15} /> คูปอง &amp; บัตรคิว QR
         </button>
+        <button
+          type="button"
+          className={`tab ${tab === 'releases' ? 'active' : ''}`}
+          onClick={() => setTab('releases')}
+        >
+          <Download size={15} /> อัปเดต &amp; ตัวติดตั้ง Windows
+        </button>
       </nav>
 
       <main className="container">
@@ -126,6 +134,7 @@ export default function App() {
         {tab === 'booths' && <BoothsBrandingTab />}
         {tab === 'frames' && <FramesTab />}
         {tab === 'vouchers' && <VouchersTicketsTab />}
+        {tab === 'releases' && <ReleasesTab />}
       </main>
     </>
   );

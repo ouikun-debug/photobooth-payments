@@ -48,6 +48,7 @@ export const DEFAULT_BOOTH_CONFIG = {
     footerText: 'ขอบคุณที่ใช้บริการ Photo Booth Studio',
     emailEnabled: true,
     retentionDays: 30,
+    customBaseUrl: '',
   },
 };
 

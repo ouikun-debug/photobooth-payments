@@ -12,7 +12,8 @@ FROM node:22.14-bookworm-slim AS runtime
 ENV NODE_ENV=production \
     PORT=8080 \
     DATABASE_PATH=/app/data/photobooth.sqlite \
-    MEDIA_DIR=/app/data/media
+    MEDIA_DIR=/app/data/media \
+    RELEASES_DIR=/app/data/releases
 
 WORKDIR /app
 
@@ -20,9 +21,10 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY src/server ./src/server
+COPY scripts/install-from-domain.ps1 ./scripts/install-from-domain.ps1
 COPY --from=builder /build/dist/admin ./dist/admin
 
-RUN mkdir -p /app/data/media && chown -R node:node /app
+RUN mkdir -p /app/data/media /app/data/releases && chown -R node:node /app
 
 USER node
 EXPOSE 8080

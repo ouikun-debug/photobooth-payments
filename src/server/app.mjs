@@ -6,6 +6,7 @@ import { mountStripeWebhook } from './webhooks.mjs';
 import { createAdminRouter } from './routes/admin.mjs';
 import { createBoothRouter } from './routes/booth.mjs';
 import { createPublicRouter } from './routes/public.mjs';
+import { mountReleaseRoutes } from './routes/releases.mjs';
 
 export function createApp({ db, stripe, mediaStore, mailer, config }) {
   const app = express();
@@ -46,7 +47,7 @@ export function createApp({ db, stripe, mediaStore, mailer, config }) {
   app.use((req, res, next) => {
     if (
       (req.method === 'POST' || req.method === 'PATCH') &&
-      /^\/api\/(admin\/(assets|frames(\/[^/]+)?)|booths\/[^/]+\/sessions)$/.test(req.path)
+      /^\/api\/(admin\/(assets|releases|frames(\/[^/]+)?)|booths\/[^/]+\/sessions)$/.test(req.path)
     ) {
       return next();
     }
@@ -117,6 +118,15 @@ export function createApp({ db, stripe, mediaStore, mailer, config }) {
       defaultPromptPayEmail: config.defaultPromptPayEmail,
     }),
   );
+
+  // Mount Release Hub & One-Line Windows Bootstrap Script (/install.ps1, /api/admin/releases, /api/booths/:id/releases/*)
+  mountReleaseRoutes(app, {
+    db,
+    adminAuth,
+    boothAuth,
+    releasesDir: config.releasesDir,
+    publicBaseUrl,
+  });
 
   // Serve built React Admin SPA from dist/admin (never expose kiosk on central server)
   const adminDistDir = path.resolve(config.adminDistDir || 'dist/admin');

@@ -323,7 +323,8 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const globalCfg = getGlobalBoothConfig(db);
     const booths = db
       .prepare(
-        `SELECT id, name, enabled, config_json, status_json, last_seen_at, created_at FROM booths ORDER BY created_at`,
+        `SELECT id, name, enabled, config_json, status_json, release_channel, target_release_id, last_seen_at, created_at
+         FROM booths ORDER BY created_at`,
       )
       .all()
       .map((b) => {
@@ -332,6 +333,8 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
           id: b.id,
           name: b.name,
           enabled: Boolean(b.enabled),
+          releaseChannel: b.release_channel || 'stable',
+          targetReleaseId: b.target_release_id || null,
           last_seen_at: b.last_seen_at,
           created_at: b.created_at,
           configOverride: override,
@@ -382,6 +385,14 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     if (name === null) return res.status(400).json({ error: 'invalid_booth_name' });
 
     const enabled = req.body?.enabled !== undefined ? (req.body.enabled ? 1 : 0) : booth.enabled;
+    const releaseChannel =
+      req.body?.releaseChannel !== undefined
+        ? ['stable', 'beta'].includes(req.body.releaseChannel)
+          ? req.body.releaseChannel
+          : null
+        : booth.release_channel || 'stable';
+    if (releaseChannel === null) return res.status(400).json({ error: 'invalid_release_channel' });
+
     const configJson =
       req.body?.configOverride !== undefined
         ? JSON.stringify(
@@ -391,13 +402,10 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
           )
         : booth.config_json;
 
-    db.prepare(`UPDATE booths SET name = ?, enabled = ?, config_json = ? WHERE id = ?`).run(
-      name,
-      enabled,
-      configJson,
-      booth.id,
-    );
-    return res.json({ ok: true, id: booth.id, name, enabled: Boolean(enabled) });
+    db.prepare(
+      `UPDATE booths SET name = ?, enabled = ?, release_channel = ?, config_json = ? WHERE id = ?`,
+    ).run(name, enabled, releaseChannel, configJson, booth.id);
+    return res.json({ ok: true, id: booth.id, name, enabled: Boolean(enabled), releaseChannel });
   });
 
   router.post('/booths/:id/rotate-token', (req, res) => {

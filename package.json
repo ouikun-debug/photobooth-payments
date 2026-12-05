@@ -20,6 +20,8 @@
     "check": "npm run lint && npm run format:check && npm run typecheck && npm test && npm run build",
     "dev:admin": "vite --config web/admin/vite.config.ts",
     "dev:kiosk": "vite --config web/kiosk/vite.config.ts",
+    "pack:windows": "node scripts/pack-windows-booth.mjs",
+    "release:publish": "node scripts/publish-release.mjs",
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {

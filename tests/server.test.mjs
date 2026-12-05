@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -69,6 +70,7 @@ function createMockStripe() {
 
 async function startTestServer(extraConfig = {}) {
   const tmpMediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-media-test-'));
+  const tmpReleasesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-releases-test-'));
   const db = openDatabase(':memory:');
   const mediaStore = createMediaStore(tmpMediaDir);
   const stripe = createMockStripe();
@@ -95,6 +97,7 @@ async function startTestServer(extraConfig = {}) {
       trustCloudflare: true,
       enableRateLimit: false,
       secureCookie: false,
+      releasesDir: tmpReleasesDir,
       ...extraConfig,
     },
   });
@@ -110,6 +113,7 @@ async function startTestServer(extraConfig = {}) {
     await new Promise((resolve) => server.close(resolve));
     db.close();
     fs.rmSync(tmpMediaDir, { recursive: true, force: true });
+    fs.rmSync(tmpReleasesDir, { recursive: true, force: true });
   }
 
   return { baseUrl, db, stripe, mediaStore, sentEmails, close };
@@ -784,4 +788,167 @@ test('cleanup worker deletes expired session media files and reconciles stale pe
   // Stale pending PromptPay order reconciled to expired
   const reconciled = env.db.prepare(`SELECT payment_status FROM orders WHERE id = ?`).get(staleOrder.orderId);
   assert.equal(reconciled.payment_status, 'expired');
+});
+
+test('domain OTA release hub enforces auth, SHA-256 integrity, channels, /install.ps1, and custom download domain', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Minimal valid ZIP magic bytes payload
+  const fakeZipStable = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('stable-v1.0.0')]);
+  const fakeZipBeta = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('beta-v1.1.0')]);
+  const expectedShaStable = crypto.createHash('sha256').update(fakeZipStable).digest('hex');
+
+  // 1. Reject invalid non-ZIP file & invalid version
+  const badZip = await fetch(`${env.baseUrl}/api/admin/releases`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${ADMIN_TOKEN}`,
+      'Content-Type': 'application/zip',
+      'X-Release-Version': '1.0.0',
+    },
+    body: Buffer.from('not a zip file'),
+  });
+  assert.equal(badZip.status, 400);
+
+  // 2. Upload stable v1.0.0 and beta v1.1.0-beta.1
+  const upStable = await fetch(`${env.baseUrl}/api/admin/releases`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${ADMIN_TOKEN}`,
+      'Content-Type': 'application/zip',
+      'X-Release-Version': '1.0.0',
+      'X-Release-Channel': 'stable',
+      'X-Release-Commit': 'abc1234',
+      'X-Release-Notes': encodeURIComponent('Initial stable release'),
+    },
+    body: fakeZipStable,
+  });
+  assert.equal(upStable.status, 201);
+  const stableRel = (await upStable.json()).release;
+  assert.equal(stableRel.sha256, expectedShaStable);
+  assert.equal(stableRel.isLatest, true);
+
+  const upBeta = await fetch(`${env.baseUrl}/api/admin/releases`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${ADMIN_TOKEN}`,
+      'Content-Type': 'application/zip',
+      'X-Release-Version': '1.1.0-beta.1',
+      'X-Release-Channel': 'beta',
+    },
+    body: fakeZipBeta,
+  });
+  assert.equal(upBeta.status, 201);
+
+  // 3. Create booth & verify unauthenticated download is blocked (401)
+  const booth = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-ota', name: 'OTA Booth' }),
+    })
+  ).json();
+
+  const unauthDl = await fetch(`${env.baseUrl}/api/booths/booth-ota/releases/${stableRel.id}/download`);
+  assert.equal(unauthDl.status, 401);
+
+  // 4. Authenticated booth fetches stable manifest & downloads verified ZIP
+  const boothAuthHdr = { Authorization: `Bearer ${booth.deviceToken}` };
+  const latestRes = await fetch(`${env.baseUrl}/api/booths/booth-ota/releases/latest`, {
+    headers: boothAuthHdr,
+  });
+  assert.equal(latestRes.status, 200);
+  const latest = await latestRes.json();
+  assert.equal(latest.hasRelease, true);
+  assert.equal(latest.release.version, '1.0.0');
+  assert.equal(latest.forceUpdate, false);
+
+  const dlRes = await fetch(`${env.baseUrl}${latest.release.downloadPath}`, { headers: boothAuthHdr });
+  assert.equal(dlRes.status, 200);
+  assert.equal(dlRes.headers.get('x-checksum-sha256'), expectedShaStable);
+  const dlBuf = Buffer.from(await dlRes.arrayBuffer());
+  assert.deepEqual(dlBuf, fakeZipStable);
+
+  // 5. Switch booth to beta channel & trigger remote update -> forceUpdate true -> ack clears it
+  await fetch(`${env.baseUrl}/api/admin/booths/booth-ota`, {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      releaseChannel: 'beta',
+      configOverride: { download: { customBaseUrl: 'https://photo.customershop.com/' } },
+    }),
+  });
+  const trigRes = await fetch(`${env.baseUrl}/api/admin/booths/booth-ota/trigger-update`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({}),
+  });
+  assert.equal(trigRes.status, 200);
+
+  const betaManifest = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-ota/releases/latest`, { headers: boothAuthHdr })
+  ).json();
+  assert.equal(betaManifest.release.version, '1.1.0-beta.1');
+  assert.equal(betaManifest.forceUpdate, true);
+
+  await fetch(`${env.baseUrl}/api/booths/booth-ota/releases/ack`, {
+    method: 'POST',
+    headers: { ...boothAuthHdr, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ releaseId: betaManifest.release.id }),
+  });
+  const afterAck = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-ota/releases/latest`, { headers: boothAuthHdr })
+  ).json();
+  assert.equal(afterAck.forceUpdate, false);
+
+  // 6. GET /install.ps1 serves domain-configured PowerShell bootstrapper with zero secrets
+  const psRes = await fetch(`${env.baseUrl}/install.ps1`);
+  assert.equal(psRes.status, 200);
+  const psText = await psRes.text();
+  assert.match(psText, /https:\/\/booth\.example\.com/);
+  assert.doesNotMatch(psText, new RegExp(ADMIN_TOKEN));
+
+  // 7. Custom customer download domain is honored for session QR downloadUrl
+  await fetch(`${env.baseUrl}/api/admin/categories`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ id: 'cat-wl', name: 'WL', priceSatang: 10000 }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      id: 'frm-wl',
+      categoryId: 'cat-wl',
+      name: 'WL Frame',
+      slots: [{ x: 10, y: 10, width: 100, height: 100 }],
+    }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/vouchers`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ code: 'WLFREE', discountType: 'free', discountValue: 100 }),
+  });
+
+  const ord = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-ota/orders`, {
+      method: 'POST',
+      headers: { ...boothAuthHdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frameId: 'frm-wl', voucherCode: 'WLFREE' }),
+    })
+  ).json();
+  const sess = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-ota/sessions`, {
+      method: 'POST',
+      headers: { ...boothAuthHdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId: ord.orderId, compositeDataUrl: TINY_PNG_DATA_URL }),
+    })
+  ).json();
+  assert.match(sess.downloadUrl, /^https:\/\/photo\.customershop\.com\/d\//);
 });

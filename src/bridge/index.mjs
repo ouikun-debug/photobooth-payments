@@ -10,6 +10,26 @@ import { createAssetCache } from './asset-cache.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 
+function readBuildInfo() {
+  for (const candidate of [path.join(repoRoot, 'version.json'), path.join(__dirname, 'package.json')]) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+        return {
+          version: String(parsed.version || '1.0.0'),
+          commit: typeof parsed.commit === 'string' ? parsed.commit : null,
+          builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : null,
+        };
+      }
+    } catch {
+      // ignore malformed version file
+    }
+  }
+  return { version: '1.0.0', commit: null, builtAt: null };
+}
+
+const buildInfo = readBuildInfo();
+
 const centralUrl = assertSafeCentralUrl(process.env.CENTRAL_API_URL);
 const boothId = process.env.BOOTH_ID;
 const boothToken = process.env.BOOTH_TOKEN;
@@ -35,6 +55,8 @@ let centralReachable = false;
 let latestBootstrap = assetCache.readCachedBootstrap();
 let activeOrderId = null;
 let activeOrderStartedAt = 0;
+let pendingUpdate = false;
+let targetReleaseId = null;
 
 function clearStaleActiveOrder() {
   // Auto-release active lock if a session somehow abandoned for > 15 minutes
@@ -93,6 +115,10 @@ app.get('/api/readiness', async (_req, res) => {
     activeOrderId,
     cameraMode,
     queuedUploads: centralClient.queuedCount(),
+    bridgeVersion: buildInfo.version,
+    commit: buildInfo.commit,
+    pendingUpdate,
+    targetReleaseId,
     reason,
   });
 });
@@ -291,16 +317,18 @@ async function syncHeartbeat() {
   try {
     const cameraMode = latestBootstrap?.config?.studio?.cameraMode || 'webrtc';
     const dslrStatus = cameraMode === 'webrtc' ? { ready: true } : await dslrAdapter.checkReady();
-    await centralClient.request(centralClient.boothPath('/heartbeat'), {
+    const hb = await centralClient.request(centralClient.boothPath('/heartbeat'), {
       method: 'POST',
       body: {
         cameraReady: cameraMode === 'webrtc' ? true : dslrStatus.ready,
         printerReady: printer.isConfigured(),
         activeOrderId,
-        bridgeVersion: '1.0.0',
+        bridgeVersion: buildInfo.commit ? `${buildInfo.version}+${buildInfo.commit}` : buildInfo.version,
       },
       timeoutMs: 8000,
     });
+    pendingUpdate = Boolean(hb?.pendingUpdate);
+    targetReleaseId = hb?.targetReleaseId || null;
     centralReachable = true;
     await centralClient.flushQueue();
   } catch (err) {

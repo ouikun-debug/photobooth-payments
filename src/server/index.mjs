@@ -11,6 +11,8 @@ const isProd = nodeEnv === 'production';
 const port = Number(process.env.PORT || 8080);
 const databasePath = process.env.DATABASE_PATH || './data/photobooth.sqlite';
 const mediaDir = process.env.MEDIA_DIR || path.join(path.dirname(path.resolve(databasePath)), 'media');
+const releasesDir =
+  process.env.RELEASES_DIR || path.join(path.dirname(path.resolve(databasePath)), 'releases');
 const publicBaseUrl = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 const stripeKey = process.env.STRIPE_SECRET_KEY || '';
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
@@ -49,6 +51,7 @@ const app = createApp({
     webhookSecret,
     adminToken,
     trustCloudflare,
+    releasesDir,
     defaultPromptPayEmail: process.env.PROMPTPAY_RECEIPT_EMAIL || 'kiosk@photobooth.local',
   },
 });

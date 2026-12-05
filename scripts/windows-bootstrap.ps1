@@ -1,0 +1,1065 @@
+<#
+.SYNOPSIS
+  All-in-One Windows Booth Bootstrap, Preflight Doctor, Updater, Auto-Start, and Kiosk Launcher.
+.DESCRIPTION
+  Compatible with Windows 10 (1809+, Home/Pro/LTSC) and Windows 11 (x64 & ARM64),
+  using built-in Windows PowerShell 5.1 or PowerShell 7+.
+  Handles missing winget, missing Git, UTF-8 without BOM, browser discovery,
+  version verification against the Central Server, stale port cleanup, and crash recovery.
+#>
+param(
+  [ValidateSet("Start", "Update", "Doctor", "InstallAutoStart", "SetupCustomerCF", "Stop")]
+  [string]$Action = "Start"
+)
+
+$ErrorActionPreference = "Stop"
+
+# Force UTF-8 console output and TLS 1.2 for older Windows 10 builds
+try {
+  [Console]::InputEncoding = [System.Text.Encoding]::UTF8
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  } catch {}
+}
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+Set-Location $RepoRoot
+
+$EnvFile = Join-Path $RepoRoot ".env.agent"
+$BridgeDir = Join-Path $RepoRoot "src\bridge"
+$KioskDistDir = Join-Path $RepoRoot "dist\kiosk"
+$VersionFile = Join-Path $RepoRoot "version.json"
+$DefaultCentralUrl = "https://photobooth.betweensunandmoon.coffee"
+
+# --- Helper Functions ---
+
+function Write-Section($title) {
+  Write-Host ""
+  Write-Host "============================================================" -ForegroundColor Cyan
+  Write-Host "  $title" -ForegroundColor Cyan
+  Write-Host "============================================================" -ForegroundColor Cyan
+}
+
+function Write-Ok($msg)   { Write-Host "  [OK]   $msg" -ForegroundColor Green }
+function Write-Warn($msg) { Write-Host "  [WARN] $msg" -ForegroundColor Yellow }
+function Write-Err($msg)  { Write-Host "  [ERR]  $msg" -ForegroundColor Red }
+function Write-Info($msg) { Write-Host "  [INFO] $msg" -ForegroundColor Gray }
+
+function Refresh-ProcessPath {
+  $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  $combined = @()
+  if ($machinePath) { $combined += $machinePath }
+  if ($userPath) { $combined += $userPath }
+  $extraDirs = @(
+    "$env:ProgramFiles\nodejs",
+    "${env:ProgramFiles(x86)}\nodejs",
+    "$env:LOCALAPPDATA\Programs\nodejs",
+    "$env:ProgramFiles\Git\cmd",
+    "${env:ProgramFiles(x86)}\Git\cmd"
+  )
+  foreach ($d in $extraDirs) {
+    if ($d -and (Test-Path $d)) { $combined += $d }
+  }
+  $env:Path = ($combined -join ";")
+}
+
+function Get-WindowsInfo {
+  $os = [Environment]::OSVersion.Version
+  $caption = "Windows"
+  $displayVersion = ""
+  try {
+    $reg = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue
+    if ($reg.ProductName) { $caption = $reg.ProductName }
+    if ($reg.DisplayVersion) { $displayVersion = $reg.DisplayVersion }
+    elseif ($reg.ReleaseId) { $displayVersion = $reg.ReleaseId }
+    if ($os.Build -ge 22000 -and $caption -like "*Windows 10*") {
+      $caption = $caption -replace "Windows 10", "Windows 11"
+    }
+  } catch {}
+  $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "arm64" } else { "x64" }
+  return [PSCustomObject]@{
+    Caption = "$caption $displayVersion (Build $($os.Build))".Trim()
+    Build = $os.Build
+    Arch = $arch
+    PSVersion = $PSVersionTable.PSVersion.ToString()
+  }
+}
+
+function Get-NodeStatus {
+  Refresh-ProcessPath
+  $cmd = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $cmd) {
+    return [PSCustomObject]@{ Found = $false; Path = $null; Version = $null; Major = 0; Minor = 0; Compatible = $false }
+  }
+  $raw = (& $cmd.Source -v 2>$null)
+  if (-not $raw) {
+    return [PSCustomObject]@{ Found = $false; Path = $cmd.Source; Version = $null; Major = 0; Minor = 0; Compatible = $false }
+  }
+  $vText = $raw.Trim().TrimStart("v")
+  $parts = $vText.Split(".")
+  $maj = [int]$parts[0]
+  $min = if ($parts.Length -ge 2) { [int]$parts[1] } else { 0 }
+  $ok = ($maj -gt 22) -or ($maj -eq 22 -and $min -ge 5)
+  return [PSCustomObject]@{
+    Found = $true
+    Path = $cmd.Source
+    Version = "v$vText"
+    Major = $maj
+    Minor = $min
+    Compatible = $ok
+  }
+}
+
+function Ensure-Node22 {
+  $st = Get-NodeStatus
+  if ($st.Found -and $st.Compatible) {
+    Write-Ok "Node.js $($st.Version) พร้อมใช้งาน ($($st.Path))"
+    return $true
+  }
+
+  if ($st.Found) {
+    Write-Warn "พบ Node.js $($st.Version) แต่ระบบต้องการ Node.js v22.5 ขึ้นไป"
+  } else {
+    Write-Warn "ยังไม่พบ Node.js บนเครื่องนี้"
+  }
+
+  $ans = Read-Host "  ต้องการติดตั้ง Node.js 22 LTS อัตโนมัติเลยไหม? [Y/n]"
+  if ($ans -and $ans.Trim().ToLower() -eq "n") {
+    Write-Info "ดาวน์โหลดด้วยตนเองได้ที่: https://nodejs.org/en/download (เลือก v22 LTS)"
+    return $false
+  }
+
+  # Method 1: winget (Windows 11 and updated Windows 10)
+  $winget = Get-Command winget -ErrorAction SilentlyContinue
+  if ($winget) {
+    Write-Info "พบ winget — กำลังติดตั้ง OpenJS.NodeJS.LTS ..."
+    & winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements
+    Refresh-ProcessPath
+    $st2 = Get-NodeStatus
+    if ($st2.Found -and $st2.Compatible) {
+      Write-Ok "ติดตั้ง Node.js $($st2.Version) ผ่าน winget สำเร็จ"
+      return $true
+    }
+    Write-Warn "ติดตั้งผ่าน winget ไม่สมบูรณ์ จะลองดาวน์โหลดตัวติดตั้ง .msi จาก nodejs.org โดยตรง"
+  } else {
+    Write-Info "เครื่องนี้ไม่มี winget (เช่น Windows 10 LTSC/รุ่นเก่า) — จะดาวน์โหลด .msi จาก nodejs.org โดยตรง"
+  }
+
+  # Method 2: Direct official MSI download from nodejs.org
+  $win = Get-WindowsInfo
+  $msiArch = if ($win.Arch -eq "arm64") { "arm64" } else { "x64" }
+  $nodeVer = "v22.14.0"
+  try {
+    $index = Invoke-RestMethod -Uri "https://nodejs.org/dist/index.json" -TimeoutSec 15
+    $latest22 = $index | Where-Object { $_.version -like "v22.*" } | Select-Object -First 1
+    if ($latest22 -and $latest22.version) {
+      $nodeVer = $latest22.version
+    }
+  } catch {
+    Write-Warn "ดึงรายการเวอร์ชันล่าสุดไม่สำเร็จ ใช้ค่ามาตรฐาน $nodeVer"
+  }
+
+  $msiUrl = "https://nodejs.org/dist/$nodeVer/node-$nodeVer-$msiArch.msi"
+  $msiFile = Join-Path $env:TEMP "node-$nodeVer-$msiArch.msi"
+  Write-Info "กำลังดาวน์โหลด $msiUrl ..."
+  Invoke-WebRequest -Uri $msiUrl -OutFile $msiFile -UseBasicParsing -TimeoutSec 120
+  Write-Info "กำลังติดตั้ง Node.js $nodeVer (อาจมีหน้าต่างขอสิทธิ์ Administrator)..."
+  Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiFile`"", "/passive", "/norestart" -Wait
+  Remove-Item $msiFile -Force -ErrorAction SilentlyContinue
+
+  Refresh-ProcessPath
+  $st3 = Get-NodeStatus
+  if ($st3.Found -and $st3.Compatible) {
+    Write-Ok "ติดตั้ง Node.js $($st3.Version) สำเร็จ"
+    return $true
+  }
+
+  Write-Err "ยังไม่พบ Node.js 22 หลังติดตั้ง กรุณาปิดหน้าต่างนี้แล้วดับเบิลคลิก Start-PhotoBooth.bat ใหม่อีกครั้ง หรือดาวน์โหลดจาก https://nodejs.org"
+  return $false
+}
+
+function Parse-EnvFile($path) {
+  $map = @{}
+  if (-not (Test-Path $path)) { return $map }
+  foreach ($line in [System.IO.File]::ReadAllLines($path, [System.Text.Encoding]::UTF8)) {
+    $trimmed = $line.Trim()
+    if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
+    $idx = $trimmed.IndexOf("=")
+    if ($idx -gt 0) {
+      $k = $trimmed.Substring(0, $idx).Trim()
+      $v = $trimmed.Substring($idx + 1).Trim()
+      if (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'"))) {
+        if ($v.Length -ge 2) { $v = $v.Substring(1, $v.Length - 2) }
+      }
+      $map[$k] = $v
+    }
+  }
+  return $map
+}
+
+function Write-Utf8NoBom($path, $content) {
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($path, $content, $utf8NoBom)
+}
+
+function Get-InstalledPrinters {
+  $list = @()
+  try {
+    $list = Get-Printer -ErrorAction Stop | Select-Object Name, Default, PrinterStatus
+  } catch {
+    try {
+      $list = Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue | ForEach-Object {
+        [PSCustomObject]@{ Name = $_.Name; Default = $_.Default; PrinterStatus = $_.PrinterStatus }
+      }
+    } catch {}
+  }
+  return $list
+}
+
+function Find-KioskBrowser($overridePath) {
+  $candidates = @()
+  if ($overridePath) { $candidates += $overridePath }
+  $candidates += @(
+    "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+    "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe",
+    "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+    "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+    "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe"
+  )
+  foreach ($p in $candidates) {
+    if ($p -and (Test-Path $p)) { return $p }
+  }
+  return $null
+}
+
+function Get-LocalBuildInfo {
+  $ver = "unknown"
+  $commit = $null
+  $mode = if (Test-Path (Join-Path $RepoRoot ".git")) { "git" } else { "bundle" }
+  if (Test-Path $VersionFile) {
+    try {
+      $j = Get-Content $VersionFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($j.version) { $ver = $j.version }
+      if ($j.commit) { $commit = $j.commit }
+    } catch {}
+  } elseif (Test-Path (Join-Path $BridgeDir "package.json")) {
+    try {
+      $j = Get-Content (Join-Path $BridgeDir "package.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($j.version) { $ver = $j.version }
+    } catch {}
+  }
+  if (-not $commit -and $mode -eq "git") {
+    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+      $sha = (& git rev-parse --short HEAD 2>$null)
+      if ($sha) { $commit = $sha.Trim() }
+    }
+  }
+  return [PSCustomObject]@{ Version = $ver; Commit = $commit; Mode = $mode }
+}
+
+function Check-CentralHealthAndVersion($centralUrl, $localInfo) {
+  if (-not $centralUrl) { return $null }
+  $url = $centralUrl.TrimEnd("/") + "/health"
+  try {
+    $res = Invoke-RestMethod -Uri $url -TimeoutSec 8
+    if ($res.ok) {
+      Write-Ok "เชื่อมต่อเซิร์ฟเวอร์กลางสำเร็จ ($centralUrl) [server v$($res.version)]"
+      if ($res.version -and $localInfo.Version -ne "unknown" -and $res.version -ne $localInfo.Version) {
+        Write-Warn "เวอร์ชันเครื่องตู้ ($($localInfo.Version)) ต่างจากเซิร์ฟเวอร์ ($($res.version)) — แนะนำรัน Update-PhotoBooth.bat"
+      } elseif ($res.commit -and $localInfo.Commit -and $res.commit -ne $localInfo.Commit) {
+        Write-Warn "โค้ดเครื่องตู้ (commit $($localInfo.Commit)) เก่ากว่าเซิร์ฟเวอร์ ($($res.commit)) — แนะนำรัน Update-PhotoBooth.bat"
+      } else {
+        Write-Ok "เวอร์ชันตรงกับเซิร์ฟเวอร์กลาง"
+      }
+      return $res
+    }
+  } catch {
+    Write-Warn "ยังติดต่อ $url ไม่ได้: $($_.Exception.Message)"
+  }
+  return $null
+}
+
+function Run-EnvWizard {
+  Write-Section "ตั้งค่าเครื่องบูธครั้งแรก (.env.agent Wizard)"
+  Write-Host "  (กด Enter เพื่อใช้ค่าเริ่มต้นในวงเล็บ)" -ForegroundColor Gray
+  Write-Host ""
+
+  $central = Read-Host "  1. URL เซิร์ฟเวอร์กลาง [$DefaultCentralUrl]"
+  if (-not $central.Trim()) { $central = $DefaultCentralUrl }
+  $central = $central.Trim().TrimEnd("/")
+
+  $boothId = ""
+  while (-not $boothId) {
+    $boothId = (Read-Host "  2. รหัสเครื่องบูธ BOOTH_ID (เช่น booth-01)").Trim()
+  }
+
+  $boothToken = ""
+  while (-not $boothToken) {
+    $boothToken = (Read-Host "  3. วาง BOOTH_TOKEN (ที่ได้จากหน้า Admin Dashboard)").Trim()
+  }
+
+  $portIn = (Read-Host "  4. พอร์ตในเครื่อง LOCAL_PORT [8181]").Trim()
+  if (-not $portIn) { $portIn = "8181" }
+
+  Write-Host ""
+  Write-Info "กำลังตรวจรายชื่อเครื่องปริ้นเตอร์ที่ติดตั้งใน Windows..."
+  $printers = Get-InstalledPrinters
+  if ($printers -and $printers.Count -gt 0) {
+    foreach ($p in $printers) {
+      $defTag = if ($p.Default) { " (Default)" } else { "" }
+      Write-Host "     - $($p.Name)$defTag" -ForegroundColor White
+    }
+  } else {
+    Write-Warn "ไม่พบเครื่องปริ้นเตอร์ในระบบ (สามารถตั้งทีหลังใน Admin Dashboard ได้)"
+  }
+  $printerName = (Read-Host "  5. ชื่อเครื่องปริ้นเตอร์ PRINTER_NAME (เว้นว่าง = ใช้ Default Printer)").Trim()
+
+  $dslrAns = (Read-Host "  6. ใช้งานกล้อง USB DSLR ผ่าน digiCamControl ด้วยไหม? [y/N]").Trim().ToLower()
+  $dslrUrl = "http://127.0.0.1:5513"
+  if ($dslrAns -eq "y") {
+    $dslrIn = (Read-Host "     DSLR_API_URL [$dslrUrl]").Trim()
+    if ($dslrIn) { $dslrUrl = $dslrIn }
+  }
+
+  $bundleUrl = (Read-Host "  7. ลิงก์อัปเดต ZIP อัตโนมัติ BOOTH_BUNDLE_URL (เว้นว่างได้)").Trim()
+
+  $content = @"
+# Generated by Photo Booth Windows One-Click Wizard
+CENTRAL_API_URL=$central
+BOOTH_ID=$boothId
+BOOTH_TOKEN=$boothToken
+LOCAL_PORT=$portIn
+BRIDGE_DATA_DIR=./data/bridge
+
+# Optional Windows Printer (leave blank for system default printer)
+PRINTER_NAME=$printerName
+PRINT_DRY_RUN=false
+
+# Optional USB DSLR Adapter (loopback only; for cameraMode = dslr or hybrid)
+DSLR_API_URL=$dslrUrl
+DSLR_CAPTURE_DIR=
+DSLR_CAPTURE_CMD=
+
+# Optional Windows Kiosk Browser & Update overrides
+BROWSER_PATH=
+KIOSK_SCALE_FACTOR=
+BOOTH_BUNDLE_URL=$bundleUrl
+"@
+
+  Write-Utf8NoBom $EnvFile $content
+  Write-Ok "บันทึกไฟล์ .env.agent เรียบร้อยแล้ว (UTF-8 without BOM)"
+
+  $autoAns = (Read-Host "  ต้องการตั้งให้เปิด Kiosk อัตโนมัติทุกครั้งที่เปิดเครื่อง Windows ไหม? [Y/n]").Trim().ToLower()
+  if ($autoAns -ne "n") {
+    Invoke-InstallAutoStart -ForceEnable
+  }
+}
+
+function Ensure-BridgeAndKioskReady {
+  # 1. Bridge dependencies (lightweight express-only, zero C++ build)
+  $bridgeModules = Join-Path $BridgeDir "node_modules\express"
+  if (-not (Test-Path $bridgeModules)) {
+    Write-Info "กำลังติดตั้ง dependency ของ Booth Bridge (น้ำหนักเบา ไม่มี native build)..."
+    Push-Location $BridgeDir
+    try {
+      if (Test-Path (Join-Path $BridgeDir "package-lock.json")) {
+        & npm ci --omit=dev
+      } else {
+        & npm install --omit=dev
+      }
+      if ($LASTEXITCODE -ne 0) { throw "npm install สำหรับ src/bridge ไม่สำเร็จ" }
+    } finally {
+      Pop-Location
+    }
+    Write-Ok "ติดตั้ง Booth Bridge dependency สำเร็จ"
+  }
+
+  # 2. Kiosk SPA build
+  $kioskIndex = Join-Path $KioskDistDir "index.html"
+  if (-not (Test-Path $kioskIndex)) {
+    if (Test-Path (Join-Path $RepoRoot "web\kiosk\package.json") -or (Test-Path (Join-Path $RepoRoot "web\kiosk\vite.config.ts"))) {
+      Write-Info "ยังไม่พบ dist\kiosk — กำลัง build หน้าจอ Kiosk Studio..."
+      if (-not (Test-Path (Join-Path $RepoRoot "node_modules\vite"))) {
+        & npm ci
+        if ($LASTEXITCODE -ne 0) { throw "npm ci ไม่สำเร็จ" }
+      }
+      & npm run build:kiosk
+      if ($LASTEXITCODE -ne 0) { throw "npm run build:kiosk ไม่สำเร็จ" }
+      Write-Ok "Build dist\kiosk สำเร็จ"
+    } else {
+      throw "ไม่พบโฟลเดอร์ dist\kiosk\index.html กรุณาใช้ชุดติดตั้ง Windows Bundle (npm run pack:windows)"
+    }
+  }
+}
+
+function Stop-StaleBridgeOnPort([int]$Port) {
+  $pids = @()
+  try {
+    $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop
+    $pids = $conns | Select-Object -ExpandProperty OwningProcess -Unique
+  } catch {
+    # Fallback for older Windows where Get-NetTCPConnection might fail
+    $lines = netstat -ano | Select-String ":$Port\s+.*LISTENING\s+(\d+)$"
+    foreach ($m in $lines) {
+      $p = $m.Matches[0].Groups[1].Value
+      if ($p) { $pids += [int]$p }
+    }
+  }
+
+  foreach ($procId in ($pids | Select-Object -Unique)) {
+    if (-not $procId -or $procId -eq 0) { continue }
+    $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if ($proc -and $proc.ProcessName -eq "node") {
+      Write-Warn "พบ Booth Bridge เดิมค้างอยู่ที่พอร์ต $Port (PID $procId) — กำลังปิดเพื่อเริ่มใหม่..."
+      Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 600
+    } elseif ($proc) {
+      throw "พอร์ต $Port ถูกโปรแกรมอื่นใช้งานอยู่ ($($proc.ProcessName) PID $procId) กรุณาเปลี่ยน LOCAL_PORT ใน .env.agent"
+    }
+  }
+}
+
+function Invoke-StopAll {
+  Write-Section "หยุดการทำงาน Photo Booth Bridge & Kiosk"
+  $envMap = Parse-EnvFile $EnvFile
+  $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
+
+  Stop-StaleBridgeOnPort -Port $port
+
+  # Close only Chrome/Edge instances launched with our dedicated kiosk profile
+  $profileFragment = "kiosk-browser-profile"
+  try {
+    $browsers = Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe' OR Name = 'msedge.exe' OR Name = 'brave.exe'" -ErrorAction SilentlyContinue
+    foreach ($b in $browsers) {
+      if ($b.CommandLine -and $b.CommandLine -like "*$profileFragment*") {
+        Stop-Process -Id $b.ProcessId -Force -ErrorAction SilentlyContinue
+      }
+    }
+  } catch {}
+  Write-Ok "ปิด Booth Bridge และหน้าจอ Kiosk เรียบร้อยแล้ว"
+}
+
+function Invoke-InstallAutoStart {
+  param([switch]$ForceEnable)
+  Write-Section "ตั้งค่าเปิดอัตโนมัติเมื่อเปิดเครื่อง Windows (Auto-Start)"
+  $startupDir = [Environment]::GetFolderPath("Startup")
+  $shortcutPath = Join-Path $startupDir "PhotoBooth-Kiosk.lnk"
+  $targetBat = Join-Path $RepoRoot "Start-PhotoBooth.bat"
+
+  if (-not $ForceEnable -and (Test-Path $shortcutPath)) {
+    Write-Info "พบการตั้งค่า Auto-Start อยู่แล้วที่: $shortcutPath"
+    $ans = (Read-Host "  ต้องการยกเลิก Auto-Start ไหม? [y/N]").Trim().ToLower()
+    if ($ans -eq "y") {
+      Remove-Item $shortcutPath -Force
+      Write-Ok "ยกเลิก Auto-Start เรียบร้อยแล้ว"
+    } else {
+      Write-Ok "คงค่า Auto-Start ไว้ตามเดิม"
+    }
+    return
+  }
+
+  $wsh = New-Object -ComObject WScript.Shell
+  $sc = $wsh.CreateShortcut($shortcutPath)
+  $sc.TargetPath = $targetBat
+  $sc.WorkingDirectory = $RepoRoot
+  $sc.WindowStyle = 7 # Minimized
+  $sc.Description = "Photo Booth Studio Kiosk Auto-Start"
+  $sc.Save()
+  Write-Ok "สร้าง Auto-Start เรียบร้อยแล้วที่: $shortcutPath"
+}
+
+function Invoke-Doctor {
+  Write-Section "Photo Booth Windows Doctor — ตรวจสอบความพร้อมเครื่องตู้"
+  $win = Get-WindowsInfo
+  Write-Info "OS: $($win.Caption) [$($win.Arch)] | PowerShell $($win.PSVersion)"
+  Write-Info "Folder: $RepoRoot"
+
+  # 1. Node.js
+  $nodeSt = Get-NodeStatus
+  if ($nodeSt.Found -and $nodeSt.Compatible) {
+    Write-Ok "Node.js: $($nodeSt.Version) ($($nodeSt.Path))"
+  } elseif ($nodeSt.Found) {
+    Write-Err "Node.js: $($nodeSt.Version) ต่ำกว่า v22.5 — กรุณาอัปเกรดเป็น v22 LTS (https://nodejs.org)"
+  } else {
+    Write-Err "Node.js: ยังไม่ได้ติดตั้ง (รัน Start-PhotoBooth.bat เพื่อติดตั้งอัตโนมัติ)"
+  }
+
+  # 2. Git & Winget
+  $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+  if ($gitCmd) {
+    $gitVer = (& git --version 2>$null)
+    Write-Ok "Git: $gitVer"
+  } else {
+    Write-Info "Git: ไม่ได้ติดตั้ง (ไม่จำเป็นหากใช้ชุด Windows Bundle ZIP)"
+  }
+
+  $wingetCmd = Get-Command winget -ErrorAction SilentlyContinue
+  if ($wingetCmd) { Write-Ok "winget: พร้อมใช้งาน" }
+  else { Write-Info "winget: ไม่มี (สคริปต์รองรับดาวน์โหลด .msi ตรงจาก nodejs.org แทน)" }
+
+  # 3. Browser
+  $envMap = Parse-EnvFile $EnvFile
+  $browser = Find-KioskBrowser $envMap["BROWSER_PATH"]
+  if ($browser) { Write-Ok "Browser: $browser" }
+  else { Write-Err "ไม่พบ Chrome หรือ Edge — ดาวน์โหลด Chrome ที่ https://www.google.com/chrome/" }
+
+  # 4. Files & Build info
+  $localInfo = Get-LocalBuildInfo
+  Write-Info "โหมดติดตั้ง: $($localInfo.Mode) | เวอร์ชันเครื่องตู้: v$($localInfo.Version) $(if ($localInfo.Commit) { "($($localInfo.Commit))" })"
+
+  if (Test-Path (Join-Path $BridgeDir "node_modules\express")) { Write-Ok "Bridge Dependencies: พร้อมใช้งาน" }
+  else { Write-Warn "Bridge Dependencies: ยังไม่ได้ติดตั้ง (Start-PhotoBooth.bat จะติดตั้งให้อัตโนมัติ)" }
+
+  if (Test-Path (Join-Path $KioskDistDir "index.html")) { Write-Ok "Kiosk UI (dist\kiosk): พร้อมใช้งาน" }
+  else { Write-Warn "Kiosk UI: ยังไม่พบ dist\kiosk\index.html" }
+
+  # 5. .env.agent & Central Auth check
+  if (Test-Path $EnvFile) {
+    $cUrl = $envMap["CENTRAL_API_URL"]
+    $bId = $envMap["BOOTH_ID"]
+    $bTok = $envMap["BOOTH_TOKEN"]
+    $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
+    Write-Ok ".env.agent: พบไฟล์ (BOOTH_ID=$bId, PORT=$port)"
+    Check-CentralHealthAndVersion $cUrl $localInfo | Out-Null
+
+    if ($cUrl -and $bId -and $bTok -and $bTok -ne "provisioned-once-from-dashboard") {
+      try {
+        $cfgRes = Invoke-RestMethod -Uri ($cUrl.TrimEnd("/") + "/api/booths/$bId/config") -Headers @{ Authorization = "Bearer $bTok" } -TimeoutSec 8
+        Write-Ok "Booth Token ถูกต้อง! (ชื่อบูธ: $($cfgRes.boothName), หมวดหมู่: $($cfgRes.categories.Count), กรอบรูป: $($cfgRes.frames.Count))"
+      } catch {
+        Write-Err "ยืนยันตัวตนเครื่องบูธไม่ผ่าน (เช็ก BOOTH_ID / BOOTH_TOKEN): $($_.Exception.Message)"
+      }
+    } else {
+      Write-Warn "ยังไม่ได้ใส่ BOOTH_TOKEN จริงใน .env.agent"
+    }
+  } else {
+    Write-Warn "ยังไม่พบ .env.agent (ดับเบิลคลิก Start-PhotoBooth.bat เพื่อเข้า Wizard ตั้งค่า)"
+  }
+
+  # 6. Cameras
+  try {
+    $cams = Get-PnpDevice -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.Class -in @("Camera", "Image") }
+    if ($cams) {
+      Write-Ok "พบกล้องใน Windows ($($cams.Count) ตัว): $(($cams.FriendlyName) -join ', ')"
+    } else {
+      Write-Warn "ยังไม่พบกล้อง USB/Webcam ใน Windows (เช็กสาย USB และ Privacy Settings)"
+    }
+  } catch {
+    Write-Info "ไม่สามารถอ่านรายการกล้องผ่าน Get-PnpDevice ได้บน Windows รุ่นนี้"
+  }
+
+  # 7. Printers
+  $printers = Get-InstalledPrinters
+  if ($printers -and $printers.Count -gt 0) {
+    $def = $printers | Where-Object { $_.Default } | Select-Object -First 1
+    Write-Ok "พบปริ้นเตอร์ ($($printers.Count) เครื่อง) | Default: $(if ($def) { $def.Name } else { 'ไม่ได้ตั้งค่า' })"
+    if ($envMap["PRINTER_NAME"]) {
+      $match = $printers | Where-Object { $_.Name -eq $envMap["PRINTER_NAME"] }
+      if ($match) { Write-Ok "PRINTER_NAME '$($envMap["PRINTER_NAME"])' ตรงกับใน Windows" }
+      else { Write-Err "PRINTER_NAME '$($envMap["PRINTER_NAME"])' ไม่พบในรายชื่อปริ้นเตอร์ของ Windows!" }
+    }
+  } else {
+    Write-Warn "ไม่พบเครื่องปริ้นเตอร์ใน Windows"
+  }
+
+  # 8. Optional DSLR digiCamControl
+  $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"] } else { "http://127.0.0.1:5513" }
+  try {
+    $dRes = Invoke-WebRequest -Uri ($dslrUrl.TrimEnd("/") + "/?slc=get&param1=lastcaptured") -UseBasicParsing -TimeoutSec 2
+    if ($dRes.StatusCode -eq 200) { Write-Ok "digiCamControl Webserver พร้อมใช้งาน ($dslrUrl)" }
+  } catch {
+    Write-Info "digiCamControl ไม่ได้เปิดอยู่ (ปกติหากใช้โหมด WebRTC / HDMI Capture Card)"
+  }
+
+  # 9. Auto-start check
+  $startupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "PhotoBooth-Kiosk.lnk"
+  if (Test-Path $startupLnk) { Write-Ok "Auto-Start: เปิดใช้งานอยู่" }
+  else { Write-Info "Auto-Start: ยังไม่ได้เปิด (ดับเบิลคลิก Install-AutoStart.bat เพื่อเปิด)" }
+}
+
+function Backup-CurrentRuntime($backupDir) {
+  if (Test-Path $backupDir) { Remove-Item $backupDir -Recurse -Force }
+  New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+  $items = @("src\bridge", "dist\kiosk", "scripts", "version.json")
+  foreach ($rel in $items) {
+    $src = Join-Path $RepoRoot $rel
+    if (Test-Path $src) {
+      $dst = Join-Path $backupDir $rel
+      New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
+      Copy-Item $src $dst -Recurse -Force
+    }
+  }
+  Get-ChildItem $RepoRoot -File -Include *.bat -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $backupDir $_.Name) -Force
+  }
+}
+
+function Restore-RuntimeBackup($backupDir) {
+  if (-not (Test-Path $backupDir)) { return }
+  Write-Warn "กำลังกู้คืนเวอร์ชันก่อนหน้าจาก $backupDir (Automatic Rollback)..."
+  $items = @("src\bridge", "dist\kiosk", "scripts", "version.json")
+  foreach ($rel in $items) {
+    $src = Join-Path $backupDir $rel
+    $dst = Join-Path $RepoRoot $rel
+    if (Test-Path $src) {
+      if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+      New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
+      Copy-Item $src $dst -Recurse -Force
+    }
+  }
+  Get-ChildItem $backupDir -File -Include *.bat -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $RepoRoot $_.Name) -Force
+  }
+  Write-Ok "กู้คืนเวอร์ชันเดิมสำเร็จ"
+}
+
+function Test-BridgeStartupHealth([int]$Port) {
+  $proc = Start-Process -FilePath "node" `
+    -ArgumentList "--env-file=.env.agent", "src/bridge/index.mjs" `
+    -WorkingDirectory $RepoRoot `
+    -PassThru `
+    -WindowStyle Hidden
+  $ok = $false
+  try {
+    for ($i = 0; $i -lt 30; $i++) {
+      if ($proc.HasExited) { break }
+      try {
+        $res = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/api/readiness" -UseBasicParsing -TimeoutSec 2
+        if ($res.StatusCode -eq 200) { $ok = $true; break }
+      } catch {
+        Start-Sleep -Milliseconds 500
+      }
+    }
+  } finally {
+    if (-not $proc.HasExited) {
+      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    }
+  }
+  return $ok
+}
+
+function Invoke-Update {
+  Write-Section "อัปเดตโปรแกรม Photo Booth Studio (Domain OTA + SHA-256 + Auto-Rollback)"
+  if (-not (Ensure-Node22)) { return }
+
+  $envMap = Parse-EnvFile $EnvFile
+  $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
+  $centralUrl = if ($envMap["CENTRAL_API_URL"]) { $envMap["CENTRAL_API_URL"].TrimEnd("/") } else { "" }
+  $boothId = $envMap["BOOTH_ID"]
+  $boothToken = $envMap["BOOTH_TOKEN"]
+  $localInfo = Get-LocalBuildInfo
+
+  Write-Info "เวอร์ชันปัจจุบัน: v$($localInfo.Version) $(if ($localInfo.Commit) { "($($localInfo.Commit))" }) [โหมด: $($localInfo.Mode)]"
+
+  # Safety check: never interrupt an active guest photo session
+  try {
+    $rd = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/readiness" -TimeoutSec 2
+    if ($rd.activeOrderId) {
+      Write-Err "กำลังมีลูกค้าใช้งานเซสชันอยู่ (Order $($rd.activeOrderId)) — กรุณารอให้ลูกค้าถ่ายเสร็จก่อนแล้วค่อยอัปเดต"
+      return
+    }
+  } catch {}
+
+  # Mode 1 (Primary): Authenticated Domain OTA from Central Server (/api/booths/:id/releases/latest)
+  if ($centralUrl -and $boothId -and $boothToken -and $boothToken -ne "provisioned-once-from-dashboard") {
+    $headers = @{ Authorization = "Bearer $boothToken" }
+    $manifestUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/latest"
+    $manifest = $null
+    try {
+      Write-Info "กำลังตรวจสอบเวอร์ชันล่าสุดจาก $centralUrl ..."
+      $manifest = Invoke-RestMethod -Uri $manifestUrl -Headers $headers -TimeoutSec 15
+    } catch {
+      Write-Warn "ดึงข้อมูล OTA จากเซิร์ฟเวอร์ไม่สำเร็จ: $($_.Exception.Message)"
+    }
+
+    if ($manifest -and $manifest.hasRelease -and $manifest.release) {
+      $rel = $manifest.release
+      $sameVersion = ($rel.version -eq $localInfo.Version) -and ((-not $rel.commitSha) -or ($rel.commitSha -eq $localInfo.Commit))
+      if ($sameVersion -and (-not $manifest.forceUpdate)) {
+        Write-Ok "เครื่องตู้เป็นเวอร์ชันล่าสุดแล้ว (v$($rel.version) $($rel.commitSha))!"
+        return
+      }
+
+      Write-Info "พบเวอร์ชันใหม่ v$($rel.version) [$($rel.channel)] ($([Math]::Round($rel.sizeBytes / 1MB, 2)) MB)"
+      if ($rel.releaseNotes) { Write-Info "Release Notes: $($rel.releaseNotes)" }
+
+      $tmpZip = Join-Path $env:TEMP ("pb-ota-" + [Guid]::NewGuid().ToString("N") + ".zip")
+      $tmpExtract = Join-Path $env:TEMP ("pb-ota-extract-" + [Guid]::NewGuid().ToString("N"))
+      $backupDir = Join-Path $RepoRoot "data\backup-prev"
+
+      try {
+        $dlUrl = "$centralUrl$($rel.downloadPath)"
+        Write-Info "กำลังดาวน์โหลดจาก $dlUrl ..."
+        Invoke-WebRequest -Uri $dlUrl -Headers $headers -OutFile $tmpZip -UseBasicParsing -TimeoutSec 240
+
+        $actualSha = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLower()
+        $expectedSha = $rel.sha256.ToLower()
+        if ($actualSha -ne $expectedSha) {
+          throw "SHA-256 checksum ไม่ตรงกัน! (expected $expectedSha, got $actualSha) ยกเลิกการอัปเดตทันที"
+        }
+        Write-Ok "ตรวจ SHA-256 ผ่านแล้ว ($actualSha)"
+
+        Unblock-File -Path $tmpZip -ErrorAction SilentlyContinue
+        Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+
+        $srcRoot = $tmpExtract
+        if (-not (Test-Path (Join-Path $srcRoot "src\bridge\index.mjs"))) {
+          $nested = Get-ChildItem $tmpExtract -Directory | Select-Object -First 1
+          if ($nested -and (Test-Path (Join-Path $nested.FullName "src\bridge\index.mjs"))) {
+            $srcRoot = $nested.FullName
+          } else {
+            throw "โครงสร้างไฟล์ ZIP จาก OTA ไม่ถูกต้อง"
+          }
+        }
+
+        Invoke-StopAll
+        Backup-CurrentRuntime $backupDir
+
+        Write-Info "กำลังสลับไฟล์เป็นเวอร์ชัน v$($rel.version) (คง .env.agent และ data/ ไว้ครบถ้วน)..."
+        $excludeNames = @(".env.agent", "data")
+        Get-ChildItem $srcRoot -Force | Where-Object { $excludeNames -notcontains $_.Name } | ForEach-Object {
+          $dest = Join-Path $RepoRoot $_.Name
+          if ($_.PSIsContainer) {
+            if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+            Copy-Item $_.FullName $dest -Recurse -Force
+          } else {
+            Copy-Item $_.FullName $dest -Force
+          }
+        }
+        Get-ChildItem $RepoRoot -Recurse -File -Include *.bat,*.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+
+        Write-Info "กำลังทดสอบสตาร์ตเวอร์ชันใหม่ (Health Verification 15 วินาที)..."
+        if (-not (Test-BridgeStartupHealth -Port $port)) {
+          Write-Err "เวอร์ชันใหม่ไม่สามารถสตาร์ตได้อย่างสมบูรณ์!"
+          Restore-RuntimeBackup $backupDir
+          throw "อัปเดตไม่สำเร็จ ระบบได้ Rollback กลับเป็นเวอร์ชันเดิมให้เรียบร้อยแล้ว"
+        }
+
+        try {
+          $ackUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/ack"
+          Invoke-RestMethod -Method Post -Uri $ackUrl -Headers $headers -ContentType "application/json" -Body (@{ releaseId = $rel.id } | ConvertTo-Json) -TimeoutSec 10 | Out-Null
+        } catch {}
+
+        Write-Ok "อัปเดตผ่าน Domain OTA เป็น v$($rel.version) สำเร็จพร้อมใช้งาน!"
+      } finally {
+        Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
+        Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+      }
+      return
+    }
+    Write-Info "ยังไม่มีไฟล์ Release บนเซิร์ฟเวอร์กลาง จะตรวจวิธีสำรอง (Git / USB ZIP)..."
+  }
+
+  # Mode 2 (Fallback): Git repository + git installed
+  $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+  if ((Test-Path (Join-Path $RepoRoot ".git")) -and $gitCmd) {
+    Write-Info "ตรวจพบ Git — กำลังตรวจสอบอัปเดตจาก origin/main..."
+    & git fetch origin
+    if ($LASTEXITCODE -ne 0) { throw "git fetch ไม่สำเร็จ (เช็กเน็ตหรือสิทธิ์ GitHub)" }
+    $behind = (& git rev-list --count HEAD..origin/main 2>$null)
+    if ($behind -eq "0") {
+      Write-Ok "โปรแกรมเป็นเวอร์ชันล่าสุดแล้ว!"
+    } else {
+      Write-Info "พบอัปเดตใหม่ $behind commit — กำลังอัปเดต (ไม่ทับ .env.agent และ data/)..."
+      Invoke-StopAll
+      & git pull --ff-only origin main
+      if ($LASTEXITCODE -ne 0) { throw "git pull ไม่สำเร็จ (อาจมีการแก้ไฟล์ในเครื่อง)" }
+      Push-Location $BridgeDir
+      try { & npm ci --omit=dev } finally { Pop-Location }
+      if (Test-Path (Join-Path $RepoRoot "web\kiosk\vite.config.ts")) {
+        & npm ci
+        & npm run build:kiosk
+      }
+      Write-Ok "อัปเดตผ่าน Git เสร็จสมบูรณ์!"
+    }
+    return
+  }
+
+  # Mode 3 (Fallback): Local USB ZIP or BOOTH_BUNDLE_URL
+  $zipSource = $envMap["BOOTH_BUNDLE_URL"]
+  if (-not $zipSource) {
+    Write-Host ""
+    Write-Host "  วาง URL หรือพาธไฟล์ photobooth-windows-booth.zip จาก USB (เว้นว่างเพื่อยกเลิก)" -ForegroundColor Yellow
+    $zipSource = (Read-Host "  URL หรือ Path ไฟล์ .zip").Trim().Trim('"')
+  }
+  if (-not $zipSource) {
+    Write-Info "ยกเลิกการอัปเดต"
+    return
+  }
+
+  $tmpZip = Join-Path $env:TEMP ("pb-usb-" + [Guid]::NewGuid().ToString("N") + ".zip")
+  $tmpExtract = Join-Path $env:TEMP ("pb-usb-extract-" + [Guid]::NewGuid().ToString("N"))
+  $backupDir = Join-Path $RepoRoot "data\backup-prev"
+
+  try {
+    if ($zipSource -match "^https?://") {
+      Invoke-WebRequest -Uri $zipSource -OutFile $tmpZip -UseBasicParsing -TimeoutSec 180
+    } elseif (Test-Path $zipSource) {
+      Copy-Item $zipSource $tmpZip -Force
+    } else {
+      throw "ไม่พบไฟล์: $zipSource"
+    }
+
+    Unblock-File -Path $tmpZip -ErrorAction SilentlyContinue
+    Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+
+    $srcRoot = $tmpExtract
+    if (-not (Test-Path (Join-Path $srcRoot "src\bridge\index.mjs"))) {
+      $nested = Get-ChildItem $tmpExtract -Directory | Select-Object -First 1
+      if ($nested -and (Test-Path (Join-Path $nested.FullName "src\bridge\index.mjs"))) {
+        $srcRoot = $nested.FullName
+      } else {
+        throw "ไฟล์ ZIP ไม่ใช่ชุดติดตั้ง Photo Booth Windows Bundle ที่ถูกต้อง"
+      }
+    }
+
+    Invoke-StopAll
+    Backup-CurrentRuntime $backupDir
+    $excludeNames = @(".env.agent", "data")
+    Get-ChildItem $srcRoot -Force | Where-Object { $excludeNames -notcontains $_.Name } | ForEach-Object {
+      $dest = Join-Path $RepoRoot $_.Name
+      if ($_.PSIsContainer) {
+        if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+        Copy-Item $_.FullName $dest -Recurse -Force
+      } else {
+        Copy-Item $_.FullName $dest -Force
+      }
+    }
+    Get-ChildItem $RepoRoot -Recurse -File -Include *.bat,*.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+    if (-not (Test-BridgeStartupHealth -Port $port)) {
+      Restore-RuntimeBackup $backupDir
+      throw "เวอร์ชันใหม่ไม่สามารถสตาร์ตได้ ระบบได้ Rollback กลับเป็นเวอร์ชันเดิมแล้ว"
+    }
+    Write-Ok "อัปเดตจาก Bundle ZIP เรียบร้อยแล้ว!"
+  } finally {
+    Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Invoke-SetupCustomerCloudflare {
+  Write-Section "ตั้งค่า Cloudflare Tunnel ของลูกค้าเอง (Zero-Trust Isolation)"
+  Write-Host "  หลักความปลอดภัย: เครื่องตู้นี้จะผูกกับบัญชี Cloudflare Zero Trust ของลูกค้าเองเท่านั้น" -ForegroundColor Gray
+  Write-Host "  โดยไม่มีการเก็บคีย์หรือสิทธิ์ใดๆ ที่เชื่อมกับบัญชี Cloudflare ของผู้ให้บริการ" -ForegroundColor Gray
+  Write-Host ""
+
+  # Check admin privileges (needed to register Windows Service)
+  $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+  if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Warn "การติดตั้ง cloudflared เป็น Windows Service ต้องรันด้วยสิทธิ์ Administrator"
+    Write-Info "กรุณาคลิกขวาที่ Setup-CustomerCloudflare.bat แล้วเลือก 'Run as administrator'"
+    return
+  }
+
+  # 1. Ensure cloudflared is installed
+  Refresh-ProcessPath
+  $cfCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
+  if (-not $cfCmd) {
+    $stdPaths = @(
+      "$env:ProgramFiles\cloudflared\cloudflared.exe",
+      "${env:ProgramFiles(x86)}\cloudflared\cloudflared.exe"
+    )
+    foreach ($p in $stdPaths) {
+      if (Test-Path $p) { $cfCmd = Get-Command $p -ErrorAction SilentlyContinue; break }
+    }
+  }
+
+  if (-not $cfCmd) {
+    Write-Info "ยังไม่พบ cloudflared — กำลังติดตั้ง..."
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if ($winget) {
+      & winget install --id Cloudflare.cloudflared -e --accept-source-agreements --accept-package-agreements
+      Refresh-ProcessPath
+      $cfCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
+    }
+    if (-not $cfCmd) {
+      $win = Get-WindowsInfo
+      $msiName = if ($win.Arch -eq "arm64") { "cloudflared-windows-arm64.msi" } else { "cloudflared-windows-amd64.msi" }
+      $msiUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/$msiName"
+      $msiFile = Join-Path $env:TEMP $msiName
+      Write-Info "กำลังดาวน์โหลด $msiUrl ..."
+      Invoke-WebRequest -Uri $msiUrl -OutFile $msiFile -UseBasicParsing -TimeoutSec 120
+      Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiFile`"", "/passive", "/norestart" -Wait
+      Remove-Item $msiFile -Force -ErrorAction SilentlyContinue
+      Refresh-ProcessPath
+      $cfCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
+      if (-not $cfCmd -and (Test-Path "$env:ProgramFiles\cloudflared\cloudflared.exe")) {
+        $cfCmd = Get-Command "$env:ProgramFiles\cloudflared\cloudflared.exe"
+      }
+    }
+    if (-not $cfCmd) {
+      throw "ติดตั้ง cloudflared ไม่สำเร็จ กรุณาดาวน์โหลดเองที่ https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
+    }
+  }
+  Write-Ok "พบ cloudflared: $($cfCmd.Source)"
+
+  # 2. Check existing cloudflared Windows service
+  $existingSvc = Get-Service -Name "cloudflared" -ErrorAction SilentlyContinue
+  if ($existingSvc) {
+    Write-Info "พบ service 'cloudflared' ติดตั้งอยู่แล้ว (สถานะ: $($existingSvc.Status))"
+    $act = (Read-Host "  พิมพ์ 'R' เพื่อเปลี่ยน Token ใหม่, 'U' เพื่อถอนการติดตั้ง, หรือ Enter เพื่อยกเลิก").Trim().ToUpper()
+    if ($act -eq "U") {
+      & $cfCmd.Source service uninstall
+      Write-Ok "ถอนการติดตั้ง cloudflared service เรียบร้อยแล้ว"
+      return
+    } elseif ($act -eq "R") {
+      & $cfCmd.Source service uninstall
+    } else {
+      Write-Info "คงการตั้งค่า cloudflared เดิมไว้"
+      return
+    }
+  }
+
+  Write-Host ""
+  Write-Host "  วิธีเอา Tunnel Token จากบัญชี Cloudflare ของลูกค้าเอง:" -ForegroundColor White
+  Write-Host "    1. ล็อกอิน Cloudflare Zero Trust (https://one.dash.cloudflare.com) ด้วยบัญชีของลูกค้า" -ForegroundColor Gray
+  Write-Host "    2. ไปที่ Networks -> Tunnels -> Create a tunnel -> เลือก Cloudflared" -ForegroundColor Gray
+  Write-Host "    3. คัดลอกค่า Token (สตริงยาวหลังคำว่า 'cloudflared.exe service install ...')" -ForegroundColor Gray
+  Write-Host ""
+
+  $token = (Read-Host "  วาง Customer Cloudflare Tunnel Token (เว้นว่างเพื่อยกเลิก)").Trim()
+  if (-not $token) {
+    Write-Info "ยกเลิกการตั้งค่า Cloudflare Tunnel"
+    return
+  }
+  # Allow user to paste either raw token or full "cloudflared service install <token>" command
+  if ($token -match "service\s+install\s+(\S+)") {
+    $token = $Matches[1]
+  }
+
+  & $cfCmd.Source service install $token
+  if ($LASTEXITCODE -ne 0) {
+    throw "ติดตั้ง cloudflared service ไม่สำเร็จ (ตรวจสอบว่า Token ถูกต้อง)"
+  }
+  Start-Service -Name "cloudflared" -ErrorAction SilentlyContinue
+  Write-Ok "ผูก Cloudflare Tunnel ของลูกค้าเป็น Windows Service สำเร็จแล้ว (รันอัตโนมัติทุกครั้งที่เปิดเครื่อง)!"
+}
+
+function Invoke-StartKiosk {
+  Write-Section "เริ่มระบบ Photo Booth Studio (Windows Kiosk)"
+
+  # Unblock scripts in case extracted from downloaded ZIP
+  Get-ChildItem $RepoRoot -File -Include *.bat -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+  Get-ChildItem $PSScriptRoot -File -Include *.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+
+  if (-not (Ensure-Node22)) { exit 1 }
+
+  if (-not (Test-Path $EnvFile)) {
+    Run-EnvWizard
+  }
+
+  Ensure-BridgeAndKioskReady
+
+  $envMap = Parse-EnvFile $EnvFile
+  $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
+  $centralUrl = $envMap["CENTRAL_API_URL"]
+  $localInfo = Get-LocalBuildInfo
+
+  Check-CentralHealthAndVersion $centralUrl $localInfo | Out-Null
+
+  $browserPath = Find-KioskBrowser $envMap["BROWSER_PATH"]
+  if (-not $browserPath) {
+    Write-Err "ไม่พบ Google Chrome หรือ Microsoft Edge บนเครื่องนี้"
+    Write-Info "กรุณาติดตั้ง Chrome ที่ https://www.google.com/chrome/ หรือระบุ BROWSER_PATH ใน .env.agent"
+    exit 1
+  }
+
+  Stop-StaleBridgeOnPort -Port $port
+
+  $logsDir = Join-Path $RepoRoot "logs"
+  if (-not (Test-Path $logsDir)) { New-Item -ItemType Directory -Path $logsDir -Force | Out-Null }
+  $outLog = Join-Path $logsDir "bridge-stdout.log"
+  $errLog = Join-Path $logsDir "bridge-stderr.log"
+
+  Write-Info "กำลังสตาร์ต Booth Bridge บน http://127.0.0.1:$port ..."
+  $bridgeProc = Start-Process -FilePath "node" `
+    -ArgumentList "--env-file=.env.agent", "src/bridge/index.mjs" `
+    -WorkingDirectory $RepoRoot `
+    -RedirectStandardOutput $outLog `
+    -RedirectStandardError $errLog `
+    -PassThru `
+    -WindowStyle Hidden
+
+  # Wait up to 15s for local bridge readiness
+  $ready = $false
+  for ($i = 0; $i -lt 30; $i++) {
+    if ($bridgeProc.HasExited) {
+      Write-Err "Booth Bridge หยุดทำงานทันที (exit $($bridgeProc.ExitCode)) — ตรวจสอบ logs\bridge-stderr.log:"
+      if (Test-Path $errLog) { Get-Content $errLog -Tail 20 }
+      exit 1
+    }
+    try {
+      $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/readiness" -UseBasicParsing -TimeoutSec 2
+      if ($r.StatusCode -eq 200) { $ready = $true; break }
+    } catch {
+      Start-Sleep -Milliseconds 500
+    }
+  }
+
+  if ($ready) { Write-Ok "Booth Bridge พร้อมใช้งานแล้ว" }
+  else { Write-Warn "Booth Bridge ตอบช้ากว่า 15 วินาที จะเปิดหน้าจอ Kiosk ต่อไป" }
+
+  $profileDir = Join-Path $RepoRoot "data\kiosk-browser-profile"
+  $browserArgs = @(
+    "--kiosk",
+    "--app=http://127.0.0.1:$port",
+    "--user-data-dir=$profileDir",
+    "--autoplay-policy=no-user-gesture-required",
+    "--noerrdialogs",
+    "--no-first-run",
+    "--disable-infobars",
+    "--disable-pinch",
+    "--overscroll-history-navigation=0",
+    "--use-fake-ui-for-media-stream"
+  )
+  if ($envMap["KIOSK_SCALE_FACTOR"]) {
+    $browserArgs += "--force-device-scale-factor=$($envMap["KIOSK_SCALE_FACTOR"])"
+  }
+
+  Write-Ok "เปิดหน้าจอ Kiosk เต็มจอ ($browserPath) — กด Alt+F4 เพื่อออกจาก Kiosk"
+  $browserProc = Start-Process -FilePath $browserPath -ArgumentList $browserArgs -PassThru
+
+  # Watchdog loop: if Bridge unexpectedly crashes while Kiosk is open, auto-restart Bridge
+  while (-not $browserProc.HasExited) {
+    Start-Sleep -Seconds 2
+    if ($bridgeProc.HasExited) {
+      Write-Warn "ตรวจพบ Booth Bridge หยุดทำงานกะทันหัน — กำลังรีสตาร์ตอัตโนมัติ..."
+      $bridgeProc = Start-Process -FilePath "node" `
+        -ArgumentList "--env-file=.env.agent", "src/bridge/index.mjs" `
+        -WorkingDirectory $RepoRoot `
+        -RedirectStandardOutput $outLog `
+        -RedirectStandardError $errLog `
+        -PassThru `
+        -WindowStyle Hidden
+    }
+  }
+
+  Write-Info "ปิดหน้าจอ Kiosk แล้ว — กำลังหยุด Booth Bridge..."
+  if (-not $bridgeProc.HasExited) {
+    Stop-Process -Id $bridgeProc.Id -Force -ErrorAction SilentlyContinue
+  }
+  Write-Ok "ปิดระบบเรียบร้อย"
+}
+
+# --- Main Dispatcher ---
+try {
+  switch ($Action) {
+    "Start"            { Invoke-StartKiosk }
+    "Update"           { Invoke-Update }
+    "Doctor"           { Invoke-Doctor }
+    "InstallAutoStart" { Invoke-InstallAutoStart }
+    "SetupCustomerCF"  { Invoke-SetupCustomerCloudflare }
+    "Stop"             { Invoke-StopAll }
+  }
+} catch {
+  Write-Err $_.Exception.Message
+  exit 1
+}

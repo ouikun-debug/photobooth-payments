@@ -29,11 +29,11 @@ export function openDatabase(databasePath = './data/photobooth.sqlite') {
 }
 
 export function migrateDatabase(db) {
-  const currentVersion = db.pragma('user_version', { simple: true });
-  if (currentVersion >= 1) return;
+  let currentVersion = db.pragma('user_version', { simple: true });
 
-  const runMigrationV1 = db.transaction(() => {
-    db.exec(`
+  if (currentVersion < 1) {
+    const runMigrationV1 = db.transaction(() => {
+      db.exec(`
       CREATE TABLE IF NOT EXISTS booths (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -165,38 +165,38 @@ export function migrateDatabase(db) {
       );
     `);
 
-    // Upgrade legacy v0 tables if migrating an existing SQLite DB
-    if (tableExists(db, 'booths')) {
-      if (!hasColumn(db, 'booths', 'config_json')) {
-        db.exec(`ALTER TABLE booths ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'`);
-      }
-      if (!hasColumn(db, 'booths', 'status_json')) {
-        db.exec(`ALTER TABLE booths ADD COLUMN status_json TEXT NOT NULL DEFAULT '{}'`);
-      }
-    }
-    if (tableExists(db, 'stripe_events') && !hasColumn(db, 'stripe_events', 'outcome')) {
-      db.exec(`ALTER TABLE stripe_events ADD COLUMN outcome TEXT NOT NULL DEFAULT 'processed'`);
-    }
-    if (tableExists(db, 'orders')) {
-      const legacyCols = [
-        ['category_id', 'TEXT'],
-        ['frame_id', 'TEXT'],
-        ['base_amount', 'INTEGER NOT NULL DEFAULT 0'],
-        ['extra_prints', 'INTEGER NOT NULL DEFAULT 0'],
-        ['extra_print_amount', 'INTEGER NOT NULL DEFAULT 0'],
-        ['discount_amount', 'INTEGER NOT NULL DEFAULT 0'],
-        ['payment_method', `TEXT NOT NULL DEFAULT 'promptpay'`],
-        ['voucher_id', 'TEXT'],
-        ['ticket_id', 'TEXT'],
-      ];
-      for (const [col, def] of legacyCols) {
-        if (!hasColumn(db, 'orders', col)) {
-          db.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def}`);
+      // Upgrade legacy v0 tables if migrating an existing SQLite DB
+      if (tableExists(db, 'booths')) {
+        if (!hasColumn(db, 'booths', 'config_json')) {
+          db.exec(`ALTER TABLE booths ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'`);
+        }
+        if (!hasColumn(db, 'booths', 'status_json')) {
+          db.exec(`ALTER TABLE booths ADD COLUMN status_json TEXT NOT NULL DEFAULT '{}'`);
         }
       }
-    }
+      if (tableExists(db, 'stripe_events') && !hasColumn(db, 'stripe_events', 'outcome')) {
+        db.exec(`ALTER TABLE stripe_events ADD COLUMN outcome TEXT NOT NULL DEFAULT 'processed'`);
+      }
+      if (tableExists(db, 'orders')) {
+        const legacyCols = [
+          ['category_id', 'TEXT'],
+          ['frame_id', 'TEXT'],
+          ['base_amount', 'INTEGER NOT NULL DEFAULT 0'],
+          ['extra_prints', 'INTEGER NOT NULL DEFAULT 0'],
+          ['extra_print_amount', 'INTEGER NOT NULL DEFAULT 0'],
+          ['discount_amount', 'INTEGER NOT NULL DEFAULT 0'],
+          ['payment_method', `TEXT NOT NULL DEFAULT 'promptpay'`],
+          ['voucher_id', 'TEXT'],
+          ['ticket_id', 'TEXT'],
+        ];
+        for (const [col, def] of legacyCols) {
+          if (!hasColumn(db, 'orders', col)) {
+            db.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def}`);
+          }
+        }
+      }
 
-    db.exec(`
+      db.exec(`
       CREATE INDEX IF NOT EXISTS orders_booth_created ON orders(booth_id, created_at);
       CREATE INDEX IF NOT EXISTS orders_paid_at ON orders(paid_at);
       CREATE INDEX IF NOT EXISTS orders_pending_created ON orders(created_at) WHERE payment_status = 'pending';
@@ -205,16 +205,55 @@ export function migrateDatabase(db) {
       CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions(expires_at);
     `);
 
-    db.prepare(`INSERT OR IGNORE INTO global_settings (key, value_json, updated_at) VALUES (?, ?, ?)`).run(
-      'booth_config',
-      JSON.stringify(DEFAULT_BOOTH_CONFIG),
-      nowIso(),
-    );
+      db.prepare(`INSERT OR IGNORE INTO global_settings (key, value_json, updated_at) VALUES (?, ?, ?)`).run(
+        'booth_config',
+        JSON.stringify(DEFAULT_BOOTH_CONFIG),
+        nowIso(),
+      );
 
-    db.pragma('user_version = 1');
-  });
+      db.pragma('user_version = 1');
+    });
 
-  runMigrationV1();
+    runMigrationV1();
+    currentVersion = 1;
+  }
+
+  if (currentVersion < 2) {
+    const runMigrationV2 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS releases (
+          id TEXT PRIMARY KEY,
+          platform TEXT NOT NULL DEFAULT 'windows' CHECK(platform IN ('windows')),
+          channel TEXT NOT NULL DEFAULT 'stable' CHECK(channel IN ('stable', 'beta')),
+          version TEXT NOT NULL,
+          commit_sha TEXT,
+          sha256 TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL CHECK(size_bytes > 0),
+          file_name TEXT NOT NULL,
+          release_notes TEXT NOT NULL DEFAULT '',
+          min_node_version TEXT NOT NULL DEFAULT '22.5.0',
+          is_latest INTEGER NOT NULL DEFAULT 0 CHECK(is_latest IN (0, 1)),
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS releases_channel_latest
+          ON releases(platform, channel, is_latest, created_at);
+      `);
+
+      if (tableExists(db, 'booths')) {
+        if (!hasColumn(db, 'booths', 'release_channel')) {
+          db.exec(`ALTER TABLE booths ADD COLUMN release_channel TEXT NOT NULL DEFAULT 'stable'`);
+        }
+        if (!hasColumn(db, 'booths', 'target_release_id')) {
+          db.exec(`ALTER TABLE booths ADD COLUMN target_release_id TEXT`);
+        }
+      }
+
+      db.pragma('user_version = 2');
+    });
+
+    runMigrationV2();
+  }
 }
 
 export function getGlobalBoothConfig(db) {

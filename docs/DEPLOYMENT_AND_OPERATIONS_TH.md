@@ -1,0 +1,398 @@
+# คู่มือระบบ Photo Booth Studio — สถาปัตยกรรม, Flow การทำงาน, การ Deploy บน VPS และเครื่องตู้ Windows
+
+เอกสารนี้รวบรวมภาพรวมระบบทั้งหมด, โดเมนและพอร์ตที่ใช้งานจริง, Flow การทำงานตั้งแต่ต้นจนจบ, วิธีการ Deploy และดูแลเซิร์ฟเวอร์กลางบน **`Host bsm` (`2.31.148.2`)** รวมถึงขั้นตอนการติดตั้งลงเครื่องตู้ **Windows** หลายเครื่อง
+
+---
+
+## 1. ภาพรวมระบบและโดเมนที่เกี่ยวข้อง
+
+ระบบถูกออกแบบเป็น **All-in-One Multi-Booth Photobooth Platform** ที่ทำงานแทนซอฟต์แวร์ถ่ายรูปเดิมได้ครบวงจร โดยแยกออกเป็น 2 ฝั่ง:
+
+```
+┌────────────────────────────────────────────────────────────────────────────┐
+│  1. เซิร์ฟเวอร์กลาง (VPS: Host bsm / 2.31.148.2)                             │
+│                                                                            │
+│  ลูกค้า (มือถือ) / แอดมิน / ตู้ Windows / Stripe Webhook                     │
+│                          │ (HTTPS)                                         │
+│                          ▼                                                 │
+│             Cloudflare Proxy (SSL: Full Strict)                            │
+│                          │ (HTTPS — Wildcard Origin CA)                    │
+│                          ▼                                                 │
+│      bsm-costing-nginx-1 (พอร์ต 80 / 443 ของเครื่อง bsm)                    │
+│        └─ photobooth.betweensunandmoon.coffee ──► 127.0.0.1:8080           │
+│                          │                                                 │
+│                          ▼                                                 │
+│      photobooth-payments-payments-1 (Node.js 22 + Express 5 + SQLite WAL)  │
+│        ├─ Admin Dashboard SPA (/)                                          │
+│        ├─ Branded Download Portal (/d/:downloadToken)                      │
+│        ├─ Stripe PaymentIntent PromptPay + Webhook (/webhooks/stripe)      │
+│        └─ Persistent Volume (/app/data: photobooth.sqlite + media/)        │
+└────────────────────────────────────────────────────────────────────────────┘
+                                   ▲
+                                   │ HTTPS + Bearer BOOTH_TOKEN (เฉพาะเครื่อง)
+┌──────────────────────────────────┴─────────────────────────────────────────┐
+│  2. เครื่องตู้ Windows แต่ละตู้ (booth-01, booth-02, ...)                    │
+│                                                                            │
+│  Chromium (--kiosk http://127.0.0.1:8181)                                  │
+│        └─ React Kiosk Studio (dist/kiosk)                                  │
+│              │ (Localhost Only: 127.0.0.1:8181)                            │
+│              ▼                                                             │
+│  Windows Booth Bridge (src/bridge/index.mjs — ไม่มี native C++ addons)      │
+│        ├─ Local Asset Cache (แคชโลโก้/พื้นหลัง/กรอบ PNG ไว้ในเครื่อง)        │
+│        ├─ Readiness Preflight & Heartbeat (เช็กเน็ต/กล้อง/ปริ้นเตอร์)       │
+│        ├─ Offline Upload Retry Queue (คิวอัปโหลดลงดิสก์ กันเน็ตหลุด)         │
+│        ├─ Hybrid Camera Adapter (WebRTC/UVC/Capture Card หรือ USB DSLR)    │
+│        └─ Silent Windows Printer (PowerShell .NET PrintDocument)           │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+### ตารางโดเมนและ Endpoint ที่เกี่ยวข้องกับระบบ Photobooth
+
+| รายการ | URL / Address | คำอธิบาย |
+|---|---|---|
+| **โดเมนหลัก (Admin Dashboard)** | `https://photobooth.betweensunandmoon.coffee/` | หน้าเว็บหลังบ้านจัดการยอดขาย, บูธ, ธีม, กรอบ, คูปอง และบัตรคิว (เข้า `/admin` จะ redirect มา `/` อัตโนมัติ) |
+| **Healthcheck** | `https://photobooth.betweensunandmoon.coffee/health` | ตรวจสถานะเซิร์ฟเวอร์และการเชื่อมต่อ SQLite (`{"ok":true,"db":"ok"}`) |
+| **Stripe Webhook Endpoint** | `https://photobooth.betweensunandmoon.coffee/webhooks/stripe` | รับ Event ยืนยันการจ่ายเงิน PromptPay และคืนเงินจาก Stripe (ต้องลงทะเบียนใน Stripe Dashboard) |
+| **หน้าดาวน์โหลดรูปลูกค้า** | `https://photobooth.betweensunandmoon.coffee/d/<downloadToken>` | Branded Download Portal ที่ลูกค้าสแกน QR จากตู้เพื่อโหลดรูปกรอบ รูปเดี่ยว GIF หรือส่งเข้าอีเมล |
+| **API สำหรับเครื่องตู้บูธ** | `https://photobooth.betweensunandmoon.coffee/api/booths/<boothId>/*` | ใช้ใน `CENTRAL_API_URL` ของเครื่อง Windows เพื่อดึงคอนฟิก สร้างออเดอร์ และอัปโหลดรูป |
+| **API สำหรับ Admin** | `https://photobooth.betweensunandmoon.coffee/api/admin/*` | ตรวจสอบสิทธิ์ด้วย `HttpOnly; Secure; SameSite=Strict` Cookie หรือ `Bearer ADMIN_TOKEN` |
+| **หน้าจอ Kiosk บนเครื่องตู้** | `http://127.0.0.1:8181/` | เปิดด้วย Chromium โหมด `--kiosk` เฉพาะภายในเครื่อง Windows (กัน DNS rebinding เฉพาะ loopback) |
+
+> **หมายเหตุเกี่ยวกับเครื่อง `bsm` (`2.31.148.2`)**
+> เครื่องนี้ใช้งานร่วมกับบริการอื่นภายใต้ `*.betweensunandmoon.coffee` ดังนี้:
+> - `cost.betweensunandmoon.coffee` → `127.0.0.1:3000` (`bsm-costing-costing-web-1`)
+> - `booth.betweensunandmoon.coffee` → `127.0.0.1:3001` (`dslrbooth-app-1`)
+> - `delivery.betweensunandmoon.coffee` → `127.0.0.1:3002` (`bsm-delivery-delivery-web-1`)
+> - **`photobooth.betweensunandmoon.coffee` → `127.0.0.1:8080` (`photobooth-payments-payments-1`)**
+>
+> ทั้งหมดวิ่งผ่าน Nginx ตัวเดียวกันคือ **`bsm-costing-nginx-1`** ที่ใช้ Cloudflare Origin CA Wildcard Cert (`*.betweensunandmoon.coffee`) **จึงห้ามรัน Caddy (`--profile vps`) บนเครื่อง `bsm`** เพื่อไม่ให้ชนพอร์ต `80`/`443`
+
+---
+
+## 2. การตั้งค่า Cloudflare & Stripe ก่อนเปิดรับเงินจริง
+
+### 2.1 ตั้งค่า Cloudflare DNS & Security
+1. เข้า Cloudflare Dashboard ของโดเมน **`betweensunandmoon.coffee`** → เมนู **DNS** → **Records** → กด **Add record**:
+   - **Type**: `A`
+   - **Name**: `photobooth`
+   - **IPv4 address**: `2.31.148.2`
+   - **Proxy status**: **Proxied** (เมฆสีส้ม)
+2. ตรวจสอบเมนู **SSL/TLS → Overview**: ต้องตั้งเป็น **`Full (strict)`** (ใช้ Wildcard Origin Cert เดิมใน `/opt/bsm-costing/nginx/certs/` ได้เลย)
+3. *(แนะนำ)* หากเปิด **Bot Fight Mode** หรือ **Under Attack Mode** บน Cloudflare ให้เพิ่ม **WAF Custom Rule → Skip** สำหรับ `URI Path equals /webhooks/stripe` เพื่อไม่ให้ Cloudflare บล็อก webhook จาก Stripe
+
+### 2.2 ตั้งค่า Stripe PromptPay & Webhook
+1. เข้า [Stripe Dashboard](https://dashboard.stripe.com) (เลือกโหมด **Test mode** สำหรับทดสอบ หรือ **Live mode** เมื่อเปิดขายจริง)
+2. เปิดใช้งาน **PromptPay** ในเมนู **Settings → Payment methods**
+3. คัดลอก **Secret Key** (`sk_test_...` หรือ `sk_live_...`) จาก **Developers → API keys**
+4. ไปที่ **Developers → Webhooks → Add endpoint**:
+   - **Endpoint URL**: `https://photobooth.betweensunandmoon.coffee/webhooks/stripe`
+   - **Events ที่ต้องเลือก (4 ตัว)**:
+     - `payment_intent.succeeded`
+     - `payment_intent.payment_failed`
+     - `payment_intent.canceled`
+     - `charge.refunded`
+5. คัดลอก **Signing secret** (`whsec_...`) ของ Webhook endpoint ที่สร้าง
+6. นำคีย์ทั้งสองไปใส่ใน `/opt/photobooth-payments/.env` บนเครื่อง `bsm` แล้วสั่ง restart container (ดูหัวข้อ 3.2)
+
+### 2.3 ตั้งค่าการส่งอีเมลให้ลูกค้า (Optional)
+เลือกใช้ได้อย่างใดอย่างหนึ่งโดยกรอกใน `/opt/photobooth-payments/.env`:
+- **Resend (แนะนำ ง่ายสุด)**: ใส่ `RESEND_API_KEY=re_...` และ `EMAIL_FROM="Photo Booth Studio <no-reply@betweensunandmoon.coffee>"`
+- **SMTP ทั่วไป (Gmail App Password / Mailgun / Postmark)**: ใส่ `SMTP_HOST`, `SMTP_PORT=587`, `SMTP_SECURE=false`, `SMTP_USER`, `SMTP_PASS`
+
+---
+
+## 3. การ Deploy และดูแลระบบบน VPS (`Host bsm`)
+
+### 3.1 โครงสร้างไฟล์บนเครื่อง `bsm`
+- โค้ดและ Docker Compose: `/opt/photobooth-payments/`
+- ไฟล์ตัวแปรลับ (สิทธิ์ `600`): `/opt/photobooth-payments/.env`
+- คอนฟิก Nginx vhost: `/opt/bsm-costing/nginx/conf.d/photobooth.conf`
+- ข้อมูลถาวร (SQLite + รูปกรอบ + รูปลูกค้า): Docker Volume `photobooth-payments_photobooth-data` (mount ที่ `/app/data`)
+
+### 3.2 ดู Admin Token และอัปเดตค่า `.env` (Stripe / Email)
+เชื่อมต่อเข้าเครื่อง `bsm` แล้วดูหรือแก้ไขไฟล์ `.env`:
+
+```bash
+# ดู ADMIN_TOKEN ที่ระบบสุ่มไว้ตอน deploy
+ssh bsm "grep '^ADMIN_TOKEN=' /opt/photobooth-payments/.env"
+
+# แก้ไข .env เพื่อใส่ STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET / Email
+ssh bsm "nano /opt/photobooth-payments/.env"
+
+# รีสตาร์ตเฉพาะ container ของ photobooth เพื่อให้ค่าใหม่มีผล
+ssh bsm "cd /opt/photobooth-payments && docker compose up -d --force-recreate"
+```
+
+### 3.3 วิธีอัปเดตโค้ดเวอร์ชันใหม่ขึ้น `bsm`
+จากเครื่อง Mac/Dev ของคุณ (ภายในโฟลเดอร์ repo `photobooth-payments` หลัง `npm run check` และ `git commit` แล้ว):
+
+```bash
+# 1. ส่งโค้ดสะอาดจาก Git HEAD ขึ้นไปทับใน /opt/photobooth-payments (ไม่แตะ .env และไม่แตะข้อมูลใน volume)
+git archive --format=tar HEAD | ssh bsm "tar -xf - -C /opt/photobooth-payments"
+
+# 2. Build image ใหม่และรีสตาร์ตเฉพาะบริการ payments (ไม่แตะ Nginx และไม่กระทบเว็บอื่น)
+ssh bsm "cd /opt/photobooth-payments && docker compose up -d --build"
+
+# 3. ตรวจสุขภาพหลังอัปเดต
+ssh bsm "curl -fsS http://127.0.0.1:8080/health && echo ''"
+```
+
+### 3.4 คำสั่งตรวจสอบ Log, Nginx และสำรองข้อมูล (Backup)
+
+```bash
+# ดู log การทำงานและ webhook แบบเรียลไทม์
+ssh bsm "cd /opt/photobooth-payments && docker compose logs -f --tail=100 payments"
+
+# ตรวจสอบและ reload Nginx (หากมีการแก้ photobooth.conf)
+ssh bsm "docker exec bsm-costing-nginx-1 nginx -t && docker exec bsm-costing-nginx-1 nginx -s reload"
+
+# สำรองข้อมูลฐานข้อมูล SQLite และโฟลเดอร์รูป (สร้างไฟล์ .tar.gz เก็บไว้ที่ /root/backups)
+ssh bsm "mkdir -p /root/backups && docker run --rm -v photobooth-payments_photobooth-data:/data:ro -v /root/backups:/backup alpine tar -czf /backup/photobooth-\$(date +%F-%H%M).tar.gz -C /data ."
+```
+
+---
+
+## 4. การ Deploy ลงเครื่องตู้ Windows แบบ One-Click (รองรับหลายเครื่อง + Windows ทุกรุ่น)
+
+เครื่องตู้ Windows แต่ละเครื่องจะรัน **Windows Booth Bridge (`src/bridge/`)** ที่น้ำหนักเบา (มี dependency แค่ `express` ตัวเดียว **ไม่มี `better-sqlite3` หรือ native C++ addons** จึงไม่ต้องลง Visual Studio Build Tools และไม่ต้องลง Docker บนเครื่องตู้)
+
+### 4.1 ติดตั้งเครื่องตู้ Windows ใหม่ด้วยคำสั่งเดียวผ่านโดเมน (ไม่ต้องใช้ Git, ไม่ต้องใช้ USB)
+
+เปิด **PowerShell** บนเครื่อง Windows 10 (Home/Pro/LTSC) หรือ Windows 11 เครื่องใหม่ แล้ววางคำสั่งเดียว:
+
+```powershell
+irm https://photobooth.betweensunandmoon.coffee/install.ps1 | iex
+```
+
+*(หรือคัดลอกคำสั่งที่ใส่ `BOOTH_ID` และ `BOOTH_TOKEN` ให้พร้อมแล้วจากป๊อปอัปตอนสร้างเครื่องในหน้า Admin Dashboard)*
+
+สคริปต์จะทำงานให้อัตโนมัติครบทุกขั้นตอน:
+1. ถาม `BOOTH_ID` และ `BOOTH_TOKEN` (สิทธิ์เฉพาะเครื่องเดียว ไม่มีคีย์เซิร์ฟเวอร์และไม่ยุ่งกับ Cloudflare ของเรา)
+2. ดาวน์โหลดชุดติดตั้งล่าสุดจาก `https://photobooth.betweensunandmoon.coffee/api/booths/<id>/releases/...` พร้อมตรวจ **SHA-256 Checksum** ก่อนแตกไฟล์
+3. แตกไฟล์ลง `C:\photobooth-payments`, เรียก `Unblock-File`, และสร้าง `.env.agent` แบบ UTF-8 without BOM
+4. เปิด `Start-PhotoBooth.bat` (ติดตั้ง Node.js 22 LTS ให้อัตโนมัติถ้ายังไม่มี ผ่าน `winget` หรือ `.msi` ตรงจาก `nodejs.org`)
+
+### 4.2 ไฟล์ One-Click ที่มีในโฟลเดอร์เครื่องตู้ Windows
+
+| ไฟล์ | หน้าที่ |
+|---|---|
+| **`Start-PhotoBooth.bat`** | **ดับเบิลคลิกเปิดตู้** — ตรวจ/ติดตั้ง Node.js 22, Wizard ตั้งค่าครั้งแรก, เช็กเวอร์ชัน, ปิดโปรเซสค้างพอร์ต `8181`, สตาร์ต Bridge พร้อม Watchdog รีสตาร์ตเอง และเปิด Chrome/Edge เต็มจอ `--kiosk` |
+| **`Update-PhotoBooth.bat`** | **อัปเดตผ่าน Domain OTA (SHA-256 + Auto-Rollback)** — ดึงเวอร์ชันล่าสุดจากโดเมนด้วย `BOOTH_TOKEN` (ห้ามอัปเดตระหว่างลูกค้ากำลังถ่าย), แบ็กอัปเวอร์ชันเดิมลง `data\backup-prev\`, สลับไฟล์โดยไม่แตะ `.env.agent`/`data\bridge\`, ทดสอบสตาร์ต 15 วิ ถ้าพังจะ **Rollback กลับเวอร์ชันเดิมอัตโนมัติ** (รองรับ Git/USB ZIP เป็นโหมดสำรอง) |
+| **`Setup-CustomerCloudflare.bat`** | **ผูก Cloudflare Tunnel ของลูกค้าเอง (Zero-Trust Isolation)** — ติดตั้ง `cloudflared` และลงทะเบียนเป็น Windows Service ด้วย Tunnel Token จาก **บัญชี Cloudflare ของลูกค้าเองเท่านั้น** ไม่มีสิทธิ์และไม่ยุ่งกับบัญชี `betweensunandmoon.coffee` ของเรา |
+| **`Doctor-PhotoBooth.bat`** | **ตรวจสุขภาพเครื่องตู้ 1 คลิก** — เช็ก Windows edition/build, Arch, Node.js, Git, Chrome/Edge, `.env.agent`, ยิงทดสอบ `BOOTH_TOKEN`, เทียบเวอร์ชัน, ตรวจกล้อง USB, ปริ้นเตอร์ และ digiCamControl |
+| **`Install-AutoStart.bat`** | สร้างหรือยกเลิกทางลัดใน `shell:startup` ให้เปิด Kiosk อัตโนมัติทุกครั้งที่เปิดเครื่อง Windows |
+| **`Stop-PhotoBooth.bat`** | ปิดหน้าจอ Kiosk และหยุด Booth Bridge อย่างปลอดภัยในคลิกเดียว |
+
+---
+
+### 4.3 วิธีออกเวอร์ชันใหม่ (Release & Publish ผ่านโดเมน — ไม่เก็บไฟล์ใหญ่ใน Git)
+
+เพื่อไม่ให้ไฟล์ `.zip` / `.msi` / `.exe` ไปทำให้ Git repo ใหญ่เกินลิมิต (Git Large File) เราแยกขั้นตอนปล่อยเวอร์ชันออกจากการ `git push`:
+
+```bash
+# บนเครื่อง Dev: แพ็กไฟล์ Windows Bundle (~2-4 MB ลง release/ ที่ถูก gitignore)
+# และอัปโหลดตรงผ่าน HTTPS ขึ้น https://photobooth.betweensunandmoon.coffee/api/admin/releases
+npm run release:publish
+
+# หรือระบุ channel (stable / beta) และ release notes:
+RELEASE_CHANNEL=beta RELEASE_NOTES="ทดสอบฟิลเตอร์ใหม่" npm run release:publish
+```
+
+จากนั้นใน Admin Dashboard แท็บ **อัปเดต & ตัวติดตั้ง Windows** จะเห็นเวอร์ชันใหม่ + เลข SHA-256 ทันที และสามารถกด **แจ้งอัปเดต** รายเครื่อง หรือให้หน้างานกด `Update-PhotoBooth.bat` เพื่อดึงอัปเดตผ่านโดเมนได้เลย
+
+> **การแยก Cloudflare ของลูกค้า (Customer Cloudflare Isolation & White-Label):**
+> - **ค่าเริ่มต้น**: ตู้ลูกค้าเชื่อมแบบ Outbound HTTPS มาที่ `photobooth.betweensunandmoon.coffee` ด้วย `BOOTH_TOKEN` เท่านั้น ไม่ต้องมี Cloudflare อะไรบนเครื่องตู้เลย
+> - **ถ้าลูกค้าต้องการรีโมตเข้าตู้ตัวเอง**: ให้ลูกค้ารัน `Setup-CustomerCloudflare.bat` (Run as administrator) แล้วใส่ Tunnel Token จากบัญชี Cloudflare Zero Trust ของลูกค้าเอง
+> - **ถ้าลูกค้าต้องการโดเมนดาวน์โหลดรูปเป็นชื่อร้านตัวเอง**: ลูกค้าตั้ง CNAME ใน Cloudflare ของเขาเอง + กรอก `https://photo.customershop.com` ในช่อง **โดเมนดาวน์โหลดของลูกค้าเอง** ของเครื่องบูธนั้นใน Admin Dashboard (QR บนตู้จะออกเป็นโดเมนของร้านลูกค้าทันที)
+
+---
+
+### 4.3 แหล่งดาวน์โหลดโปรแกรมที่เกี่ยวข้อง (กรณีติดตั้งเองหรือเครื่องไม่มีอินเทอร์เน็ตบางส่วน)
+
+| โปรแกรม | จำเป็นไหม? | แหล่งดาวน์โหลดอย่างเป็นทางการ |
+|---|---|---|
+| **Node.js 22 LTS** (`>= 22.5`) | **จำเป็น** *(สคริปต์ติดตั้งให้อัตโนมัติได้)* | [https://nodejs.org/en/download](https://nodejs.org/en/download) (เลือก v22 LTS Windows Installer `.msi` `x64` หรือ `ARM64`) |
+| **Google Chrome** *(หรือใช้ Edge ที่มากับเครื่อง)* | **แนะนำ** | [https://www.google.com/chrome/](https://www.google.com/chrome/) |
+| **Git for Windows** | **ไม่จำเป็น** (ใช้เฉพาะกรณีอยากอัปเดตผ่าน `git pull`) | [https://git-scm.com/download/win](https://git-scm.com/download/win) |
+| **digiCamControl** | **เฉพาะตู้ที่ใช้กล้อง USB DSLR ตรง** | [https://digicamcontrol.com/download](https://digicamcontrol.com/download) (เปิด Webserver พอร์ต `5513`) |
+| **ไดรเวอร์ปริ้นเตอร์ความร้อน** | **เฉพาะตู้ที่มีปริ้นเตอร์** | เว็บผู้ผลิต เช่น DNP DS-RX1HS / HiTi / Canon Selphy (ตั้งขนาดกระดาษ `4x6` หรือ `2x6 cut` ใน Printer Preferences) |
+
+---
+
+### 4.4 รายละเอียดความแตกต่างระหว่าง Windows แต่ละรุ่นที่สคริปต์จัดการให้แล้ว
+
+1. **Windows 10 LTSC / Windows 10 รุ่นเก่าที่ไม่มี `winget` vs Windows 11**:
+   - สคริปต์จะลองติดตั้ง Node.js 22 ผ่าน `winget` ก่อน แต่ถ้าไม่มี `winget` จะสลับไป **ดาวน์โหลด `.msi` ตรงจาก `https://nodejs.org/dist/`** (เลือก `x64` หรือ `arm64` ตามเครื่องอัตโนมัติ) พร้อมบังคับเปิด TLS 1.2 สำหรับ Windows 10 รุ่นเก่า
+2. **PowerShell 5.1 (ติดมากับ Win10/11) vs PowerShell 7 (`pwsh`)**:
+   - สคริปต์ `scripts/windows-bootstrap.ps1` เขียนให้รองรับ PowerShell 5.1 ขึ้นไปทั้งหมด และเขียนไฟล์ `.env.agent` แบบ **UTF-8 without BOM** (กันบั๊กคลาสสิกของ PS 5.1 ที่ใส่ BOM จน Node `--env-file` อ่านคีย์บรรทัดแรกไม่ได้)
+   - การพิมพ์เงียบใน `src/bridge/printer.mjs` เรียก `powershell.exe` (5.1) เสมอ เพราะมี `.NET System.Drawing.Printing` ติดตั้งในตัวทั้ง Win10 และ Win11 (พร้อมตรวจ `PrinterSettings.IsValid` และหมุนแนวตั้ง/แนวนอนอัตโนมัติตามสัดส่วนรูป)
+3. **PowerShell ExecutionPolicy & ภาษาไทยในหน้าต่าง CMD**:
+   - ไฟล์ `.bat` ทุกตัวตั้ง `chcp 65001` (UTF-8) และเรียก `-ExecutionPolicy Bypass` ให้เอง จึงดับเบิลคลิกได้เลยไม่ต้องไปแก้ policy ของ Windows
+4. **ตำแหน่งติดตั้ง Chrome / Edge ที่ต่างกันในแต่ละเครื่อง**:
+   - สคริปต์ไล่หาอัตโนมัติทั้ง 6 ตำแหน่ง (`Program Files`, `Program Files (x86)`, `%LOCALAPPDATA%` แบบ per-user, Edge 64/32-bit, Brave) และรองรับการระบุ `BROWSER_PATH=` เองใน `.env.agent`
+5. **จอ High-DPI (125% / 150% บนจอ Touch/Surface)**:
+   - หากหน้าจอ Kiosk ดูซูมเกินไป ให้ใส่ `KIOSK_SCALE_FACTOR=1` ใน `.env.agent`
+6. **สิทธิ์กล้องใน Windows 10/11 Privacy**:
+   - Chrome Kiosk เปิด flag `--use-fake-ui-for-media-stream` เพื่อไม่ให้ขึ้นป๊อปอัปถามสิทธิ์ แต่ต้องเปิดสวิตช์ **Settings → Privacy & security → Camera → Let desktop apps access your camera** บน Windows ด้วย
+7. **การตรวจว่าโปรแกรมบนตู้เป็นเวอร์ชันล่าสุดหรือยัง**:
+   - ทั้งเซิร์ฟเวอร์กลาง (`/health` ส่ง `version` + `commit`) และเครื่องตู้ (`version.json` / `src/bridge/index.mjs`) เก็บเลขเวอร์ชันตรงกัน ทุกครั้งที่เปิด `Start-PhotoBooth.bat` หรือ `Doctor-PhotoBooth.bat` ระบบจะเทียบเวอร์ชันกับเซิร์ฟเวอร์กลางให้ทันทีและแจ้งเตือนหากเครื่องตู้เก่ากว่า
+
+### 4.5 ตัวอย่างไฟล์ `.env.agent` แยกเฉพาะแต่ละเครื่องตู้
+
+```env
+CENTRAL_API_URL=https://photobooth.betweensunandmoon.coffee
+BOOTH_ID=booth-01
+BOOTH_TOKEN=วาง_BOOTH_TOKEN_ของเครื่องนี้ที่นี่
+LOCAL_PORT=8181
+BRIDGE_DATA_DIR=./data/bridge
+
+# ชื่อปริ้นเตอร์ใน Windows (ปล่อยว่าง = ใช้ Default Printer ของ Windows)
+PRINTER_NAME=
+PRINT_DRY_RUN=false
+
+# ตั้งค่ากล้อง USB DSLR (ใส่เฉพาะกรณีเลือกโหมด dslr ใน Admin Dashboard)
+DSLR_API_URL=http://127.0.0.1:5513
+DSLR_CAPTURE_DIR=
+DSLR_CAPTURE_CMD=
+
+# ตั้งค่าเสริมสำหรับ Windows (เว้นว่างได้)
+BROWSER_PATH=
+KIOSK_SCALE_FACTOR=
+BOOTH_BUNDLE_URL=
+```
+
+---
+
+## 5. Flow การทำงานทั้งหมดของระบบ (End-to-End Flows)
+
+### 5.1 Flow ฝั่งแอดมิน: ตั้งค่าระบบและควบคุมหลายเครื่องจากระยะไกล
+
+```
+แอดมินเปิด https://photobooth.betweensunandmoon.coffee/
+  │
+  ├─ 1. ล็อกอินด้วย ADMIN_TOKEN ──► เซิร์ฟเวอร์ออก HttpOnly; Secure; SameSite=Strict Cookie
+  │
+  ├─ 2. แท็บ "เครื่องบูธ & ธีม Kiosk"
+  │     ├─ ลงทะเบียนเครื่องใหม่ (ได้ BOOTH_TOKEN) / ปิดใช้งาน / Rotate Token
+  │     ├─ ตั้งค่า Global Default หรือOverride เฉพาะเครื่อง (Per-Booth):
+  │     │    • แบรนด์, โลโก้, ภาพพื้นหลัง, ชุดสี (Primary/Secondary/Background/Text)
+  │     │    • หน้า Welcome (หัวข้อ, คำอธิบาย, ข้อความ/สี/ตำแหน่งปุ่มเริ่ม)
+  │     │    • ป๊อปอัปโปรโมชัน (รูป + ข้อความ + ปุ่มปิด)
+  │     │    • หน้าแนะนำวิธีใช้งาน (Tutorial Steps เปิด/ปิดได้)
+  │     │    • โหมดสตูดิโอ (เวลานับถอยหลัง, เปิด/ปิด Retake, ฟิลเตอร์, GIF, กล้อง WebRTC/DSLR, Idle Reset)
+  │     │    • ตั้งค่าปริ้นเตอร์ (เปิด/ปิด, ชื่อปริ้นเตอร์, ขนาดกระดาษ 4x6 / 2x6)
+  │     │    • ตั้งค่าหน้าดาวน์โหลด (ข้อความท้ายหน้า, เปิด/ปิดส่งอีเมล, จำนวนวันเก็บรูป)
+  │     └─ เครื่องตู้ทุกเครื่องจะดึงคอนฟิกใหม่ไปอัปเดตอัตโนมัติภายใน 60 วินาที
+  │
+  ├─ 3. แท็บ "หมวดหมู่ & กรอบรูป"
+  │     ├─ สร้างหมวดหมู่และราคา (หน่วยบาท แปลงเก็บเป็นสตางค์จำนวนเต็มบนเซิร์ฟเวอร์)
+  │     │    เช่น Classic 4-Cut ฿100, ปริ้นเพิ่มได้ใบละ +฿50 สูงสุด 5 ใบ
+  │     └─ สร้างกรอบรูปด้วย Visual Slot Editor:
+  │          • เลือก Preset (2x6 Strip 4 ช่อง, 4x6 Grid 2x2, 4x6 Double, 4x6 Portrait)
+  │          • อัปโหลดไฟล์ PNG กรอบโปร่งใส (Transparent Overlay)
+  │          • คลิกปรับพิกัด X, Y, กว้าง, สูง, มุมหมุน ของแต่ละช่องรูป
+  │          • เลือกได้ว่าจะให้กรอบนี้แสดงทุกเครื่อง หรือเฉพาะบางเครื่องบูธ
+  │
+  ├─ 4. แท็บ "คูปอง & บัตรคิว QR"
+  │     ├─ สร้าง Voucher: ฟรี 100% / ลดเป็นบาท / ลดเป็น % + จำกัดจำนวนครั้ง + วันหมดอายุ
+  │     └─ ออกบัตรคิวแคชเชียร์ (Cashier Ticket QR) ทีละ 1–50 ใบ (กำหนดหมวดหมู่/แถมใบปริ้น)
+  │          พร้อมหน้าจัดเลย์เอาต์สำหรับสั่งพิมพ์ (`window.print()`) แจกหน้าเคาน์เตอร์
+  │
+  └─ 5. แท็บ "ภาพรวม & ยอดขาย"
+        ├─ กรองตามช่วงวันที่ (เวลาไทย UTC+7), เครื่องบูธ, สถานะ, หรือค้นหา Order/PaymentIntent
+        ├─ ดูสถานะออนไลน์/ออฟไลน์ + กล้อง/ปริ้นเตอร์ของแต่ละเครื่องแบบเรียลไทม์
+        ├─ จัดการกรณีผิดปกติ (paid_after_cancel / failed): กด Retry หรือ Mark Refunded
+        └─ Export รายการออเดอร์เป็นไฟล์ CSV (รองรับภาษาไทยใน Excel + กัน CSV formula injection)
+```
+
+---
+
+### 5.2 Flow ฝั่งลูกค้าหน้าตู้ Kiosk (7 หน้าจอครบวงจร)
+
+```
+[Preflight Check] Booth Bridge เช็กเน็ตถึงเซิร์ฟเวอร์กลาง + กล้องพร้อม
+   ├─ ถ้าไม่พร้อม ──► แสดงหน้าจอพักเครื่องชั่วคราว (ห้ามลูกค้าสแกนจ่ายเงินตอนเครื่องไม่พร้อม)
+   └─ ถ้าพร้อม ────► เข้าหน้าจอที่ 1
+         │
+         ▼
+[หน้าจอ 1: Welcome] แสดงธีม/โลโก้/พื้นหลังของร้าน + (Optional) ป๊อปอัปโปรโมชัน
+         │ แตะ "เริ่มถ่ายรูป"
+         ▼
+[หน้าจอ 2: Tutorial] (Optional) แสดงขั้นตอนการใช้งานตามที่ตั้งไว้ใน Admin
+         │
+         ▼
+[หน้าจอ 3: Select Frame & Extra Prints]
+  • เลือกหมวดหมู่กรอบ + เลือกลายกรอบ (เห็นตัวอย่างช่องรูป + Overlay ที่แคชไว้ในเครื่อง)
+  • กด +/- เพิ่มจำนวนใบปริ้น (ระบบคำนวณยอดประมาณการให้เห็นทันที)
+         │ แตะ "ดำเนินการชำระเงิน"
+         ▼
+[หน้าจอ 4: 3-Way Paywall] (เซิร์ฟเวอร์คำนวณราคาสุทธิเป็นสตางค์เสมอ)
+  ├── ช่องทาง A: PromptPay Inline QR
+  │     • Bridge ส่ง order ไปเซิร์ฟเวอร์กลาง → สร้าง Stripe PaymentIntent (THB PromptPay)
+  │     • แสดง QR code ตรงกลางหน้าจอ Kiosk (ไม่มี popup ออกนอกเบราว์เซอร์) พร้อมเวลานับถอยหลัง
+  │     • ลูกค้าสแกนจ่ายด้วยแอปธนาคาร → Stripe ยิง Signed Webhook เข้า /webhooks/stripe
+  │     • Kiosk poll สถานะทุก 1.5 วิ พอเห็น `paid` → ปลดล็อกเข้าหน้าถ่ายรูปทันที!
+  ├── ช่องทาง B: โค้ดส่วนลด (Voucher)
+  │     • ลดบางส่วน → คำนวณยอดใหม่และสร้าง PromptPay QR ยอดหลังหักส่วนลด
+  │     • ฟรี 100% → ตัดสิทธิ์แบบ Atomic Transaction และข้ามไปหน้าถ่ายรูปทันที
+  └── ช่องทาง C: สแกนบัตรคิวแคชเชียร์ (Cashier Ticket QR)
+        • ชู QR บัตรคิวหน้ากล้อง (jsQR) หรือยิงบาร์โค้ด/พิมพ์รหัส `TKT-...`
+        • ตัดสิทธิ์ใช้ครั้งเดียวแบบ Atomic Transaction และเข้าหน้าถ่ายรูปทันที
+         │
+         ▼
+[หน้าจอ 5: Capture Studio]
+  • แจ้งสถานะออเดอร์เป็น `capturing`
+  • แสดงภาพ Live Preview จากกล้อง + นับถอยหลัง + เอฟเฟกต์แฟลช ถ่ายจนครบจำนวนช่องของกรอบ
+  • รองรับทั้งกล้อง WebRTC/UVC/HDMI Capture Card และกล้อง USB DSLR ผ่าน Bridge
+         │
+         ▼
+[หน้าจอ 6: Review, Per-Photo Retake & Filters]
+  • เรนเดอร์ตัวอย่างรูปในกรอบจริงแบบเรียลไทม์
+  • แตะที่รูปใดก็ได้เพื่อ **ถ่ายซ่อมเฉพาะรูปนั้น (Retake)** โดยไม่ต้องถ่ายใหม่ทั้งชุด
+  • เลือกฟิลเตอร์ (ปกติ, โทนอุ่น, สดใส, ฟิล์ม, พาสเทล, ขาวดำ)
+         │ แตะ "ยืนยัน ปริ้นและรับไฟล์ดิจิทัล"
+         ▼
+[หน้าจอ 7: Final Result, Auto-Print & QR/Email Sharing]
+  1. Kiosk รวมรูปความละเอียดสูงเข้ากรอบ PNG (`composer.ts`) + สร้างไฟล์ Animated GIF89a
+  2. สั่งพิมพ์เงียบผ่าน Bridge (`POST /api/print` → PowerShell `.NET PrintDocument`) ตามจำนวนใบที่จ่าย
+  3. อัปโหลดรูปกรอบ + รูปเดี่ยว + GIF ขึ้นเซิร์ฟเวอร์กลาง (`POST /api/sessions`)
+     • เซิร์ฟเวอร์สร้าง `download_token` แบบสุ่ม 128-bit และอัปเดตออเดอร์เป็น `completed`
+     • หากเน็ตที่หน้างานหลุดชั่วคราว Bridge จะเก็บไฟล์ลง **Offline Disk Queue** แล้วอัปโหลดซ้ำอัตโนมัติเมื่อเน็ตกลับมา
+  4. แสดง **QR ดาวน์โหลดรูป** + ช่องกรอกอีเมลส่งลิงก์ให้ลูกค้า
+  5. นับถอยหลัง (Idle Reset) แล้วเคลียร์สถานะกลับไปหน้า Welcome รอลูกค้าคนถัดไป
+```
+
+---
+
+### 5.3 Flow การเงิน, ความปลอดภัย และกรณีฉุกเฉิน (Money & Reliability Invariants)
+
+1. **เซิร์ฟเวอร์คำนวณเงินเอง 100% เป็นสตางค์ (`integer`)**: เครื่องตู้ส่งมาแค่ `frameId`, `extraPrints`, `voucherCode` / `ticketCode` — ไม่เคยเชื่อราคาจากฝั่ง client
+2. **Webhook ที่มีลายเซ็น Stripe เป็นแหล่งความจริงเดียว**: ตรวจ signature บน raw body + ตรวจ `amount`, `currency === 'thb'`, `order_id`, `booth_id` + เก็บ `stripe_events` ป้องกันยิงซ้ำ (idempotent)
+3. **กันกรณีลูกค้าจ่ายเงินช้าหลังหมดเวลา (`paid_after_cancel`)**: หากออเดอร์ถูกยกเลิก/หมดเวลาไปแล้วแต่มีเงินโอนเข้าทีหลัง ระบบจะ **ไม่กลืนเงียบ** แต่จะติดธง `paid_after_cancel` แสดงแถบแจ้งเตือนสีเหลืองบน Admin Dashboard เพื่อให้แอดมินกด **Retry** (ให้ลูกค้าถ่ายต่อ) หรือ **Mark Refunded** หลังคืนเงิน
+4. **กันคูปองและบัตรคิวถูกใช้ซ้ำพร้อมกัน**: ตัดสิทธิ์ด้วย SQLite Transaction + `WHERE` guard (`used_count < max_uses` และ `status = 'unused'`)
+5. **ลบไฟล์อัตโนมัติตามกำหนด (Retention Cleanup)**: Background worker จะลบรูปที่หมดอายุออกจากดิสก์อัตโนมัติ (หน้า `/d/:token` จะแสดง `410 หมดอายุแล้ว`) แต่ยังเก็บบัญชีรายรับและประวัติออเดอร์ไว้ครบถ้วน และ reconcile ออเดอร์ PromptPay ที่ค้างเกิน 20 นาที
+
+---
+
+### 5.4 Flow ฝั่งลูกค้า: Branded Download Portal (`/d/:downloadToken`)
+
+1. ลูกค้าสแกน QR ที่หน้าตู้ → เปิด `https://photobooth.betweensunandmoon.coffee/d/<token>`
+2. หน้าเว็บแสดงโลโก้, สีธีม และข้อความท้ายหน้าของร้านโดยอัตโนมัติ
+3. ลูกค้าสามารถ:
+   - กด **ดาวน์โหลดรูปกรอบ** (`photobooth-framed.png`)
+   - กด **ดาวน์โหลด GIF** (`photobooth-live.gif`)
+   - กด **ดาวน์โหลดรูปเดี่ยวทีละรูป**
+   - กรอกอีเมลเพื่อรับลิงก์ดาวน์โหลดเก็บไว้เปิดภายหลัง
+
+---
+
+## 6. คู่มือแก้ปัญหาเบื้องต้น (Troubleshooting)
+
+| อาการที่พบ | สาเหตุที่เป็นไปได้ | วิธีตรวจสอบ / แก้ไข |
+|---|---|---|
+| หน้าตู้ขึ้น **"เครื่องบูธไม่พร้อมรับชำระเงินชั่วคราว"** | อินเทอร์เน็ตหลุด, `BOOTH_TOKEN` ผิด/ถูก Rotate, หรือกล้อง DSLR ไม่ได้เปิด Webserver | เช็ก `http://127.0.0.1:8181/api/readiness` ในเครื่องตู้ และเช็ก `CENTRAL_API_URL` / `BOOTH_TOKEN` ใน `.env.agent` |
+| สแกนจ่าย PromptPay แล้วแต่หน้าตู้ไม่ขยับ | ยังไม่ได้ใส่ `STRIPE_WEBHOOK_SECRET` ที่ถูกต้อง หรือยังไม่ได้เพิ่ม Webhook Endpoint ใน Stripe หรือ Cloudflare Bot Fight Mode บล็อก `/webhooks/stripe` | ดู log บน `bsm`: `docker compose logs -f payments` และเช็กหน้า **Stripe Dashboard → Webhooks → Recent deliveries** |
+| เปิด `https://photobooth.betweensunandmoon.coffee` ไม่ได้ | ยังไม่ได้เพิ่ม A Record `photobooth` → `2.31.148.2` ใน Cloudflare DNS | เพิ่ม A Record ใน Cloudflare (Proxied) แล้วทดสอบ `curl https://photobooth.betweensunandmoon.coffee/health` |
+| อัปโหลดรูปจากตู้ไม่ผ่าน (HTTP 413) | ขนาดไฟล์เกินขีดจำกัดของ proxy | ตรวจ `client_max_body_size 50M;` ใน `/opt/bsm-costing/nginx/conf.d/photobooth.conf` |
+| ปริ้นไม่ออกบนเครื่อง Windows | ชื่อปริ้นเตอร์ไม่ตรง หรือไม่มี Default Printer หรือไดรเวอร์ค้างคิว | ตั้ง Default Printer ใน Windows หรือระบุชื่อปริ้นเตอร์ให้ตรงเป๊ะใน `WINDOWS_PRINTER_NAME` / Admin Dashboard แล้วทดสอบสั่งพิมพ์ |
+| หน้า Admin ขึ้นแจ้งเตือน `paid_after_cancel` | ลูกค้ากดยกเลิก/QR หมดเวลา แต่โอนเงินเข้ามาพอดี | ตรวจสอบรายการในแท็บ **ภาพรวม & ยอดขาย** → กด **Retry** เพื่อให้ตู้ถ่ายรูปได้ หรือคืนเงินใน Stripe แล้วกด **Mark Refunded** |

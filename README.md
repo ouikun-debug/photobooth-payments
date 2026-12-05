@@ -9,7 +9,7 @@ All-in-one, multi-booth self-service photobooth platform (inspired by Boothlab v
 - **Windows Booth Bridge (`src/bridge/`)**: Lightweight Node.js loopback service (`127.0.0.1:8181`) with **zero native SQLite/C++ dependencies**, local asset caching, readiness preflight, optional USB DSLR adapter (`digiCamControl` / CLI), silent Windows printing, and persistent media upload retry queue.
 - **Kiosk Studio (`web/kiosk/`)**: React + Vite (TypeScript) full-screen touch SPA for `Chromium --kiosk` covering Welcome -> Tutorial -> Frame & Extra Print Picker -> 3-Way Paywall (Inline PromptPay QR / Voucher / Ticket Scan) -> Multi-Camera Capture -> Per-Photo Retake & Filters -> Auto-Print & Branded QR/Email Sharing.
 
-See [`AGENTS.md`](AGENTS.md) for repository rules and invariants, [`docs/architecture.md`](docs/architecture.md) for system design and data model, and [`docs/kiosk-and-hardware.md`](docs/kiosk-and-hardware.md) for kiosk flow, hybrid camera, and printer details.
+See [`AGENTS.md`](AGENTS.md) for repository rules and invariants, [`docs/architecture.md`](docs/architecture.md) for system design and data model, [`docs/kiosk-and-hardware.md`](docs/kiosk-and-hardware.md) for kiosk flow, hybrid camera, and printer details, and [`docs/DEPLOYMENT_AND_OPERATIONS_TH.md`](docs/DEPLOYMENT_AND_OPERATIONS_TH.md) for the complete Thai deployment & operations handbook (`photobooth.betweensunandmoon.coffee`, VPS `bsm`, and Windows multi-booth setup).
 
 ## Requirements & Tooling
 

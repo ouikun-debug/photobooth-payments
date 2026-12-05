@@ -49,6 +49,7 @@ export interface BoothConfig {
     footerText: string;
     emailEnabled: boolean;
     retentionDays: number;
+    customBaseUrl?: string;
   };
 }
 

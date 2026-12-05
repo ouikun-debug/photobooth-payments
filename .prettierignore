@@ -1,6 +1,7 @@
 node_modules/
 src/bridge/node_modules/
 dist/
+release/
 data/
 certs/
 package-lock.json

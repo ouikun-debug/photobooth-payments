@@ -1,14 +1,44 @@
+# Environment & secrets (root and nested folders)
 .env
 .env.*
+**/.env
+**/.env.*
 !.env.example
 !.env.agent.example
+!**/.env.example
+!**/.env.agent.example
+
+# Dependencies & build artifacts
 node_modules/
 src/bridge/node_modules/
+dist/
+release/
+coverage/
+
+# Binary archives & installers (never commit large binaries to Git)
+*.zip
+*.msi
+*.exe
+*.dmg
+
+# Runtime data, media, SQLite & backups
 data/
 logs/
+backups/
+tmp/
+*.db
+*.sqlite*
+*.log
+npm-debug.log*
+
+# TLS certificates & private keys
 certs/
 *.pem
 *.key
-*.db
-*.sqlite*
-dist/
+*.crt
+*.p12
+*.pfx
+
+# OS files
+.DS_Store
+Thumbs.db

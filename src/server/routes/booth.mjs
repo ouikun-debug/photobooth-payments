@@ -22,6 +22,21 @@ function isFrameAllowedForBooth(frameRow, boothId) {
   return !Array.isArray(ids) || ids.length === 0 || ids.includes(boothId);
 }
 
+export function resolveDownloadBaseUrl(effectiveConfig, fallbackPublicBaseUrl) {
+  const raw = String(effectiveConfig?.download?.customBaseUrl || '').trim();
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // fall back to default publicBaseUrl
+    }
+  }
+  return String(fallbackPublicBaseUrl || '').replace(/\/+$/, '');
+}
+
 export function createBoothRouter({
   db,
   stripe,
@@ -43,10 +58,17 @@ export function createBoothRouter({
       cameraReady: Boolean(status.cameraReady),
       printerReady: Boolean(status.printerReady),
       activeOrderId: typeof status.activeOrderId === 'string' ? status.activeOrderId : null,
-      bridgeVersion: typeof status.bridgeVersion === 'string' ? status.bridgeVersion.slice(0, 32) : '1.0.0',
+      bridgeVersion: typeof status.bridgeVersion === 'string' ? status.bridgeVersion.slice(0, 48) : '1.0.0',
       updatedAt: nowIso(),
     });
-    return res.json({ ok: true, serverTime: nowIso() });
+    const pendingUpdate = Boolean(req.booth.target_release_id);
+    return res.json({
+      ok: true,
+      serverTime: nowIso(),
+      releaseChannel: req.booth.release_channel || 'stable',
+      pendingUpdate,
+      targetReleaseId: req.booth.target_release_id || null,
+    });
   });
 
   // --- Remote Booth Config + Categories + Frames ---
@@ -460,10 +482,14 @@ export function createBoothRouter({
     if (!order) return res.status(404).json({ error: 'order_not_found' });
     if (order.payment_status !== 'paid') return res.status(409).json({ error: 'order_not_paid' });
 
+    const globalCfg = getGlobalBoothConfig(db);
+    const effective = mergeBoothConfig(globalCfg, parseJsonSafe(req.booth.config_json, {}));
+    const downloadBase = resolveDownloadBaseUrl(effective, publicBaseUrl);
+
     // Idempotent retry: if session already exists for this order, return it
     const existingSession = db.prepare(`SELECT * FROM sessions WHERE order_id = ?`).get(order.id);
     if (existingSession) {
-      const downloadUrl = `${publicBaseUrl}/d/${existingSession.download_token}`;
+      const downloadUrl = `${downloadBase}/d/${existingSession.download_token}`;
       const qrDataUrl = await QRCode.toDataURL(downloadUrl, { width: 320, margin: 1 });
       return res.json({
         sessionId: existingSession.id,
@@ -504,8 +530,6 @@ export function createBoothRouter({
       }
     }
 
-    const globalCfg = getGlobalBoothConfig(db);
-    const effective = mergeBoothConfig(globalCfg, parseJsonSafe(req.booth.config_json, {}));
     const retentionDays = Math.max(1, Math.min(365, Number(effective.download?.retentionDays || 30)));
     const completedAt = nowIso();
     const expiresAt = new Date(Date.now() + retentionDays * 86_400_000).toISOString();
@@ -542,7 +566,7 @@ export function createBoothRouter({
       ).run(completedAt, order.id);
     })();
 
-    const downloadUrl = `${publicBaseUrl}/d/${downloadToken}`;
+    const downloadUrl = `${downloadBase}/d/${downloadToken}`;
     const qrDataUrl = await QRCode.toDataURL(downloadUrl, { width: 320, margin: 1 });
 
     return res.status(201).json({
@@ -566,7 +590,7 @@ export function createBoothRouter({
     if (!session) return res.status(404).json({ error: 'session_not_found' });
 
     const effective = mergeBoothConfig(getGlobalBoothConfig(db), parseJsonSafe(req.booth.config_json, {}));
-    const downloadUrl = `${publicBaseUrl}/d/${session.download_token}`;
+    const downloadUrl = `${resolveDownloadBaseUrl(effective, publicBaseUrl)}/d/${session.download_token}`;
 
     try {
       await mailer.sendDownloadEmail({

@@ -757,17 +757,31 @@ export function BoothsBrandingTab() {
                     }
                   />
                 </div>
-                <label className="row" style={{ cursor: 'pointer', alignSelf: 'end', paddingBottom: 8 }}>
+                <div className="field">
+                  <label>โดเมนดาวน์โหลดของลูกค้าเอง (Custom Domain HTTPS — เว้นว่างใช้โดเมนหลัก)</label>
                   <input
-                    type="checkbox"
-                    checked={draft.download.emailEnabled}
+                    value={draft.download.customBaseUrl || ''}
                     onChange={(e) =>
-                      setDraft({ ...draft, download: { ...draft.download, emailEnabled: e.target.checked } })
+                      setDraft({
+                        ...draft,
+                        download: { ...draft.download, customBaseUrl: e.target.value },
+                      })
                     }
+                    placeholder="เช่น https://photo.customershop.com"
                   />
-                  <span>เปิดให้ลูกค้าส่งลิงก์รูปเข้าอีเมล</span>
-                </label>
+                </div>
               </div>
+
+              <label className="row" style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={draft.download.emailEnabled}
+                  onChange={(e) =>
+                    setDraft({ ...draft, download: { ...draft.download, emailEnabled: e.target.checked } })
+                  }
+                />
+                <span>เปิดให้ลูกค้าส่งลิงก์รูปเข้าอีเมล</span>
+              </label>
             </div>
           </div>
         )}
@@ -790,6 +804,27 @@ export function BoothsBrandingTab() {
                   }}
                 >
                   <Copy size={14} /> {copied ? 'คัดลอกแล้ว' : 'คัดลอก'}
+                </button>
+              </div>
+            </div>
+            <div className="field">
+              <label>คำสั่งติดตั้ง Windows แบบ 1 คลิก (วางใน PowerShell บนเครื่องตู้ได้ทันที)</label>
+              <div className="row">
+                <input
+                  readOnly
+                  value={`$env:PB_BOOTH_ID="${tokenModal.boothId}"; $env:PB_BOOTH_TOKEN="${tokenModal.token}"; irm ${window.location.origin}/install.ps1 | iex`}
+                  style={{ flex: 1, fontFamily: 'monospace', fontSize: 12 }}
+                />
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={async () => {
+                    const cmd = `$env:PB_BOOTH_ID="${tokenModal.boothId}"; $env:PB_BOOTH_TOKEN="${tokenModal.token}"; irm ${window.location.origin}/install.ps1 | iex`;
+                    await navigator.clipboard.writeText(cmd).catch(() => {});
+                    setCopied(true);
+                  }}
+                >
+                  <Copy size={14} /> คัดลอกคำสั่ง
                 </button>
               </div>
             </div>

@@ -6,11 +6,18 @@ import prettierConfig from 'eslint-config-prettier';
 
 export default [
   {
-    ignores: ['dist/**', 'node_modules/**', 'src/bridge/node_modules/**', 'data/**', 'public/**'],
+    ignores: [
+      'dist/**',
+      'release/**',
+      'node_modules/**',
+      'src/bridge/node_modules/**',
+      'data/**',
+      'public/**',
+    ],
   },
   js.configs.recommended,
   {
-    files: ['src/**/*.mjs', 'tests/**/*.mjs', 'eslint.config.mjs'],
+    files: ['src/**/*.mjs', 'scripts/**/*.mjs', 'tests/**/*.mjs', 'eslint.config.mjs'],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: 'module',
