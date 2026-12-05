@@ -5,11 +5,12 @@ import { createAdminSessionManager, createBoothAuth, createRateLimiter, getClien
 import { mountStripeWebhook } from './webhooks.mjs';
 import { createAdminRouter } from './routes/admin.mjs';
 import { createOwnersRouter } from './routes/owners.mjs';
+import { createStorageAdminRouter } from './routes/storage-admin.mjs';
 import { createBoothRouter } from './routes/booth.mjs';
 import { createPublicRouter } from './routes/public.mjs';
 import { mountReleaseRoutes } from './routes/releases.mjs';
 
-export function createApp({ db, stripe, mediaStore, mailer, config }) {
+export function createApp({ db, stripe, mediaStore, mailer, backupManager = null, config }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -103,6 +104,20 @@ export function createApp({ db, stripe, mediaStore, mailer, config }) {
       adminAuth,
       loginLimiter,
       publicBaseUrl,
+    }),
+  );
+
+  app.use(
+    '/api/admin',
+    createStorageAdminRouter({
+      db,
+      adminAuth,
+      mediaStore,
+      backupManager,
+      databasePath: config.databasePath,
+      releasesDir: config.releasesDir,
+      maxMediaGb: config.maxMediaGb ?? 150,
+      backupIntervalHours: config.backupIntervalHours ?? 24,
     }),
   );
 

@@ -278,7 +278,14 @@ curl -fsS https://photobooth.betweensunandmoon.coffee/health
 
 ---
 
-## 6. หมายเหตุเรื่องฐานข้อมูล (SQLite WAL ในปัจจุบัน vs PostgreSQL)
+## 6. การป้องกันข้อมูลบวมและการสำรองฐานข้อมูล (Storage Guard & SQLite Backup)
 
-- **ปัจจุบันระบบใช้ SQLite (`better-sqlite3`, โหมด `WAL`, `foreign_keys = ON`, `busy_timeout = 5000`)** เก็บไว้ที่ `/app/data/photobooth.sqlite` บน Docker Volume ของเซิร์ฟเวอร์กลาง ซึ่งรองรับงาน Single-VPS ได้หลายร้อยตู้พร้อมกันโดยไม่มี latency ข้ามเครือข่าย และสำรองข้อมูลง่ายมาก (1 ไฟล์)
-- **ยังไม่จำเป็นต้องย้ายไป PostgreSQL** ในช่วงเริ่มต้นจนกว่าจะต้องการรัน Central Service แบบหลายโหนดพร้อมกัน (Horizontal Scaling / HA Multi-Instance) หรือต้องการเชื่อมข้อมูลตรงกับระบบบัญชี/BI บนฐานข้อมูลกลาง
+- **ฐานข้อมูลปัจจุบัน:** ใช้ **SQLite (`better-sqlite3`, โหมด `WAL`, `foreign_keys = ON`, `busy_timeout = 5000`)** ที่ `/app/data/photobooth.sqlite` บน Docker Volume ของ `Host bsm` (ยังไม่จำเป็นต้องย้ายไป PostgreSQL `10.0.0.2` จนกว่าจะขยายหลาย VPS พร้อมกัน)
+- **ระบบลบภาพอัตโนมัติ 3 ชั้น (`src/server/cleanup.mjs`):**
+  1. **ลบตามวันหมดอายุ (`download.retentionDays`):** ลบไฟล์ภาพลูกค้าที่ครบกำหนดทุก 5 นาที โดยเก็บประวัติยอดขาย (`orders`) ไว้ครบถ้วน
+  2. **Hard Quota Guard (`MAX_MEDIA_GB`, ค่าเริ่มต้น `150 GB`):** หากภาพลูกค้ารวมเกินเพดาน ระบบจะทยอยลบภาพของรอบถ่ายที่เก่าที่สุดก่อน (**FIFO**) อัตโนมัติเพื่อรับประกันว่าดิสก์จะไม่เต็ม
+  3. **Orphan File Sweeper:** กวาดไฟล์ภาพขยะที่ไม่มีการอ้างอิงในฐานข้อมูลและเก่ากว่า 24 ชั่วโมงทิ้งทุกชั่วโมง
+- **ระบบสำรองฐานข้อมูลอัตโนมัติ (WAL-Safe Hot Backup — `src/server/backup.mjs`):**
+  - สำรองด้วย `db.backup(...)` ของ SQLite โดยตรง (ปลอดภัยขณะระบบกำลังรับเงิน ไม่ต้องหยุดเซิร์ฟเวอร์) ทุก **`BACKUP_INTERVAL_HOURS` (24 ชม.)** เก็บไว้ที่ `/app/data/backups/` และหมุนเก็บย้อนหลังล่าสุด **`BACKUP_RETENTION_COUNT` (14 ไฟล์)**
+  - Super Admin สามารถดูพื้นที่ดิสก์คงเหลือ, กด **ล้างภาพเก่ากว่า X วัน (Manual Purge)**, กด **สำรองข้อมูลเดี๋ยวนี้**, และ **ดาวน์โหลดไฟล์ `.sqlite`** ได้จากแท็บ **พื้นที่จัดเก็บ & สำรองข้อมูล** บน Dashboard
+  - *(ตัวเลือกเสริม Offsite Backup ไปยัง `10.0.0.2`)* สามารถตั้ง cron บน `Host bsm` sync ไฟล์จาก volume `/var/lib/docker/volumes/photobooth-payments_photobooth_data/_data/backups/` ไปเก็บสำรองบน `10.0.0.2` รายวันได้โดยไม่เพิ่มความเสี่ยงตอนรับชำระเงิน

@@ -116,12 +116,68 @@ export function createMediaStore(rootDir) {
     return EXT_TO_MIME.get(ext) || 'application/octet-stream';
   }
 
+  function getFileSize(relativeKey) {
+    const fullPath = resolveSafePath(relativeKey);
+    if (!fullPath) return 0;
+    try {
+      return fs.statSync(fullPath).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  function listSubdirFiles(subDir) {
+    if (!ALLOWED_SUBDIRS.has(subDir)) return [];
+    const dir = path.join(resolvedRoot, subDir);
+    if (!fs.existsSync(dir)) return [];
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const fullPath = path.join(dir, entry.name);
+      try {
+        const st = fs.statSync(fullPath);
+        out.push({
+          key: `${subDir}/${entry.name}`,
+          fullPath,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+        });
+      } catch {
+        // ignore transient file disappears
+      }
+    }
+    return out;
+  }
+
+  function getStats() {
+    const stats = {};
+    let totalBytes = 0;
+    let totalFiles = 0;
+    for (const sub of ALLOWED_SUBDIRS) {
+      const files = listSubdirFiles(sub);
+      const bytes = files.reduce((sum, f) => sum + f.size, 0);
+      stats[sub] = { files: files.length, bytes };
+      totalBytes += bytes;
+      totalFiles += files.length;
+    }
+    return {
+      sessions: stats.sessions,
+      branding: stats.branding,
+      frames: stats.frames,
+      totalFiles,
+      totalBytes,
+    };
+  }
+
   return {
     rootDir: resolvedRoot,
     resolveSafePath,
     saveImage,
     saveBuffer,
     deleteFile,
+    getFileSize,
+    listSubdirFiles,
+    getStats,
     getContentType,
   };
 }

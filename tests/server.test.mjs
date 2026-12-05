@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { openDatabase } from '../src/server/db.mjs';
 import { createMediaStore } from '../src/server/storage.mjs';
+import { createBackupManager } from '../src/server/backup.mjs';
 import { createApp } from '../src/server/app.mjs';
-import { createCleanupWorker } from '../src/server/cleanup.mjs';
+import { createCleanupWorker, enforceMediaQuota } from '../src/server/cleanup.mjs';
 
 // Valid 1x1 transparent PNG
 const TINY_PNG_DATA_URL =
@@ -71,8 +72,15 @@ function createMockStripe() {
 async function startTestServer(extraConfig = {}) {
   const tmpMediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-media-test-'));
   const tmpReleasesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-releases-test-'));
-  const db = openDatabase(':memory:');
+  const tmpBackupsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-backups-test-'));
+  const dbPath = extraConfig.databasePath || ':memory:';
+  const db = openDatabase(dbPath);
   const mediaStore = createMediaStore(tmpMediaDir);
+  const backupManager = createBackupManager({
+    db,
+    backupsDir: tmpBackupsDir,
+    retentionCount: extraConfig.backupRetentionCount ?? 3,
+  });
   const stripe = createMockStripe();
   const sentEmails = [];
   const mailer = {
@@ -89,6 +97,7 @@ async function startTestServer(extraConfig = {}) {
     stripe,
     mediaStore,
     mailer,
+    backupManager,
     config: {
       nodeEnv: 'test',
       publicBaseUrl: 'https://booth.example.com/',
@@ -97,6 +106,7 @@ async function startTestServer(extraConfig = {}) {
       trustCloudflare: true,
       enableRateLimit: false,
       secureCookie: false,
+      databasePath: dbPath,
       releasesDir: tmpReleasesDir,
       ...extraConfig,
     },
@@ -114,9 +124,10 @@ async function startTestServer(extraConfig = {}) {
     db.close();
     fs.rmSync(tmpMediaDir, { recursive: true, force: true });
     fs.rmSync(tmpReleasesDir, { recursive: true, force: true });
+    fs.rmSync(tmpBackupsDir, { recursive: true, force: true });
   }
 
-  return { baseUrl, db, stripe, mediaStore, sentEmails, close };
+  return { baseUrl, db, stripe, mediaStore, backupManager, sentEmails, close };
 }
 
 test('full end-to-end photobooth platform lifecycle, security, webhooks, vouchers, tickets, and download portal', async (t) => {
@@ -1255,4 +1266,176 @@ test('multi-tenant owner portal, activation-code self-registration, strict isola
     body: JSON.stringify({ email: 'ownerA@cafe.com', password: 'strongpasswordA' }),
   });
   assert.equal(reloginA.status, 403);
+});
+
+test('storage guard (FIFO quota, orphan sweep, manual purge) and WAL-safe online SQLite backups', async (t) => {
+  const tmpDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-db-backup-test-'));
+  const fileDbPath = path.join(tmpDbDir, 'test.sqlite');
+  const env = await startTestServer({ databasePath: fileDbPath, backupRetentionCount: 2 });
+  t.after(async () => {
+    await env.close();
+    fs.rmSync(tmpDbDir, { recursive: true, force: true });
+  });
+
+  const superHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Seed booth + category + frame + free voucher + 2 sessions
+  const booth = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({ id: 'booth-store', name: 'Storage Booth' }),
+    })
+  ).json();
+  const boothHdr = { Authorization: `Bearer ${booth.deviceToken}`, 'Content-Type': 'application/json' };
+
+  await fetch(`${env.baseUrl}/api/admin/categories`, {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify({ id: 'cat-st', name: 'Storage Cat', priceSatang: 10000 }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify({
+      id: 'frm-st',
+      categoryId: 'cat-st',
+      name: 'Storage Frame',
+      slots: [{ x: 10, y: 10, width: 100, height: 100 }],
+    }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/vouchers`, {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify({ code: 'STFREE', discountType: 'free', discountValue: 100 }),
+  });
+
+  const createdSessions = [];
+  for (let i = 0; i < 2; i += 1) {
+    const ord = await (
+      await fetch(`${env.baseUrl}/api/booths/booth-store/orders`, {
+        method: 'POST',
+        headers: boothHdr,
+        body: JSON.stringify({ frameId: 'frm-st', voucherCode: 'STFREE' }),
+      })
+    ).json();
+    const sess = await (
+      await fetch(`${env.baseUrl}/api/booths/booth-store/sessions`, {
+        method: 'POST',
+        headers: boothHdr,
+        body: JSON.stringify({ orderId: ord.orderId, compositeDataUrl: TINY_PNG_DATA_URL }),
+      })
+    ).json();
+    createdSessions.push(sess);
+  }
+  // Make session 0 older than session 1
+  env.db
+    .prepare(`UPDATE sessions SET created_at = '2024-01-01T00:00:00.000Z' WHERE id = ?`)
+    .run(createdSessions[0].sessionId);
+
+  // Drop an unreferenced orphan file in media/branding
+  const orphan = env.mediaStore.saveImage('branding', TINY_PNG_DATA_URL, { prefix: 'orphan' });
+  const orphanFullPath = env.mediaStore.resolveSafePath(orphan.key);
+  assert.equal(fs.existsSync(orphanFullPath), true);
+
+  // 1. Check GET /api/admin/storage reports filesystem, media, database
+  const stRes = await fetch(`${env.baseUrl}/api/admin/storage`, { headers: superHeaders });
+  assert.equal(stRes.status, 200);
+  const stJson = await stRes.json();
+  assert.equal(stJson.activeMediaSessions, 2);
+  assert.ok(stJson.media.sessions.bytes > 0);
+  assert.ok(stJson.database.mainBytes > 0);
+
+  // 2. Test FIFO hard media quota evicts oldest session while preserving newer session & orders ledger
+  const singleSize = Math.floor(stJson.media.sessions.bytes / 2);
+  const quotaRes = enforceMediaQuota(env.db, env.mediaStore, Math.ceil(singleSize * 1.25));
+  assert.equal(quotaRes.evictedSessions, 1);
+  assert.equal(
+    env.db.prepare(`SELECT composite_path FROM sessions WHERE id = ?`).get(createdSessions[0].sessionId)
+      .composite_path,
+    '',
+    'oldest session media should be evicted first (FIFO)',
+  );
+  assert.notEqual(
+    env.db.prepare(`SELECT composite_path FROM sessions WHERE id = ?`).get(createdSessions[1].sessionId)
+      .composite_path,
+    '',
+    'newer session media should remain intact',
+  );
+  assert.equal(
+    env.db.prepare(`SELECT COUNT(*) AS c FROM orders`).get().c,
+    2,
+    'orders ledger must never be deleted during media eviction',
+  );
+
+  // 3. Test manual purge + orphan sweep removes remaining session media and orphan file
+  const purgeRes = await fetch(`${env.baseUrl}/api/admin/storage/purge`, {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify({ olderThanDays: 0, cleanOrphans: true, orphanMinAgeMs: 0 }),
+  });
+  assert.equal(purgeRes.status, 200);
+  const purgeJson = await purgeRes.json();
+  assert.equal(purgeJson.sessionsCleared, 1);
+  assert.equal(purgeJson.orphansDeleted, 1);
+  assert.equal(fs.existsSync(orphanFullPath), false);
+
+  // 4. Test WAL-safe online SQLite backups, download, and retention pruning (max 2)
+  const b1 = await (
+    await fetch(`${env.baseUrl}/api/admin/backups`, { method: 'POST', headers: superHeaders })
+  ).json();
+  assert.equal(b1.ok, true);
+  assert.match(b1.backup.fileName, /^photobooth-.*\.sqlite$/);
+
+  const dlRes = await fetch(`${env.baseUrl}/api/admin/backups/${b1.backup.fileName}/download`, {
+    headers: superHeaders,
+  });
+  assert.equal(dlRes.status, 200);
+  const dlBuf = Buffer.from(await dlRes.arrayBuffer());
+  assert.equal(dlBuf.subarray(0, 15).toString('utf8'), 'SQLite format 3');
+
+  // Create 2 more backups -> retentionCount = 2 prunes oldest automatically
+  await new Promise((r) => setTimeout(r, 20));
+  await fetch(`${env.baseUrl}/api/admin/backups`, { method: 'POST', headers: superHeaders });
+  await new Promise((r) => setTimeout(r, 20));
+  const b3 = await (
+    await fetch(`${env.baseUrl}/api/admin/backups`, { method: 'POST', headers: superHeaders })
+  ).json();
+  assert.ok(b3.backup.pruned.length >= 1);
+
+  const afterList = await (await fetch(`${env.baseUrl}/api/admin/storage`, { headers: superHeaders })).json();
+  assert.equal(afterList.backups.count, 2);
+
+  // 5. Verify Owner role gets 403 on storage & backup endpoints
+  const code = await (
+    await fetch(`${env.baseUrl}/api/admin/activation-codes`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({ note: 'Storage RBAC test' }),
+    })
+  ).json();
+  const regOwner = await fetch(`${env.baseUrl}/api/admin/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      activationCode: code.code,
+      email: 'rbac-storage@shop.com',
+      password: 'password1234',
+      displayName: 'RBAC Owner',
+      boothName: 'RBAC Booth',
+    }),
+  });
+  const ownerCookie = (regOwner.headers.get('set-cookie') || '').split(';')[0];
+  assert.equal(
+    (await fetch(`${env.baseUrl}/api/admin/storage`, { headers: { Cookie: ownerCookie } })).status,
+    403,
+  );
+  assert.equal(
+    (await fetch(`${env.baseUrl}/api/admin/backups`, { method: 'POST', headers: { Cookie: ownerCookie } }))
+      .status,
+    403,
+  );
 });

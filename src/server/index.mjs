@@ -2,6 +2,7 @@ import path from 'node:path';
 import Stripe from 'stripe';
 import { openDatabase } from './db.mjs';
 import { createMediaStore } from './storage.mjs';
+import { createBackupManager } from './backup.mjs';
 import { createMailer } from './mailer.mjs';
 import { createCleanupWorker } from './cleanup.mjs';
 import { createApp } from './app.mjs';
@@ -13,6 +14,10 @@ const databasePath = process.env.DATABASE_PATH || './data/photobooth.sqlite';
 const mediaDir = process.env.MEDIA_DIR || path.join(path.dirname(path.resolve(databasePath)), 'media');
 const releasesDir =
   process.env.RELEASES_DIR || path.join(path.dirname(path.resolve(databasePath)), 'releases');
+const backupsDir = process.env.BACKUPS_DIR || path.join(path.dirname(path.resolve(databasePath)), 'backups');
+const maxMediaGb = Math.max(1, Number(process.env.MAX_MEDIA_GB || 150) || 150);
+const backupIntervalHours = Math.max(1, Number(process.env.BACKUP_INTERVAL_HOURS || 24) || 24);
+const backupRetentionCount = Math.max(1, Number(process.env.BACKUP_RETENTION_COUNT || 14) || 14);
 const publicBaseUrl = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 const stripeKey = process.env.STRIPE_SECRET_KEY || '';
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
@@ -33,6 +38,7 @@ if (isProd) {
 
 const db = openDatabase(databasePath);
 const mediaStore = createMediaStore(mediaDir);
+const backupManager = createBackupManager({ db, backupsDir, retentionCount: backupRetentionCount });
 const stripe = new Stripe(stripeKey);
 const mailer = createMailer({
   smtpUrl: process.env.SMTP_URL,
@@ -45,19 +51,34 @@ const app = createApp({
   stripe,
   mediaStore,
   mailer,
+  backupManager,
   config: {
     nodeEnv,
     publicBaseUrl,
     webhookSecret,
     adminToken,
     trustCloudflare,
+    databasePath,
     releasesDir,
+    maxMediaGb,
+    backupIntervalHours,
     defaultPromptPayEmail: process.env.PROMPTPAY_RECEIPT_EMAIL || 'kiosk@photobooth.local',
   },
 });
 
-const cleanup = createCleanupWorker({ db, stripe, mediaStore });
+const cleanup = createCleanupWorker({
+  db,
+  stripe,
+  mediaStore,
+  backupManager,
+  maxMediaBytes: Math.round(maxMediaGb * 1024 * 1024 * 1024),
+  backupIntervalHours,
+});
 cleanup.start();
+// Run an initial background sweep & scheduled backup check 15s after startup
+setTimeout(() => {
+  cleanup.runOnce().catch((err) => console.error('Initial cleanup error:', err.message));
+}, 15_000).unref();
 
 const server = app.listen(port, '0.0.0.0', () => {
   console.log(JSON.stringify({ event: 'server_started', port, nodeEnv, databasePath, mediaDir }));

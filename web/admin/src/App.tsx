@@ -3,6 +3,7 @@ import {
   BarChart3,
   Copy,
   Download,
+  HardDrive,
   Image,
   KeyRound,
   LogOut,
@@ -19,9 +20,10 @@ import { FramesTab } from './components/FramesTab';
 import { VouchersTicketsTab } from './components/VouchersTicketsTab';
 import { ReleasesTab } from './components/ReleasesTab';
 import { OwnersTab } from './components/OwnersTab';
+import { StorageBackupsTab } from './components/StorageBackupsTab';
 import type { AuthRole, OwnerProfile, SessionInfo } from '../../shared/types';
 
-type TabKey = 'overview' | 'booths' | 'frames' | 'vouchers' | 'releases' | 'owners';
+type TabKey = 'overview' | 'booths' | 'frames' | 'vouchers' | 'releases' | 'owners' | 'storage';
 type AuthMode = 'owner-login' | 'register' | 'superadmin';
 
 interface RegistrationResult {
@@ -353,7 +355,7 @@ export default function App() {
   }
 
   const isSuperAdmin = session.role === 'superadmin';
-  const effectiveTab: TabKey = !isSuperAdmin && tab === 'owners' ? 'overview' : tab;
+  const effectiveTab: TabKey = !isSuperAdmin && (tab === 'owners' || tab === 'storage') ? 'overview' : tab;
 
   return (
     <>
@@ -412,13 +414,22 @@ export default function App() {
           <Download size={15} /> อัปเดต &amp; ตัวติดตั้ง Windows
         </button>
         {isSuperAdmin && (
-          <button
-            type="button"
-            className={`tab ${effectiveTab === 'owners' ? 'active' : ''}`}
-            onClick={() => setTab('owners')}
-          >
-            <Users size={15} /> เจ้าของตู้ &amp; รหัสเปิดใช้งาน
-          </button>
+          <>
+            <button
+              type="button"
+              className={`tab ${effectiveTab === 'owners' ? 'active' : ''}`}
+              onClick={() => setTab('owners')}
+            >
+              <Users size={15} /> เจ้าของตู้ &amp; รหัสเปิดใช้งาน
+            </button>
+            <button
+              type="button"
+              className={`tab ${effectiveTab === 'storage' ? 'active' : ''}`}
+              onClick={() => setTab('storage')}
+            >
+              <HardDrive size={15} /> พื้นที่จัดเก็บ &amp; สำรองข้อมูล
+            </button>
+          </>
         )}
       </nav>
 
@@ -429,6 +440,7 @@ export default function App() {
         {effectiveTab === 'vouchers' && <VouchersTicketsTab />}
         {effectiveTab === 'releases' && <ReleasesTab role={session.role} />}
         {effectiveTab === 'owners' && isSuperAdmin && <OwnersTab />}
+        {effectiveTab === 'storage' && isSuperAdmin && <StorageBackupsTab />}
       </main>
 
       {welcomeBooth && (

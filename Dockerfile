@@ -13,7 +13,8 @@ ENV NODE_ENV=production \
     PORT=8080 \
     DATABASE_PATH=/app/data/photobooth.sqlite \
     MEDIA_DIR=/app/data/media \
-    RELEASES_DIR=/app/data/releases
+    RELEASES_DIR=/app/data/releases \
+    BACKUPS_DIR=/app/data/backups
 
 WORKDIR /app
 
@@ -24,7 +25,7 @@ COPY src/server ./src/server
 COPY scripts/install-from-domain.ps1 ./scripts/install-from-domain.ps1
 COPY --from=builder /build/dist/admin ./dist/admin
 
-RUN mkdir -p /app/data/media /app/data/releases && chown -R node:node /app
+RUN mkdir -p /app/data/media /app/data/releases /app/data/backups && chown -R node:node /app
 
 USER node
 EXPOSE 8080
