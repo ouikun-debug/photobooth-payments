@@ -22,6 +22,13 @@ function isFrameAllowedForBooth(frameRow, boothId) {
   return !Array.isArray(ids) || ids.length === 0 || ids.includes(boothId);
 }
 
+function isResourceAllowedForBoothOwner(resourceOwnerId, boothOwnerId, includeCentral = true) {
+  if (resourceOwnerId === null || resourceOwnerId === undefined) {
+    return includeCentral || !boothOwnerId;
+  }
+  return Boolean(boothOwnerId && resourceOwnerId === boothOwnerId);
+}
+
 export function resolveDownloadBaseUrl(effectiveConfig, fallbackPublicBaseUrl) {
   const raw = String(effectiveConfig?.download?.customBaseUrl || '').trim();
   if (raw) {
@@ -76,10 +83,13 @@ export function createBoothRouter({
     const globalCfg = getGlobalBoothConfig(db);
     const boothOverride = parseJsonSafe(req.booth.config_json, {});
     const config = mergeBoothConfig(globalCfg, boothOverride);
+    const boothOwnerId = req.booth.owner_id || null;
+    const includeCentral = config.catalog?.includeCentralFrames !== false;
 
     const categories = db
       .prepare(`SELECT * FROM frame_categories WHERE enabled = 1 ORDER BY sort_order ASC, created_at ASC`)
       .all()
+      .filter((c) => isResourceAllowedForBoothOwner(c.owner_id, boothOwnerId, includeCentral))
       .map((c) => ({
         id: c.id,
         name: c.name,
@@ -90,6 +100,8 @@ export function createBoothRouter({
         maxExtraPrints: c.max_extra_prints,
       }));
 
+    const allowedCategoryIds = new Set(categories.map((c) => c.id));
+
     const frames = db
       .prepare(
         `SELECT f.* FROM frames f
@@ -98,7 +110,7 @@ export function createBoothRouter({
          ORDER BY c.sort_order ASC, f.sort_order ASC, f.created_at ASC`,
       )
       .all()
-      .filter((f) => isFrameAllowedForBooth(f, req.booth.id))
+      .filter((f) => allowedCategoryIds.has(f.category_id) && isFrameAllowedForBooth(f, req.booth.id))
       .map((f) => ({
         id: f.id,
         categoryId: f.category_id,
@@ -132,6 +144,7 @@ export function createBoothRouter({
     const code = typeof voucherCode === 'string' ? voucherCode.trim().toUpperCase() : '';
     if (!code) return res.status(400).json({ error: 'voucher_code_required' });
 
+    const boothOwnerId = req.booth.owner_id || null;
     const frame = db.prepare(`SELECT * FROM frames WHERE id = ? AND enabled = 1`).get(frameId);
     if (!frame || !isFrameAllowedForBooth(frame, req.booth.id)) {
       return res.status(400).json({ error: 'unknown_frame' });
@@ -139,7 +152,13 @@ export function createBoothRouter({
     const category = db
       .prepare(`SELECT * FROM frame_categories WHERE id = ? AND enabled = 1`)
       .get(frame.category_id);
+    if (!category || !isResourceAllowedForBoothOwner(category.owner_id, boothOwnerId, true)) {
+      return res.status(400).json({ error: 'unknown_category' });
+    }
     const voucher = db.prepare(`SELECT * FROM vouchers WHERE code = ?`).get(code);
+    if (voucher && !isResourceAllowedForBoothOwner(voucher.owner_id, boothOwnerId, true)) {
+      return res.status(400).json({ error: 'invalid_voucher_code' });
+    }
     const check = validateVoucherUsability(voucher, nowIso());
     if (!check.ok) return res.status(400).json({ error: check.error });
 
@@ -161,10 +180,14 @@ export function createBoothRouter({
     const code = typeof ticketCode === 'string' ? ticketCode.trim().toUpperCase() : '';
     if (!code) return res.status(400).json({ error: 'ticket_code_required' });
 
+    const boothOwnerId = req.booth.owner_id || null;
     const frame = frameId
       ? db.prepare(`SELECT * FROM frames WHERE id = ? AND enabled = 1`).get(frameId)
       : null;
     const ticket = db.prepare(`SELECT * FROM tickets WHERE code = ?`).get(code);
+    if (ticket && !isResourceAllowedForBoothOwner(ticket.owner_id, boothOwnerId, true)) {
+      return res.status(400).json({ error: 'invalid_ticket_code' });
+    }
     const check = validateTicketUsability(ticket, frame?.category_id || null, nowIso());
     if (!check.ok) return res.status(400).json({ error: check.error });
 
@@ -181,6 +204,7 @@ export function createBoothRouter({
   // --- Create Order (3-Way Paywall: PromptPay Inline QR / Voucher / Ticket) ---
   router.post('/orders', orderLimiter, async (req, res) => {
     const { frameId, extraPrints = 0, voucherCode, ticketCode } = req.body || {};
+    const boothOwnerId = req.booth.owner_id || null;
 
     const frame = db.prepare(`SELECT * FROM frames WHERE id = ? AND enabled = 1`).get(frameId);
     if (!frame || !isFrameAllowedForBooth(frame, req.booth.id)) {
@@ -189,7 +213,9 @@ export function createBoothRouter({
     const category = db
       .prepare(`SELECT * FROM frame_categories WHERE id = ? AND enabled = 1`)
       .get(frame.category_id);
-    if (!category) return res.status(400).json({ error: 'unknown_category' });
+    if (!category || !isResourceAllowedForBoothOwner(category.owner_id, boothOwnerId, true)) {
+      return res.status(400).json({ error: 'unknown_category' });
+    }
 
     const normVoucher =
       typeof voucherCode === 'string' && voucherCode.trim() ? voucherCode.trim().toUpperCase() : null;
@@ -209,11 +235,17 @@ export function createBoothRouter({
 
       if (normVoucher) {
         voucher = db.prepare(`SELECT * FROM vouchers WHERE code = ?`).get(normVoucher);
+        if (voucher && !isResourceAllowedForBoothOwner(voucher.owner_id, boothOwnerId, true)) {
+          throw Object.assign(new Error('invalid_voucher_code'), { status: 400 });
+        }
         const check = validateVoucherUsability(voucher, createdAt);
         if (!check.ok) throw Object.assign(new Error(check.error), { status: 400 });
       }
       if (normTicket) {
         ticket = db.prepare(`SELECT * FROM tickets WHERE code = ?`).get(normTicket);
+        if (ticket && !isResourceAllowedForBoothOwner(ticket.owner_id, boothOwnerId, true)) {
+          throw Object.assign(new Error('invalid_ticket_code'), { status: 400 });
+        }
         const check = validateTicketUsability(ticket, category.id, createdAt);
         if (!check.ok) throw Object.assign(new Error(check.error), { status: 400 });
       }
@@ -302,6 +334,7 @@ export function createBoothRouter({
           metadata: {
             order_id: orderId,
             booth_id: req.booth.id,
+            owner_id: boothOwnerId || '',
             category_id: category.id,
             frame_id: frame.id,
           },

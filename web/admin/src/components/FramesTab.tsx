@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Plus, Trash2, Upload } from 'lucide-react';
 import { adminApi } from '../api';
 import { formatBaht, readFileAsDataUrl } from '../../../shared/format';
-import type { FrameItem, FrameSlot } from '../../../shared/types';
+import type { AuthRole, FrameItem, FrameSlot } from '../../../shared/types';
 
 interface AdminCategory {
   id: string;
@@ -13,6 +13,7 @@ interface AdminCategory {
   extra_print_price_satang: number;
   max_extra_prints: number;
   enabled: boolean;
+  isShared?: boolean;
 }
 
 interface PresetDef {
@@ -22,7 +23,8 @@ interface PresetDef {
   slots: FrameSlot[];
 }
 
-export function FramesTab() {
+export function FramesTab({ role }: { role: AuthRole }) {
+  const isSuperAdmin = role === 'superadmin';
   const [categories, setCategories] = useState<AdminCategory[]>([]);
   const [frames, setFrames] = useState<FrameItem[]>([]);
   const [presets, setPresets] = useState<Record<string, PresetDef>>({});
@@ -67,11 +69,12 @@ export function FramesTab() {
       setFrames(frs);
       setPresets(settingsRes.framePresets || {});
       setBooths(boothList);
-      if (!frameCategoryId && cats.length > 0) setFrameCategoryId(cats[0].id);
+      const editableCats = isSuperAdmin ? cats : cats.filter((c) => !c.isShared);
+      if (!frameCategoryId && editableCats.length > 0) setFrameCategoryId(editableCats[0].id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'โหลดข้อมูลกรอบรูปไม่สำเร็จ');
     }
-  }, [frameCategoryId]);
+  }, [frameCategoryId, isSuperAdmin]);
 
   useEffect(() => {
     loadAll();
@@ -247,34 +250,48 @@ export function FramesTab() {
                 </tr>
               </thead>
               <tbody>
-                {categories.map((c) => (
-                  <tr key={c.id}>
-                    <td>
-                      <strong>{c.name}</strong>
-                    </td>
-                    <td className="num">{formatBaht(c.price_satang)}</td>
-                    <td className="muted">
-                      {c.extra_print_enabled
-                        ? `+${formatBaht(c.extra_print_price_satang)}/ใบ (สูงสุด ${c.max_extra_prints})`
-                        : 'ปิด'}
-                    </td>
-                    <td>
-                      <span className={`badge ${c.enabled ? 'ok' : 'danger'}`}>
-                        {c.enabled ? 'เปิด' : 'ปิด'}
-                      </span>
-                    </td>
-                    <td>
-                      <div className="row">
-                        <button type="button" className="sm secondary" onClick={() => toggleCategory(c)}>
-                          {c.enabled ? 'ปิด' : 'เปิด'}
-                        </button>
-                        <button type="button" className="sm secondary" onClick={() => deleteCategory(c)}>
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {categories.map((c) => {
+                  const canEdit = isSuperAdmin || !c.isShared;
+                  return (
+                    <tr key={c.id}>
+                      <td>
+                        <strong>{c.name}</strong>
+                        {c.isShared && !isSuperAdmin && (
+                          <span className="badge" style={{ marginLeft: 6 }}>
+                            ส่วนกลาง
+                          </span>
+                        )}
+                      </td>
+                      <td className="num">{formatBaht(c.price_satang)}</td>
+                      <td className="muted">
+                        {c.extra_print_enabled
+                          ? `+${formatBaht(c.extra_print_price_satang)}/ใบ (สูงสุด ${c.max_extra_prints})`
+                          : 'ปิด'}
+                      </td>
+                      <td>
+                        <span className={`badge ${c.enabled ? 'ok' : 'danger'}`}>
+                          {c.enabled ? 'เปิด' : 'ปิด'}
+                        </span>
+                      </td>
+                      <td>
+                        {canEdit ? (
+                          <div className="row">
+                            <button type="button" className="sm secondary" onClick={() => toggleCategory(c)}>
+                              {c.enabled ? 'ปิด' : 'เปิด'}
+                            </button>
+                            <button type="button" className="sm secondary" onClick={() => deleteCategory(c)}>
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="muted" style={{ fontSize: 12 }}>
+                            ใช้ร่วมจากส่วนกลาง
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
                 {categories.length === 0 && (
                   <tr>
                     <td colSpan={5} className="muted">
@@ -296,11 +313,14 @@ export function FramesTab() {
               <div className="field">
                 <label>หมวดหมู่</label>
                 <select value={frameCategoryId} onChange={(e) => setFrameCategoryId(e.target.value)}>
-                  {categories.map((c) => (
+                  {(isSuperAdmin ? categories : categories.filter((c) => !c.isShared)).map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name} ({formatBaht(c.price_satang)})
                     </option>
                   ))}
+                  {!isSuperAdmin && categories.filter((c) => !c.isShared).length === 0 && (
+                    <option value="">กรุณาสร้างหมวดหมู่ของร้านคุณก่อนด้านบน</option>
+                  )}
                 </select>
               </div>
               <div className="field">
@@ -531,6 +551,7 @@ export function FramesTab() {
                         />
                       )}
                       <strong>{f.name}</strong>
+                      {f.isShared && !isSuperAdmin && <span className="badge">ส่วนกลาง</span>}
                     </div>
                   </td>
                   <td>
@@ -546,14 +567,20 @@ export function FramesTab() {
                     <span className={`badge ${f.enabled ? 'ok' : 'danger'}`}>{f.enabled ? 'เปิด' : 'ปิด'}</span>
                   </td>
                   <td>
-                    <div className="row">
-                      <button type="button" className="sm secondary" onClick={() => toggleFrame(f)}>
-                        {f.enabled ? 'ปิด' : 'เปิด'}
-                      </button>
-                      <button type="button" className="sm secondary" onClick={() => deleteFrame(f)}>
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
+                    {isSuperAdmin || !f.isShared ? (
+                      <div className="row">
+                        <button type="button" className="sm secondary" onClick={() => toggleFrame(f)}>
+                          {f.enabled ? 'ปิด' : 'เปิด'}
+                        </button>
+                        <button type="button" className="sm secondary" onClick={() => deleteFrame(f)}>
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        ส่วนกลาง
+                      </span>
+                    )}
                   </td>
                 </tr>
               ))}

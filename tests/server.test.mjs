@@ -952,3 +952,307 @@ test('domain OTA release hub enforces auth, SHA-256 integrity, channels, /instal
   ).json();
   assert.match(sess.downloadUrl, /^https:\/\/photo\.customershop\.com\/d\//);
 });
+
+test('multi-tenant owner portal, activation-code self-registration, strict isolation, and immediate suspension', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const superHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // 1. Super Admin creates activation codes: 1 multi-booth (max 2), 1 single-use, 1 expired
+  const codeA = await (
+    await fetch(`${env.baseUrl}/api/admin/activation-codes`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({ note: 'Owner A 2 booths', maxBooths: 2 }),
+    })
+  ).json();
+  assert.match(codeA.code, /^PB-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+  const codeB = await (
+    await fetch(`${env.baseUrl}/api/admin/activation-codes`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({ note: 'Owner B 1 booth', maxBooths: 1 }),
+    })
+  ).json();
+
+  const expiredCode = await (
+    await fetch(`${env.baseUrl}/api/admin/activation-codes`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({ note: 'Expired', expiresAt: '2020-01-01T00:00:00.000Z' }),
+    })
+  ).json();
+
+  // Expired code is rejected
+  const expReg = await fetch(`${env.baseUrl}/api/admin/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      activationCode: expiredCode.code,
+      email: 'expired@shop.com',
+      password: 'password123',
+      displayName: 'Expired User',
+      boothName: 'Exp Booth',
+    }),
+  });
+  assert.equal(expReg.status, 400);
+
+  // 2. Owner A self-registers with codeA -> creates owner + Booth A + returns BOOTH_TOKEN + session cookie
+  const regARes = await fetch(`${env.baseUrl}/api/admin/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      activationCode: codeA.code,
+      email: 'ownerA@cafe.com',
+      password: 'strongpasswordA',
+      displayName: 'Owner A',
+      shopName: 'Cafe A',
+      boothId: 'booth-owner-a1',
+      boothName: 'Cafe A - Branch 1',
+    }),
+  });
+  assert.equal(regARes.status, 201);
+  const cookieA = (regARes.headers.get('set-cookie') || '').split(';')[0];
+  assert.match(cookieA, /^pb_admin_session=/);
+  const regA = await regARes.json();
+  assert.equal(regA.role, 'owner');
+  assert.equal(regA.booth.id, 'booth-owner-a1');
+  assert.ok(regA.booth.deviceToken.length >= 32);
+
+  const ownerAHeaders = { Cookie: cookieA, 'Content-Type': 'application/json' };
+
+  // Session reflects owner role
+  const sessA = await (await fetch(`${env.baseUrl}/api/admin/session`, { headers: ownerAHeaders })).json();
+  assert.equal(sessA.role, 'owner');
+  assert.equal(sessA.owner.email, 'ownera@cafe.com');
+
+  // Owner A binds a 2nd booth using the 2nd slot of codeA
+  const actA2 = await fetch(`${env.baseUrl}/api/admin/booths/activate`, {
+    method: 'POST',
+    headers: ownerAHeaders,
+    body: JSON.stringify({
+      activationCode: codeA.code,
+      boothId: 'booth-owner-a2',
+      boothName: 'Cafe A - Branch 2',
+    }),
+  });
+  assert.equal(actA2.status, 201);
+
+  // 3rd attempt on codeA fails (409 exhausted)
+  const actA3 = await fetch(`${env.baseUrl}/api/admin/booths/activate`, {
+    method: 'POST',
+    headers: ownerAHeaders,
+    body: JSON.stringify({ activationCode: codeA.code, boothName: 'Too Many' }),
+  });
+  assert.equal(actA3.status, 409);
+
+  // 3. Owner A is blocked (403) from Super Admin endpoints
+  assert.equal(
+    (
+      await fetch(`${env.baseUrl}/api/admin/settings`, {
+        method: 'PUT',
+        headers: ownerAHeaders,
+        body: JSON.stringify({ branding: { brandName: 'Hacked' } }),
+      })
+    ).status,
+    403,
+  );
+  assert.equal((await fetch(`${env.baseUrl}/api/admin/owners`, { headers: ownerAHeaders })).status, 403);
+  assert.equal(
+    (await fetch(`${env.baseUrl}/api/admin/activation-codes`, { headers: ownerAHeaders })).status,
+    403,
+  );
+  assert.equal(
+    (
+      await fetch(`${env.baseUrl}/api/admin/booths`, {
+        method: 'POST',
+        headers: ownerAHeaders,
+        body: JSON.stringify({ id: 'direct-hack', name: 'Hack' }),
+      })
+    ).status,
+    403,
+  );
+
+  // 4. Owner A creates own category, frame, voucher, and ticket
+  const catA = await (
+    await fetch(`${env.baseUrl}/api/admin/categories`, {
+      method: 'POST',
+      headers: ownerAHeaders,
+      body: JSON.stringify({ id: 'cat-own-a', name: 'Cafe A Strip', priceSatang: 12000 }),
+    })
+  ).json();
+  assert.equal(catA.id, 'cat-own-a');
+
+  const frmA = await (
+    await fetch(`${env.baseUrl}/api/admin/frames`, {
+      method: 'POST',
+      headers: ownerAHeaders,
+      body: JSON.stringify({
+        id: 'frm-own-a',
+        categoryId: 'cat-own-a',
+        name: 'Cafe A Frame',
+        slots: [{ x: 10, y: 10, width: 100, height: 100 }],
+      }),
+    })
+  ).json();
+  assert.equal(frmA.id, 'frm-own-a');
+
+  const vchA = await (
+    await fetch(`${env.baseUrl}/api/admin/vouchers`, {
+      method: 'POST',
+      headers: ownerAHeaders,
+      body: JSON.stringify({ code: 'CAFEA50', discountType: 'fixed', discountValue: 5000 }),
+    })
+  ).json();
+  assert.equal(vchA.code, 'CAFEA50');
+
+  const tktA = await (
+    await fetch(`${env.baseUrl}/api/admin/tickets`, {
+      method: 'POST',
+      headers: ownerAHeaders,
+      body: JSON.stringify({ quantity: 1, categoryId: 'cat-own-a' }),
+    })
+  ).json();
+  const ticketCodeA = tktA.tickets[0].code;
+
+  // 5. Owner B self-registers with codeB
+  const regBRes = await fetch(`${env.baseUrl}/api/admin/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      activationCode: codeB.code,
+      email: 'ownerB@shop.com',
+      password: 'strongpasswordB',
+      displayName: 'Owner B',
+      shopName: 'Shop B',
+      boothId: 'booth-owner-b1',
+      boothName: 'Shop B Main',
+    }),
+  });
+  assert.equal(regBRes.status, 201);
+  const cookieB = (regBRes.headers.get('set-cookie') || '').split(';')[0];
+  const regB = await regBRes.json();
+  const ownerBHeaders = { Cookie: cookieB, 'Content-Type': 'application/json' };
+
+  // Owner B creates own category & frame
+  await fetch(`${env.baseUrl}/api/admin/categories`, {
+    method: 'POST',
+    headers: ownerBHeaders,
+    body: JSON.stringify({ id: 'cat-own-b', name: 'Shop B Strip', priceSatang: 15000 }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: ownerBHeaders,
+    body: JSON.stringify({
+      id: 'frm-own-b',
+      categoryId: 'cat-own-b',
+      name: 'Shop B Frame',
+      slots: [{ x: 10, y: 10, width: 100, height: 100 }],
+    }),
+  });
+
+  // 6. Booth B CANNOT use Owner A's voucher or ticket, while Booth A CAN
+  const boothBAuth = {
+    Authorization: `Bearer ${regB.booth.deviceToken}`,
+    'Content-Type': 'application/json',
+  };
+  const boothAAuth = {
+    Authorization: `Bearer ${regA.booth.deviceToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  const crossVoucherRes = await fetch(`${env.baseUrl}/api/booths/booth-owner-b1/vouchers/preview`, {
+    method: 'POST',
+    headers: boothBAuth,
+    body: JSON.stringify({ frameId: 'frm-own-b', voucherCode: 'CAFEA50' }),
+  });
+  assert.equal(crossVoucherRes.status, 400);
+
+  const crossTicketRes = await fetch(`${env.baseUrl}/api/booths/booth-owner-b1/tickets/validate`, {
+    method: 'POST',
+    headers: boothBAuth,
+    body: JSON.stringify({ frameId: 'frm-own-b', ticketCode: ticketCodeA }),
+  });
+  assert.equal(crossTicketRes.status, 400);
+
+  // Booth A redeems Owner A's ticket cleanly -> paid order under Booth A
+  const orderARes = await fetch(`${env.baseUrl}/api/booths/booth-owner-a1/orders`, {
+    method: 'POST',
+    headers: boothAAuth,
+    body: JSON.stringify({ frameId: 'frm-own-a', ticketCode: ticketCodeA }),
+  });
+  assert.equal(orderARes.status, 201);
+
+  // 7. Strict cross-owner isolation in Admin Portal APIs
+  const boothsB = await (await fetch(`${env.baseUrl}/api/admin/booths`, { headers: ownerBHeaders })).json();
+  assert.deepEqual(
+    boothsB.map((b) => b.id),
+    ['booth-owner-b1'],
+  );
+
+  const overviewB = await (
+    await fetch(`${env.baseUrl}/api/admin/overview`, { headers: ownerBHeaders })
+  ).json();
+  assert.equal(overviewB.totals.paid_orders, 0);
+  assert.equal(overviewB.recent.length, 0);
+
+  const overviewA = await (
+    await fetch(`${env.baseUrl}/api/admin/overview`, { headers: ownerAHeaders })
+  ).json();
+  assert.equal(overviewA.totals.paid_orders, 1);
+
+  // Owner B cannot mutate Owner A's booth, category, or voucher
+  assert.equal(
+    (
+      await fetch(`${env.baseUrl}/api/admin/booths/booth-owner-a1`, {
+        method: 'PATCH',
+        headers: ownerBHeaders,
+        body: JSON.stringify({ name: 'Hijacked' }),
+      })
+    ).status,
+    404,
+  );
+  assert.equal(
+    (
+      await fetch(`${env.baseUrl}/api/admin/categories/cat-own-a`, {
+        method: 'DELETE',
+        headers: ownerBHeaders,
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await fetch(`${env.baseUrl}/api/admin/vouchers/${vchA.id}`, {
+        method: 'DELETE',
+        headers: ownerBHeaders,
+      })
+    ).status,
+    404,
+  );
+
+  // 8. Super Admin sees all owners and can suspend Owner A immediately
+  const ownersList = await (await fetch(`${env.baseUrl}/api/admin/owners`, { headers: superHeaders })).json();
+  assert.equal(ownersList.length, 2);
+
+  const suspendRes = await fetch(`${env.baseUrl}/api/admin/owners/${regA.owner.id}`, {
+    method: 'PATCH',
+    headers: superHeaders,
+    body: JSON.stringify({ status: 'suspended' }),
+  });
+  assert.equal(suspendRes.status, 200);
+
+  // Owner A's active cookie is immediately revoked (401) and email login returns 403
+  assert.equal((await fetch(`${env.baseUrl}/api/admin/session`, { headers: ownerAHeaders })).status, 401);
+  const reloginA = await fetch(`${env.baseUrl}/api/admin/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'ownerA@cafe.com', password: 'strongpasswordA' }),
+  });
+  assert.equal(reloginA.status, 403);
+});

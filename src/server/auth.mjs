@@ -25,6 +25,26 @@ export function safeEqualHex(hexA, hexB) {
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
+export function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password), salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPassword(password, storedHash) {
+  if (typeof password !== 'string' || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
+    return safeEqualHex(derived, expectedHex);
+  } catch {
+    return false;
+  }
+}
+
 export function parseBearerToken(headerValue) {
   if (typeof headerValue !== 'string') return null;
   const match = /^Bearer\s+(\S+)$/i.exec(headerValue.trim());
@@ -52,32 +72,66 @@ export function parseCookies(cookieHeader) {
 
 export function createAdminSessionManager({
   adminToken,
+  db = null,
   sessionTtlMs = 12 * 60 * 60 * 1000,
   secureCookie = true,
 }) {
   const signingKey = crypto.createHash('sha256').update(`pb-admin-cookie-v1:${adminToken}`).digest();
 
-  function signSession(expMs = Date.now() + sessionTtlMs) {
-    const nonce = crypto.randomBytes(12).toString('base64url');
-    const payload = `${expMs}.${nonce}`;
-    const sig = crypto.createHmac('sha256', signingKey).update(payload).digest('base64url');
-    return `${payload}.${sig}`;
+  function signSession({ role = 'superadmin', ownerId = null, expMs = Date.now() + sessionTtlMs } = {}) {
+    const payloadObj = {
+      v: 2,
+      role: role === 'owner' ? 'owner' : 'superadmin',
+      ownerId: role === 'owner' ? String(ownerId || '') : null,
+      exp: expMs,
+      nonce: crypto.randomBytes(12).toString('base64url'),
+    };
+    const encoded = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', signingKey).update(encoded).digest('base64url');
+    return `v2.${encoded}.${sig}`;
+  }
+
+  function decodeSession(token) {
+    if (typeof token !== 'string' || !token) return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+
+    if (parts[0] === 'v2') {
+      const [, encoded, sig] = parts;
+      if (!encoded || !sig) return null;
+      const expected = crypto.createHmac('sha256', signingKey).update(encoded).digest('base64url');
+      if (!safeEqualHex(sig, expected)) return null;
+      try {
+        const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+        if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) return null;
+        if (parsed.role === 'owner' && typeof parsed.ownerId === 'string' && parsed.ownerId) {
+          return { role: 'owner', ownerId: parsed.ownerId };
+        }
+        if (parsed.role === 'superadmin') {
+          return { role: 'superadmin', ownerId: null };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    }
+
+    // Legacy v1 superadmin cookie format: expMs.nonce.sig
+    const [expStr, nonce, sig] = parts;
+    const expMs = Number(expStr);
+    if (!Number.isFinite(expMs) || expMs < Date.now() || !nonce || !sig) return null;
+    const payload = `${expStr}.${nonce}`;
+    const expected = crypto.createHmac('sha256', signingKey).update(payload).digest('base64url');
+    if (!safeEqualHex(sig, expected)) return null;
+    return { role: 'superadmin', ownerId: null };
   }
 
   function verifySession(token) {
-    if (typeof token !== 'string') return false;
-    const parts = token.split('.');
-    if (parts.length !== 3) return false;
-    const [expStr, nonce, sig] = parts;
-    const expMs = Number(expStr);
-    if (!Number.isFinite(expMs) || expMs < Date.now() || !nonce || !sig) return false;
-    const payload = `${expStr}.${nonce}`;
-    const expected = crypto.createHmac('sha256', signingKey).update(payload).digest('base64url');
-    return safeEqualHex(sig, expected);
+    return Boolean(decodeSession(token));
   }
 
-  function setSessionCookie(res) {
-    const token = signSession();
+  function setSessionCookie(res, sessionOpts = { role: 'superadmin', ownerId: null }) {
+    const token = signSession(sessionOpts);
     const maxAgeSec = Math.floor(sessionTtlMs / 1000);
     const parts = [
       `${ADMIN_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -100,24 +154,85 @@ export function createAdminSessionManager({
     return typeof candidate === 'string' && candidate.length > 0 && safeEqualHashed(candidate, adminToken);
   }
 
-  function requireAdmin(req, res, next) {
+  const selectOwner = db
+    ? db.prepare(`SELECT id, email, display_name, shop_name, phone, status FROM owners WHERE id = ?`)
+    : null;
+
+  function resolveActor(req) {
     const bearer = parseBearerToken(req.get('authorization'));
     if (bearer && verifyAdminToken(bearer)) {
-      return next();
+      return {
+        role: 'superadmin',
+        ownerId: null,
+        email: null,
+        displayName: 'Super Admin',
+        shopName: null,
+      };
     }
+
     const cookies = parseCookies(req.get('cookie'));
-    if (verifySession(cookies[ADMIN_COOKIE_NAME])) {
-      return next();
+    const decoded = decodeSession(cookies[ADMIN_COOKIE_NAME]);
+    if (!decoded) return null;
+
+    if (decoded.role === 'superadmin') {
+      return {
+        role: 'superadmin',
+        ownerId: null,
+        email: null,
+        displayName: 'Super Admin',
+        shopName: null,
+      };
     }
-    return res.status(401).json({ error: 'unauthorized' });
+
+    if (decoded.role === 'owner' && selectOwner) {
+      const owner = selectOwner.get(decoded.ownerId);
+      if (!owner || owner.status !== 'active') {
+        return null;
+      }
+      return {
+        role: 'owner',
+        ownerId: owner.id,
+        email: owner.email,
+        displayName: owner.display_name,
+        shopName: owner.shop_name || '',
+        phone: owner.phone || '',
+      };
+    }
+
+    return null;
+  }
+
+  function requireAuth(req, res, next) {
+    const actor = resolveActor(req);
+    if (!actor) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
+    req.actor = actor;
+    return next();
+  }
+
+  function requireSuperAdmin(req, res, next) {
+    const actor = resolveActor(req);
+    if (!actor) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
+    if (actor.role !== 'superadmin') {
+      return res.status(403).json({ error: 'forbidden' });
+    }
+    req.actor = actor;
+    return next();
   }
 
   return {
     verifyAdminToken,
     verifySession,
+    decodeSession,
     setSessionCookie,
     clearSessionCookie,
-    requireAdmin,
+    resolveActor,
+    requireAuth,
+    requireSuperAdmin,
+    requireAdmin: requireSuperAdmin,
   };
 }
 

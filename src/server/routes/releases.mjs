@@ -79,11 +79,10 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
     return res.send(rendered);
   });
 
-  // --- 2. Admin Release Management ---
+  // --- 2. Admin / Owner Release Management ---
   const adminRel = express.Router();
-  adminRel.use(adminAuth.requireAdmin);
 
-  adminRel.get('/releases', (_req, res) => {
+  adminRel.get('/releases', adminAuth.requireAuth, (_req, res) => {
     const rows = db
       .prepare(`SELECT * FROM releases ORDER BY is_latest DESC, created_at DESC LIMIT 50`)
       .all()
@@ -101,9 +100,10 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
     });
   });
 
-  // Upload new Windows release ZIP (supports raw application/zip with headers OR JSON { zipBase64 })
+  // Upload new Windows release ZIP (Super Admin only)
   adminRel.post(
     '/releases',
+    adminAuth.requireSuperAdmin,
     express.raw({
       type: ['application/zip', 'application/octet-stream'],
       limit: '85mb',
@@ -208,7 +208,7 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
     },
   );
 
-  adminRel.post('/releases/:id/promote', (req, res) => {
+  adminRel.post('/releases/:id/promote', adminAuth.requireSuperAdmin, (req, res) => {
     const rel = db.prepare(`SELECT * FROM releases WHERE id = ?`).get(req.params.id);
     if (!rel) return res.status(404).json({ error: 'release_not_found' });
     db.transaction(() => {
@@ -220,7 +220,7 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
     return res.json({ ok: true, id: rel.id, channel: rel.channel });
   });
 
-  adminRel.delete('/releases/:id', (req, res) => {
+  adminRel.delete('/releases/:id', adminAuth.requireSuperAdmin, (req, res) => {
     const rel = db.prepare(`SELECT * FROM releases WHERE id = ?`).get(req.params.id);
     if (!rel) return res.status(404).json({ error: 'release_not_found' });
     if (rel.is_latest) {
@@ -237,9 +237,12 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
     return res.json({ ok: true });
   });
 
-  adminRel.post('/booths/:id/trigger-update', (req, res) => {
+  adminRel.post('/booths/:id/trigger-update', adminAuth.requireAuth, (req, res) => {
     const booth = db.prepare(`SELECT * FROM booths WHERE id = ?`).get(req.params.id);
     if (!booth) return res.status(404).json({ error: 'booth_not_found' });
+    if (req.actor.role === 'owner' && booth.owner_id !== req.actor.ownerId) {
+      return res.status(404).json({ error: 'booth_not_found' });
+    }
 
     if (req.body?.clear) {
       db.prepare(`UPDATE booths SET target_release_id = NULL WHERE id = ?`).run(booth.id);

@@ -4,6 +4,7 @@ import express from 'express';
 import { createAdminSessionManager, createBoothAuth, createRateLimiter, getClientIp } from './auth.mjs';
 import { mountStripeWebhook } from './webhooks.mjs';
 import { createAdminRouter } from './routes/admin.mjs';
+import { createOwnersRouter } from './routes/owners.mjs';
 import { createBoothRouter } from './routes/booth.mjs';
 import { createPublicRouter } from './routes/public.mjs';
 import { mountReleaseRoutes } from './routes/releases.mjs';
@@ -78,6 +79,7 @@ export function createApp({ db, stripe, mediaStore, mailer, config }) {
 
   const adminAuth = createAdminSessionManager({
     adminToken: config.adminToken,
+    db,
     secureCookie: config.secureCookie ?? isProd,
   });
   const boothAuth = createBoothAuth(db);
@@ -90,6 +92,16 @@ export function createApp({ db, stripe, mediaStore, mailer, config }) {
       mediaStore,
       mailer,
       publicLimiter,
+      publicBaseUrl,
+    }),
+  );
+
+  app.use(
+    '/api/admin',
+    createOwnersRouter({
+      db,
+      adminAuth,
+      loginLimiter,
       publicBaseUrl,
     }),
   );

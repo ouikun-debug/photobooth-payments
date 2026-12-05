@@ -2,25 +2,30 @@ import { useCallback, useEffect, useState } from 'react';
 import { Copy, KeyRound, Plus, Power, Save, Trash2, Upload } from 'lucide-react';
 import { adminApi, uploadBrandAsset } from '../api';
 import { readFileAsDataUrl } from '../../../shared/format';
-import type { BoothConfig } from '../../../shared/types';
+import type { AuthRole, BoothConfig } from '../../../shared/types';
 
 interface BoothRecord {
   id: string;
   name: string;
   enabled: boolean;
+  ownerId?: string | null;
+  ownerName?: string | null;
+  ownerEmail?: string | null;
   last_seen_at: string | null;
   configOverride: Partial<BoothConfig>;
   effectiveConfig: BoothConfig;
 }
 
-export function BoothsBrandingTab() {
+export function BoothsBrandingTab({ role }: { role: AuthRole }) {
+  const isSuperAdmin = role === 'superadmin';
   const [booths, setBooths] = useState<BoothRecord[]>([]);
   const [globalConfig, setGlobalConfig] = useState<BoothConfig | null>(null);
-  const [selectedScope, setSelectedScope] = useState<string>('global');
+  const [selectedScope, setSelectedScope] = useState<string>(isSuperAdmin ? 'global' : '');
   const [draft, setDraft] = useState<BoothConfig | null>(null);
 
   const [newBoothId, setNewBoothId] = useState('');
   const [newBoothName, setNewBoothName] = useState('');
+  const [activationCode, setActivationCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -38,16 +43,21 @@ export function BoothsBrandingTab() {
       ]);
       setBooths(boothList);
       setGlobalConfig(settingsRes.config);
-      if (selectedScope === 'global') {
+      if (isSuperAdmin && selectedScope === 'global') {
         setDraft(structuredClone(settingsRes.config));
       } else {
-        const found = boothList.find((b) => b.id === selectedScope);
-        setDraft(structuredClone(found ? found.effectiveConfig : settingsRes.config));
+        const found = boothList.find((b) => b.id === selectedScope) || boothList[0];
+        if (found) {
+          if (selectedScope !== found.id) setSelectedScope(found.id);
+          setDraft(structuredClone(found.effectiveConfig));
+        } else {
+          setDraft(isSuperAdmin ? structuredClone(settingsRes.config) : null);
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'โหลดข้อมูลไม่สำเร็จ');
     }
-  }, [selectedScope]);
+  }, [isSuperAdmin, selectedScope]);
 
   useEffect(() => {
     loadAll();
@@ -55,7 +65,7 @@ export function BoothsBrandingTab() {
 
   function switchScope(scope: string) {
     setSelectedScope(scope);
-    if (scope === 'global' && globalConfig) {
+    if (scope === 'global' && isSuperAdmin && globalConfig) {
       setDraft(structuredClone(globalConfig));
     } else {
       const found = booths.find((b) => b.id === scope);
@@ -68,14 +78,25 @@ export function BoothsBrandingTab() {
     setError(null);
     setNotice(null);
     try {
-      const res = await adminApi<{ id: string; deviceToken: string; warning: string }>('/api/admin/booths', {
-        method: 'POST',
-        body: JSON.stringify({ id: newBoothId.trim(), name: newBoothName.trim() }),
-      });
+      const res = isSuperAdmin
+        ? await adminApi<{ id: string; deviceToken: string; warning: string }>('/api/admin/booths', {
+            method: 'POST',
+            body: JSON.stringify({ id: newBoothId.trim(), name: newBoothName.trim() }),
+          })
+        : await adminApi<{ id: string; deviceToken: string; warning: string }>('/api/admin/booths/activate', {
+            method: 'POST',
+            body: JSON.stringify({
+              activationCode: activationCode.trim(),
+              boothId: newBoothId.trim() || undefined,
+              boothName: newBoothName.trim(),
+            }),
+          });
       setNewBoothId('');
       setNewBoothName('');
+      setActivationCode('');
       setTokenModal({ boothId: res.id, token: res.deviceToken, warning: res.warning });
       setCopied(false);
+      setSelectedScope(res.id);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ลงทะเบียนบูธไม่สำเร็จ');
@@ -166,13 +187,23 @@ export function BoothsBrandingTab() {
       <div className="grid-split">
         <div className="stack">
           <div className="card">
-            <h2>ลงทะเบียนเครื่องบูธใหม่</h2>
+            <h2>{isSuperAdmin ? 'ลงทะเบียนเครื่องบูธใหม่' : 'ผูกเครื่องบูธเพิ่มด้วยรหัสเปิดใช้งาน'}</h2>
             <div className="stack">
+              {!isSuperAdmin && (
+                <div className="field">
+                  <label>รหัสเปิดใช้งาน (Activation Code)</label>
+                  <input
+                    value={activationCode}
+                    onChange={(e) => setActivationCode(e.target.value.toUpperCase())}
+                    placeholder="เช่น PB-AB12-CD34"
+                  />
+                </div>
+              )}
               <div className="field">
-                <label>รหัสเครื่อง (ตัวพิมพ์เล็ก a-z, 0-9, -)</label>
+                <label>รหัสเครื่อง (ตัวพิมพ์เล็ก a-z, 0-9, -{!isSuperAdmin ? ' — เว้นว่างให้ระบบสร้างเอง' : ''})</label>
                 <input
                   value={newBoothId}
-                  onChange={(e) => setNewBoothId(e.target.value)}
+                  onChange={(e) => setNewBoothId(e.target.value.toLowerCase())}
                   placeholder="เช่น booth-01"
                 />
               </div>
@@ -187,15 +218,17 @@ export function BoothsBrandingTab() {
               <button
                 type="button"
                 onClick={registerBooth}
-                disabled={busy || !newBoothId.trim() || !newBoothName.trim()}
+                disabled={
+                  busy || !newBoothName.trim() || (isSuperAdmin ? !newBoothId.trim() : !activationCode.trim())
+                }
               >
-                <Plus size={14} /> ลงทะเบียนเครื่อง
+                <Plus size={14} /> {isSuperAdmin ? 'ลงทะเบียนเครื่อง' : 'ผูกเครื่องบูธเข้าบัญชี'}
               </button>
             </div>
           </div>
 
           <div className="card">
-            <h2>รายการเครื่องบูธ ({booths.length})</h2>
+            <h2>{isSuperAdmin ? `รายการเครื่องบูธ (${booths.length})` : `เครื่องบูธของฉัน (${booths.length})`}</h2>
             <div className="stack">
               {booths.map((b) => (
                 <div
@@ -211,6 +244,11 @@ export function BoothsBrandingTab() {
                   <div className="between">
                     <div>
                       <strong>{b.name}</strong> <code style={{ marginLeft: 4 }}>{b.id}</code>
+                      {isSuperAdmin && b.ownerName && (
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          เจ้าของ: {b.ownerName} ({b.ownerEmail})
+                        </div>
+                      )}
                     </div>
                     <span className={`badge ${b.enabled ? 'ok' : 'danger'}`}>
                       {b.enabled ? 'เปิดใช้งาน' : 'ปิดใช้งาน'}
@@ -253,14 +291,14 @@ export function BoothsBrandingTab() {
               </div>
               <div className="row">
                 <select value={selectedScope} onChange={(e) => switchScope(e.target.value)}>
-                  <option value="global">ค่าหลักทุกเครื่อง (Global Default)</option>
+                  {isSuperAdmin && <option value="global">ค่าหลักทุกเครื่อง (Global Default)</option>}
                   {booths.map((b) => (
                     <option key={b.id} value={b.id}>
                       เฉพาะเครื่อง: {b.name} ({b.id})
                     </option>
                   ))}
                 </select>
-                <button type="button" onClick={saveConfig} disabled={busy}>
+                <button type="button" onClick={saveConfig} disabled={busy || !selectedScope}>
                   <Save size={14} /> บันทึกตั้งค่า
                 </button>
               </div>
@@ -781,6 +819,20 @@ export function BoothsBrandingTab() {
                   }
                 />
                 <span>เปิดให้ลูกค้าส่งลิงก์รูปเข้าอีเมล</span>
+              </label>
+
+              <label className="row" style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={draft.catalog?.includeCentralFrames !== false}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      catalog: { ...(draft.catalog || {}), includeCentralFrames: e.target.checked },
+                    })
+                  }
+                />
+                <span>แสดงกรอบรูปมาตรฐานจากส่วนกลางร่วมกับกรอบรูปของร้านฉัน</span>
               </label>
             </div>
           </div>

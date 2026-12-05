@@ -3,7 +3,7 @@ import express from 'express';
 import QRCode from 'qrcode';
 import { DEFAULT_BOOTH_CONFIG, FRAME_PRESETS, mergeBoothConfig } from '../defaults.mjs';
 import { getGlobalBoothConfig, nowIso, saveGlobalBoothConfig } from '../db.mjs';
-import { sha256 } from '../auth.mjs';
+import { sha256, verifyPassword } from '../auth.mjs';
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 
@@ -68,14 +68,45 @@ function isUniqueConstraintError(err) {
 export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, publicBaseUrl }) {
   const router = express.Router();
 
+  const isOwner = (req) => req.actor?.role === 'owner';
+
   // --- Auth endpoints ---
   router.post('/login', loginLimiter, (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+
+    if (email) {
+      if (!password) {
+        return res.status(401).json({ error: 'invalid_credentials' });
+      }
+      const owner = db.prepare(`SELECT * FROM owners WHERE email = ?`).get(email);
+      if (!owner || !verifyPassword(password, owner.password_hash)) {
+        return res.status(401).json({ error: 'invalid_credentials' });
+      }
+      if (owner.status !== 'active') {
+        return res.status(403).json({ error: 'account_suspended' });
+      }
+      db.prepare(`UPDATE owners SET last_login_at = ? WHERE id = ?`).run(nowIso(), owner.id);
+      adminAuth.setSessionCookie(res, { role: 'owner', ownerId: owner.id });
+      return res.json({
+        ok: true,
+        role: 'owner',
+        owner: {
+          id: owner.id,
+          email: owner.email,
+          displayName: owner.display_name,
+          shopName: owner.shop_name || '',
+          phone: owner.phone || '',
+        },
+      });
+    }
+
     if (!adminAuth.verifyAdminToken(token)) {
       return res.status(401).json({ error: 'invalid_admin_token' });
     }
-    adminAuth.setSessionCookie(res);
-    return res.json({ ok: true });
+    adminAuth.setSessionCookie(res, { role: 'superadmin', ownerId: null });
+    return res.json({ ok: true, role: 'superadmin', owner: null });
   });
 
   router.post('/logout', (_req, res) => {
@@ -83,12 +114,25 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     return res.json({ ok: true });
   });
 
-  router.get('/session', adminAuth.requireAdmin, (_req, res) => {
-    return res.json({ authenticated: true });
+  router.get('/session', adminAuth.requireAuth, (req, res) => {
+    return res.json({
+      authenticated: true,
+      role: req.actor.role,
+      owner:
+        req.actor.role === 'owner'
+          ? {
+              id: req.actor.ownerId,
+              email: req.actor.email,
+              displayName: req.actor.displayName,
+              shopName: req.actor.shopName || '',
+              phone: req.actor.phone || '',
+            }
+          : null,
+    });
   });
 
-  // All routes below require admin auth
-  router.use(adminAuth.requireAdmin);
+  // All routes below require authenticated Super Admin or active Booth Owner
+  router.use(adminAuth.requireAuth);
 
   // --- Overview & Orders ---
   router.get('/overview', (req, res) => {
@@ -99,28 +143,42 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const status =
       typeof req.query.status === 'string' && req.query.status.trim() ? req.query.status.trim() : null;
     const q = typeof req.query.q === 'string' && req.query.q.trim() ? req.query.q.trim() : null;
+    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
 
-    const boothClause = boothId ? ' AND booth_id = ?' : '';
-    const totalsParams = boothId ? [from, to, boothId] : [from, to];
+    const totalsWhere = ['COALESCE(o.paid_at, o.created_at) >= ?', 'COALESCE(o.paid_at, o.created_at) <= ?'];
+    const totalsParams = [from, to];
+    if (ownerScopeId) {
+      totalsWhere.push('b.owner_id = ?');
+      totalsParams.push(ownerScopeId);
+    }
+    if (boothId) {
+      totalsWhere.push('o.booth_id = ?');
+      totalsParams.push(boothId);
+    }
 
     const totals = db
       .prepare(
         `SELECT
-           COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN amount ELSE 0 END), 0) AS gross_satang,
-           COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END), 0) AS paid_orders,
-           COALESCE(SUM(CASE WHEN payment_status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_orders,
-           COALESCE(SUM(CASE WHEN payment_status IN ('failed', 'expired') THEN 1 ELSE 0 END), 0) AS failed_orders,
-           COALESCE(SUM(CASE WHEN payment_status = 'refunded' THEN 1 ELSE 0 END), 0) AS refunded_orders,
-           COALESCE(SUM(CASE WHEN payment_status = 'paid_after_cancel' THEN 1 ELSE 0 END), 0) AS alert_orders,
-           COALESCE(SUM(CASE WHEN fulfillment_status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_sessions,
-           COALESCE(SUM(CASE WHEN payment_status = 'paid' AND payment_method = 'promptpay' THEN 1 ELSE 0 END), 0) AS promptpay_orders,
-           COALESCE(SUM(CASE WHEN payment_status = 'paid' AND payment_method = 'voucher_free' THEN 1 ELSE 0 END), 0) AS voucher_orders,
-           COALESCE(SUM(CASE WHEN payment_status = 'paid' AND payment_method = 'ticket' THEN 1 ELSE 0 END), 0) AS ticket_orders
-         FROM orders
-         WHERE COALESCE(paid_at, created_at) >= ? AND COALESCE(paid_at, created_at) <= ?${boothClause}`,
+           COALESCE(SUM(CASE WHEN o.payment_status = 'paid' THEN o.amount ELSE 0 END), 0) AS gross_satang,
+           COALESCE(SUM(CASE WHEN o.payment_status = 'paid' THEN 1 ELSE 0 END), 0) AS paid_orders,
+           COALESCE(SUM(CASE WHEN o.payment_status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_orders,
+           COALESCE(SUM(CASE WHEN o.payment_status IN ('failed', 'expired') THEN 1 ELSE 0 END), 0) AS failed_orders,
+           COALESCE(SUM(CASE WHEN o.payment_status = 'refunded' THEN 1 ELSE 0 END), 0) AS refunded_orders,
+           COALESCE(SUM(CASE WHEN o.payment_status = 'paid_after_cancel' THEN 1 ELSE 0 END), 0) AS alert_orders,
+           COALESCE(SUM(CASE WHEN o.fulfillment_status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_sessions,
+           COALESCE(SUM(CASE WHEN o.payment_status = 'paid' AND o.payment_method = 'promptpay' THEN 1 ELSE 0 END), 0) AS promptpay_orders,
+           COALESCE(SUM(CASE WHEN o.payment_status = 'paid' AND o.payment_method = 'voucher_free' THEN 1 ELSE 0 END), 0) AS voucher_orders,
+           COALESCE(SUM(CASE WHEN o.payment_status = 'paid' AND o.payment_method = 'ticket' THEN 1 ELSE 0 END), 0) AS ticket_orders
+         FROM orders o
+         JOIN booths b ON b.id = o.booth_id
+         WHERE ${totalsWhere.join(' AND ')}`,
       )
       .get(...totalsParams);
 
+    const boothOwnerClause = ownerScopeId ? 'WHERE b.owner_id = ?' : '';
+    const boothParams = ownerScopeId
+      ? [from, to, from, to, from, to, ownerScopeId]
+      : [from, to, from, to, from, to];
     const booths = db
       .prepare(
         `SELECT b.id, b.name, b.enabled, b.last_seen_at, b.status_json,
@@ -129,10 +187,11 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
            COALESCE(SUM(CASE WHEN o.fulfillment_status = 'completed' AND COALESCE(o.paid_at, o.created_at) >= ? AND COALESCE(o.paid_at, o.created_at) <= ? THEN 1 ELSE 0 END), 0) AS completed_sessions
          FROM booths b
          LEFT JOIN orders o ON o.booth_id = b.id
+         ${boothOwnerClause}
          GROUP BY b.id
          ORDER BY b.created_at`,
       )
-      .all(from, to, from, to, from, to)
+      .all(...boothParams)
       .map((b) => ({
         ...b,
         enabled: Boolean(b.enabled),
@@ -141,6 +200,10 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
     const where = ['COALESCE(o.paid_at, o.created_at) >= ?', 'COALESCE(o.paid_at, o.created_at) <= ?'];
     const params = [from, to];
+    if (ownerScopeId) {
+      where.push('b.owner_id = ?');
+      params.push(ownerScopeId);
+    }
     if (boothId) {
       where.push('o.booth_id = ?');
       params.push(boothId);
@@ -187,8 +250,18 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const to = parseIsoParam(req.query.to, '9999-12-31T23:59:59.999Z');
     const boothId =
       typeof req.query.boothId === 'string' && req.query.boothId.trim() ? req.query.boothId.trim() : null;
-    const params = boothId ? [from, to, boothId] : [from, to];
-    const boothClause = boothId ? ' AND o.booth_id = ?' : '';
+    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+
+    const where = ['COALESCE(o.paid_at, o.created_at) >= ?', 'COALESCE(o.paid_at, o.created_at) <= ?'];
+    const params = [from, to];
+    if (ownerScopeId) {
+      where.push('b.owner_id = ?');
+      params.push(ownerScopeId);
+    }
+    if (boothId) {
+      where.push('o.booth_id = ?');
+      params.push(boothId);
+    }
 
     const rows = db
       .prepare(
@@ -201,7 +274,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
          JOIN booths b ON b.id = o.booth_id
          LEFT JOIN frame_categories fc ON fc.id = o.category_id
          LEFT JOIN frames fr ON fr.id = o.frame_id
-         WHERE COALESCE(o.paid_at, o.created_at) >= ? AND COALESCE(o.paid_at, o.created_at) <= ?${boothClause}
+         WHERE ${where.join(' AND ')}
          ORDER BY o.created_at DESC`,
       )
       .all(...params);
@@ -258,8 +331,17 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   router.post('/orders/:orderId/retry', (req, res) => {
-    const order = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(req.params.orderId);
-    if (!order) return res.status(404).json({ error: 'order_not_found' });
+    const order = db
+      .prepare(
+        `SELECT o.*, b.owner_id AS booth_owner_id
+         FROM orders o
+         JOIN booths b ON b.id = o.booth_id
+         WHERE o.id = ?`,
+      )
+      .get(req.params.orderId);
+    if (!order || (isOwner(req) && order.booth_owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'order_not_found' });
+    }
     if (!['paid', 'paid_after_cancel'].includes(order.payment_status)) {
       return res.status(409).json({ error: 'order_not_paid' });
     }
@@ -278,8 +360,17 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const note =
       typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 300) : 'Resolved manually by admin';
     const resolution = req.body?.resolution === 'refunded' ? 'refunded' : 'completed';
-    const order = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(req.params.orderId);
-    if (!order) return res.status(404).json({ error: 'order_not_found' });
+    const order = db
+      .prepare(
+        `SELECT o.*, b.owner_id AS booth_owner_id
+         FROM orders o
+         JOIN booths b ON b.id = o.booth_id
+         WHERE o.id = ?`,
+      )
+      .get(req.params.orderId);
+    if (!order || (isOwner(req) && order.booth_owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'order_not_found' });
+    }
 
     if (resolution === 'refunded') {
       db.prepare(
@@ -302,7 +393,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     });
   });
 
-  router.put('/settings', (req, res) => {
+  router.put('/settings', adminAuth.requireSuperAdmin, (req, res) => {
     if (!req.body || typeof req.body !== 'object') {
       return res.status(400).json({ error: 'invalid_settings' });
     }
@@ -319,48 +410,70 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   // --- Booth Management ---
-  router.get('/booths', (_req, res) => {
+  router.get('/booths', (req, res) => {
     const globalCfg = getGlobalBoothConfig(db);
-    const booths = db
-      .prepare(
-        `SELECT id, name, enabled, config_json, status_json, release_channel, target_release_id, last_seen_at, created_at
-         FROM booths ORDER BY created_at`,
-      )
-      .all()
-      .map((b) => {
-        const override = parseJsonSafe(b.config_json, {});
-        return {
-          id: b.id,
-          name: b.name,
-          enabled: Boolean(b.enabled),
-          releaseChannel: b.release_channel || 'stable',
-          targetReleaseId: b.target_release_id || null,
-          last_seen_at: b.last_seen_at,
-          created_at: b.created_at,
-          configOverride: override,
-          effectiveConfig: mergeBoothConfig(globalCfg, override),
-          hardwareStatus: parseJsonSafe(b.status_json, {}),
-        };
-      });
+    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const rows = ownerScopeId
+      ? db
+          .prepare(
+            `SELECT b.id, b.name, b.enabled, b.config_json, b.status_json, b.release_channel, b.target_release_id,
+                    b.owner_id, b.last_seen_at, b.created_at, o.display_name AS owner_name, o.email AS owner_email
+             FROM booths b
+             LEFT JOIN owners o ON o.id = b.owner_id
+             WHERE b.owner_id = ?
+             ORDER BY b.created_at`,
+          )
+          .all(ownerScopeId)
+      : db
+          .prepare(
+            `SELECT b.id, b.name, b.enabled, b.config_json, b.status_json, b.release_channel, b.target_release_id,
+                    b.owner_id, b.last_seen_at, b.created_at, o.display_name AS owner_name, o.email AS owner_email
+             FROM booths b
+             LEFT JOIN owners o ON o.id = b.owner_id
+             ORDER BY b.created_at`,
+          )
+          .all();
+
+    const booths = rows.map((b) => {
+      const override = parseJsonSafe(b.config_json, {});
+      return {
+        id: b.id,
+        name: b.name,
+        enabled: Boolean(b.enabled),
+        releaseChannel: b.release_channel || 'stable',
+        targetReleaseId: b.target_release_id || null,
+        ownerId: b.owner_id || null,
+        ownerName: b.owner_name || null,
+        ownerEmail: b.owner_email || null,
+        last_seen_at: b.last_seen_at,
+        created_at: b.created_at,
+        configOverride: override,
+        effectiveConfig: mergeBoothConfig(globalCfg, override),
+        hardwareStatus: parseJsonSafe(b.status_json, {}),
+      };
+    });
     return res.json(booths);
   });
 
-  router.post('/booths', (req, res) => {
-    const { id, name } = req.body || {};
+  router.post('/booths', adminAuth.requireSuperAdmin, (req, res) => {
+    const { id, name, ownerId = null } = req.body || {};
     if (!ID_RE.test(id || '') || typeof name !== 'string' || !name.trim() || name.trim().length > 100) {
       return res.status(400).json({ error: 'invalid_booth' });
     }
+    const resolvedOwnerId = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
+    if (resolvedOwnerId) {
+      const ownerExists = db.prepare(`SELECT id FROM owners WHERE id = ?`).get(resolvedOwnerId);
+      if (!ownerExists) return res.status(400).json({ error: 'unknown_owner' });
+    }
     const token = crypto.randomBytes(32).toString('base64url');
     try {
-      db.prepare(`INSERT INTO booths (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)`).run(
-        id,
-        name.trim(),
-        sha256(token),
-        nowIso(),
-      );
+      db.prepare(
+        `INSERT INTO booths (id, name, token_hash, owner_id, created_at) VALUES (?, ?, ?, ?, ?)`,
+      ).run(id, name.trim(), sha256(token), resolvedOwnerId, nowIso());
       return res.status(201).json({
         id,
         name: name.trim(),
+        ownerId: resolvedOwnerId,
         deviceToken: token,
         warning: 'Save this token now; it will not be shown again.',
       });
@@ -374,7 +487,9 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.patch('/booths/:id', (req, res) => {
     const booth = db.prepare(`SELECT * FROM booths WHERE id = ?`).get(req.params.id);
-    if (!booth) return res.status(404).json({ error: 'booth_not_found' });
+    if (!booth || (isOwner(req) && booth.owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'booth_not_found' });
+    }
 
     const name =
       req.body?.name !== undefined
@@ -393,6 +508,17 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
         : booth.release_channel || 'stable';
     if (releaseChannel === null) return res.status(400).json({ error: 'invalid_release_channel' });
 
+    let nextOwnerId = booth.owner_id || null;
+    if (!isOwner(req) && req.body?.ownerId !== undefined) {
+      if (req.body.ownerId === null || req.body.ownerId === '') {
+        nextOwnerId = null;
+      } else {
+        const targetOwner = db.prepare(`SELECT id FROM owners WHERE id = ?`).get(String(req.body.ownerId));
+        if (!targetOwner) return res.status(400).json({ error: 'unknown_owner' });
+        nextOwnerId = targetOwner.id;
+      }
+    }
+
     const configJson =
       req.body?.configOverride !== undefined
         ? JSON.stringify(
@@ -403,14 +529,23 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
         : booth.config_json;
 
     db.prepare(
-      `UPDATE booths SET name = ?, enabled = ?, release_channel = ?, config_json = ? WHERE id = ?`,
-    ).run(name, enabled, releaseChannel, configJson, booth.id);
-    return res.json({ ok: true, id: booth.id, name, enabled: Boolean(enabled), releaseChannel });
+      `UPDATE booths SET name = ?, enabled = ?, release_channel = ?, owner_id = ?, config_json = ? WHERE id = ?`,
+    ).run(name, enabled, releaseChannel, nextOwnerId, configJson, booth.id);
+    return res.json({
+      ok: true,
+      id: booth.id,
+      name,
+      enabled: Boolean(enabled),
+      releaseChannel,
+      ownerId: nextOwnerId,
+    });
   });
 
   router.post('/booths/:id/rotate-token', (req, res) => {
-    const booth = db.prepare(`SELECT id FROM booths WHERE id = ?`).get(req.params.id);
-    if (!booth) return res.status(404).json({ error: 'booth_not_found' });
+    const booth = db.prepare(`SELECT id, owner_id FROM booths WHERE id = ?`).get(req.params.id);
+    if (!booth || (isOwner(req) && booth.owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'booth_not_found' });
+    }
     const token = crypto.randomBytes(32).toString('base64url');
     db.prepare(`UPDATE booths SET token_hash = ? WHERE id = ?`).run(sha256(token), booth.id);
     return res.json({
@@ -421,16 +556,26 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   // --- Frame Categories ---
-  router.get('/categories', (_req, res) => {
-    const rows = db
-      .prepare(`SELECT * FROM frame_categories ORDER BY sort_order ASC, created_at ASC`)
-      .all()
-      .map((c) => ({
+  router.get('/categories', (req, res) => {
+    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const rows = ownerScopeId
+      ? db
+          .prepare(
+            `SELECT * FROM frame_categories
+             WHERE owner_id = ? OR owner_id IS NULL
+             ORDER BY CASE WHEN owner_id = ? THEN 0 ELSE 1 END, sort_order ASC, created_at ASC`,
+          )
+          .all(ownerScopeId, ownerScopeId)
+      : db.prepare(`SELECT * FROM frame_categories ORDER BY sort_order ASC, created_at ASC`).all();
+    return res.json(
+      rows.map((c) => ({
         ...c,
+        ownerId: c.owner_id || null,
+        isShared: c.owner_id === null,
         extra_print_enabled: Boolean(c.extra_print_enabled),
         enabled: Boolean(c.enabled),
-      }));
-    return res.json(rows);
+      })),
+    );
   });
 
   router.post('/categories', (req, res) => {
@@ -443,9 +588,15 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       extraPrintPriceSatang = 5000,
       maxExtraPrints = 5,
       sortOrder = 0,
+      ownerId = null,
     } = req.body || {};
 
     const catId = id || crypto.randomBytes(6).toString('hex');
+    const resolvedOwnerId = isOwner(req)
+      ? req.actor.ownerId
+      : typeof ownerId === 'string' && ownerId.trim()
+        ? ownerId.trim()
+        : null;
     if (
       !ID_RE.test(catId) ||
       typeof name !== 'string' ||
@@ -465,8 +616,8 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     try {
       db.prepare(
         `INSERT INTO frame_categories
-           (id, name, description, price_satang, extra_print_enabled, extra_print_price_satang, max_extra_prints, sort_order, enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+           (id, name, description, price_satang, extra_print_enabled, extra_print_price_satang, max_extra_prints, sort_order, owner_id, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
       ).run(
         catId,
         name.trim(),
@@ -476,9 +627,12 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
         extraPrintPriceSatang,
         maxExtraPrints,
         Number.isInteger(sortOrder) ? sortOrder : 0,
+        resolvedOwnerId,
         nowIso(),
       );
-      return res.status(201).json({ id: catId, name: name.trim(), price_satang: priceSatang });
+      return res
+        .status(201)
+        .json({ id: catId, name: name.trim(), price_satang: priceSatang, ownerId: resolvedOwnerId });
     } catch (err) {
       if (isUniqueConstraintError(err)) return res.status(409).json({ error: 'category_id_exists' });
       throw err;
@@ -488,6 +642,9 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   router.patch('/categories/:id', (req, res) => {
     const existing = db.prepare(`SELECT * FROM frame_categories WHERE id = ?`).get(req.params.id);
     if (!existing) return res.status(404).json({ error: 'category_not_found' });
+    if (isOwner(req) && existing.owner_id !== req.actor.ownerId) {
+      return res.status(403).json({ error: 'forbidden' });
+    }
 
     const name = req.body?.name !== undefined ? String(req.body.name).trim() : existing.name;
     const description =
@@ -542,46 +699,64 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   router.delete('/categories/:id', (req, res) => {
-    const hasOrders = db.prepare(`SELECT 1 FROM orders WHERE category_id = ? LIMIT 1`).get(req.params.id);
+    const existing = db.prepare(`SELECT * FROM frame_categories WHERE id = ?`).get(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'category_not_found' });
+    if (isOwner(req) && existing.owner_id !== req.actor.ownerId) {
+      return res.status(403).json({ error: 'forbidden' });
+    }
+    const hasOrders = db.prepare(`SELECT 1 FROM orders WHERE category_id = ? LIMIT 1`).get(existing.id);
     if (hasOrders) {
-      db.prepare(`UPDATE frame_categories SET enabled = 0 WHERE id = ?`).run(req.params.id);
+      db.prepare(`UPDATE frame_categories SET enabled = 0 WHERE id = ?`).run(existing.id);
       return res.json({ ok: true, softDisabled: true });
     }
-    const info = db.prepare(`DELETE FROM frame_categories WHERE id = ?`).run(req.params.id);
-    if (info.changes === 0) return res.status(404).json({ error: 'category_not_found' });
+    db.prepare(`DELETE FROM frame_categories WHERE id = ?`).run(existing.id);
     return res.json({ ok: true });
   });
 
   // --- Frames ---
-  router.get('/frames', (_req, res) => {
-    const rows = db
-      .prepare(
-        `SELECT f.*, c.name AS category_name, c.price_satang
-         FROM frames f
-         JOIN frame_categories c ON c.id = f.category_id
-         ORDER BY c.sort_order ASC, f.sort_order ASC, f.created_at ASC`,
-      )
-      .all()
-      .map((f) => ({
-        id: f.id,
-        categoryId: f.category_id,
-        categoryName: f.category_name,
-        priceSatang: f.price_satang,
-        name: f.name,
-        overlayUrl: f.overlay_path ? `/assets/${f.overlay_path}` : '',
-        thumbnailUrl: f.thumbnail_path
-          ? `/assets/${f.thumbnail_path}`
-          : f.overlay_path
-            ? `/assets/${f.overlay_path}`
-            : '',
-        canvasWidth: f.canvas_width,
-        canvasHeight: f.canvas_height,
-        slots: parseJsonSafe(f.slots_json, []),
-        boothIds: f.booth_ids_json ? parseJsonSafe(f.booth_ids_json, null) : null,
-        sortOrder: f.sort_order,
-        enabled: Boolean(f.enabled),
-        createdAt: f.created_at,
-      }));
+  router.get('/frames', (req, res) => {
+    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const rawRows = ownerScopeId
+      ? db
+          .prepare(
+            `SELECT f.*, c.name AS category_name, c.price_satang, c.owner_id AS category_owner_id
+             FROM frames f
+             JOIN frame_categories c ON c.id = f.category_id
+             WHERE c.owner_id = ? OR c.owner_id IS NULL
+             ORDER BY CASE WHEN c.owner_id = ? THEN 0 ELSE 1 END, c.sort_order ASC, f.sort_order ASC, f.created_at ASC`,
+          )
+          .all(ownerScopeId, ownerScopeId)
+      : db
+          .prepare(
+            `SELECT f.*, c.name AS category_name, c.price_satang, c.owner_id AS category_owner_id
+             FROM frames f
+             JOIN frame_categories c ON c.id = f.category_id
+             ORDER BY c.sort_order ASC, f.sort_order ASC, f.created_at ASC`,
+          )
+          .all();
+
+    const rows = rawRows.map((f) => ({
+      id: f.id,
+      categoryId: f.category_id,
+      categoryName: f.category_name,
+      priceSatang: f.price_satang,
+      ownerId: f.category_owner_id || null,
+      isShared: f.category_owner_id === null,
+      name: f.name,
+      overlayUrl: f.overlay_path ? `/assets/${f.overlay_path}` : '',
+      thumbnailUrl: f.thumbnail_path
+        ? `/assets/${f.thumbnail_path}`
+        : f.overlay_path
+          ? `/assets/${f.overlay_path}`
+          : '',
+      canvasWidth: f.canvas_width,
+      canvasHeight: f.canvas_height,
+      slots: parseJsonSafe(f.slots_json, []),
+      boothIds: f.booth_ids_json ? parseJsonSafe(f.booth_ids_json, null) : null,
+      sortOrder: f.sort_order,
+      enabled: Boolean(f.enabled),
+      createdAt: f.created_at,
+    }));
     return res.json(rows);
   });
 
@@ -613,8 +788,22 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     ) {
       return res.status(400).json({ error: 'invalid_frame' });
     }
-    const category = db.prepare(`SELECT id FROM frame_categories WHERE id = ?`).get(categoryId);
+    const category = db.prepare(`SELECT id, owner_id FROM frame_categories WHERE id = ?`).get(categoryId);
     if (!category) return res.status(400).json({ error: 'unknown_category' });
+    if (isOwner(req) && category.owner_id !== req.actor.ownerId) {
+      return res.status(403).json({ error: 'forbidden' });
+    }
+    if (isOwner(req) && Array.isArray(boothIds) && boothIds.length > 0) {
+      const ownedSet = new Set(
+        db
+          .prepare(`SELECT id FROM booths WHERE owner_id = ?`)
+          .all(req.actor.ownerId)
+          .map((b) => b.id),
+      );
+      if (boothIds.some((bid) => !ownedSet.has(bid))) {
+        return res.status(403).json({ error: 'forbidden_booth_scope' });
+      }
+    }
 
     const validatedSlots = validateSlots(slots);
     let overlayKey = '';
@@ -658,12 +847,28 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   router.patch('/frames/:id', express.json({ limit: '15mb' }), (req, res) => {
-    const existing = db.prepare(`SELECT * FROM frames WHERE id = ?`).get(req.params.id);
+    const existing = db
+      .prepare(
+        `SELECT f.*, c.owner_id AS category_owner_id
+         FROM frames f
+         JOIN frame_categories c ON c.id = f.category_id
+         WHERE f.id = ?`,
+      )
+      .get(req.params.id);
     if (!existing) return res.status(404).json({ error: 'frame_not_found' });
+    if (isOwner(req) && existing.category_owner_id !== req.actor.ownerId) {
+      return res.status(403).json({ error: 'forbidden' });
+    }
 
     const name = req.body?.name !== undefined ? String(req.body.name).trim() : existing.name;
     const categoryId =
       req.body?.categoryId !== undefined ? String(req.body.categoryId) : existing.category_id;
+    if (isOwner(req) && categoryId !== existing.category_id) {
+      const targetCat = db.prepare(`SELECT owner_id FROM frame_categories WHERE id = ?`).get(categoryId);
+      if (!targetCat || targetCat.owner_id !== req.actor.ownerId) {
+        return res.status(403).json({ error: 'forbidden' });
+      }
+    }
     const canvasWidth = req.body?.canvasWidth !== undefined ? req.body.canvasWidth : existing.canvas_width;
     const canvasHeight =
       req.body?.canvasHeight !== undefined ? req.body.canvasHeight : existing.canvas_height;
@@ -713,8 +918,18 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   router.delete('/frames/:id', (req, res) => {
-    const existing = db.prepare(`SELECT * FROM frames WHERE id = ?`).get(req.params.id);
+    const existing = db
+      .prepare(
+        `SELECT f.*, c.owner_id AS category_owner_id
+         FROM frames f
+         JOIN frame_categories c ON c.id = f.category_id
+         WHERE f.id = ?`,
+      )
+      .get(req.params.id);
     if (!existing) return res.status(404).json({ error: 'frame_not_found' });
+    if (isOwner(req) && existing.category_owner_id !== req.actor.ownerId) {
+      return res.status(403).json({ error: 'forbidden' });
+    }
     const hasOrders = db.prepare(`SELECT 1 FROM orders WHERE frame_id = ? LIMIT 1`).get(existing.id);
     if (hasOrders) {
       db.prepare(`UPDATE frames SET enabled = 0 WHERE id = ?`).run(existing.id);
@@ -726,12 +941,13 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   // --- Vouchers ---
-  router.get('/vouchers', (_req, res) => {
-    const rows = db
-      .prepare(`SELECT * FROM vouchers ORDER BY created_at DESC`)
-      .all()
-      .map((v) => ({ ...v, enabled: Boolean(v.enabled) }));
-    return res.json(rows);
+  router.get('/vouchers', (req, res) => {
+    const rows = isOwner(req)
+      ? db
+          .prepare(`SELECT * FROM vouchers WHERE owner_id = ? ORDER BY created_at DESC`)
+          .all(req.actor.ownerId)
+      : db.prepare(`SELECT * FROM vouchers ORDER BY created_at DESC`).all();
+    return res.json(rows.map((v) => ({ ...v, ownerId: v.owner_id || null, enabled: Boolean(v.enabled) })));
   });
 
   router.post('/vouchers', (req, res) => {
@@ -742,7 +958,14 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       maxUses = null,
       validFrom = null,
       validUntil = null,
+      ownerId = null,
     } = req.body || {};
+
+    const resolvedOwnerId = isOwner(req)
+      ? req.actor.ownerId
+      : typeof ownerId === 'string' && ownerId.trim()
+        ? ownerId.trim()
+        : null;
 
     const normalizedCode = typeof code === 'string' ? code.trim().toUpperCase() : '';
     if (
@@ -762,8 +985,8 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const id = crypto.randomUUID();
     try {
       db.prepare(
-        `INSERT INTO vouchers (id, code, discount_type, discount_value, max_uses, used_count, valid_from, valid_until, enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?, 1, ?)`,
+        `INSERT INTO vouchers (id, code, discount_type, discount_value, max_uses, used_count, valid_from, valid_until, owner_id, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 1, ?)`,
       ).run(
         id,
         normalizedCode,
@@ -772,9 +995,12 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
         maxUses,
         vFrom,
         vUntil,
+        resolvedOwnerId,
         nowIso(),
       );
-      return res.status(201).json({ id, code: normalizedCode, discountType, discountValue });
+      return res
+        .status(201)
+        .json({ id, code: normalizedCode, discountType, discountValue, ownerId: resolvedOwnerId });
     } catch (err) {
       if (isUniqueConstraintError(err)) return res.status(409).json({ error: 'voucher_code_exists' });
       throw err;
@@ -783,7 +1009,9 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.patch('/vouchers/:id', (req, res) => {
     const existing = db.prepare(`SELECT * FROM vouchers WHERE id = ?`).get(req.params.id);
-    if (!existing) return res.status(404).json({ error: 'voucher_not_found' });
+    if (!existing || (isOwner(req) && existing.owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'voucher_not_found' });
+    }
     const enabled = req.body?.enabled !== undefined ? (req.body.enabled ? 1 : 0) : existing.enabled;
     const maxUses = req.body?.maxUses !== undefined ? req.body.maxUses : existing.max_uses;
     if (maxUses !== null && (!Number.isInteger(maxUses) || maxUses < 1)) {
@@ -799,7 +1027,9 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.delete('/vouchers/:id', (req, res) => {
     const existing = db.prepare(`SELECT * FROM vouchers WHERE id = ?`).get(req.params.id);
-    if (!existing) return res.status(404).json({ error: 'voucher_not_found' });
+    if (!existing || (isOwner(req) && existing.owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'voucher_not_found' });
+    }
     if (existing.used_count > 0) {
       db.prepare(`UPDATE vouchers SET enabled = 0 WHERE id = ?`).run(existing.id);
       return res.json({ ok: true, softDisabled: true });
@@ -809,21 +1039,45 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   // --- Cashier Tickets ---
-  router.get('/tickets', async (_req, res) => {
-    const rows = db
-      .prepare(
-        `SELECT t.*, fc.name AS category_name
-         FROM tickets t
-         LEFT JOIN frame_categories fc ON fc.id = t.category_id
-         ORDER BY t.created_at DESC
-         LIMIT 200`,
-      )
-      .all();
+  router.get('/tickets', async (req, res) => {
+    const rows = isOwner(req)
+      ? db
+          .prepare(
+            `SELECT t.*, fc.name AS category_name
+             FROM tickets t
+             LEFT JOIN frame_categories fc ON fc.id = t.category_id
+             WHERE t.owner_id = ?
+             ORDER BY t.created_at DESC
+             LIMIT 200`,
+          )
+          .all(req.actor.ownerId)
+      : db
+          .prepare(
+            `SELECT t.*, fc.name AS category_name
+             FROM tickets t
+             LEFT JOIN frame_categories fc ON fc.id = t.category_id
+             ORDER BY t.created_at DESC
+             LIMIT 200`,
+          )
+          .all();
     return res.json(rows);
   });
 
   router.post('/tickets', async (req, res) => {
-    const { quantity = 1, categoryId = null, extraPrints = 0, note = '', expiresAt = null } = req.body || {};
+    const {
+      quantity = 1,
+      categoryId = null,
+      extraPrints = 0,
+      note = '',
+      expiresAt = null,
+      ownerId = null,
+    } = req.body || {};
+
+    const resolvedOwnerId = isOwner(req)
+      ? req.actor.ownerId
+      : typeof ownerId === 'string' && ownerId.trim()
+        ? ownerId.trim()
+        : null;
 
     if (
       !Number.isInteger(quantity) ||
@@ -836,8 +1090,11 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       return res.status(400).json({ error: 'invalid_ticket_request' });
     }
     if (categoryId) {
-      const cat = db.prepare(`SELECT id FROM frame_categories WHERE id = ?`).get(categoryId);
+      const cat = db.prepare(`SELECT id, owner_id FROM frame_categories WHERE id = ?`).get(categoryId);
       if (!cat) return res.status(400).json({ error: 'unknown_category' });
+      if (isOwner(req) && cat.owner_id !== null && cat.owner_id !== req.actor.ownerId) {
+        return res.status(403).json({ error: 'forbidden' });
+      }
     }
     const expIso = expiresAt ? parseIsoParam(expiresAt, null) : null;
     const createdAt = nowIso();
@@ -845,8 +1102,8 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
     const insertBatch = db.transaction(() => {
       const stmt = db.prepare(
-        `INSERT INTO tickets (id, code, category_id, extra_prints, note, status, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, 'unused', ?, ?)`,
+        `INSERT INTO tickets (id, code, category_id, extra_prints, note, owner_id, status, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'unused', ?, ?)`,
       );
       for (let i = 0; i < quantity; i += 1) {
         const id = crypto.randomUUID();
@@ -857,6 +1114,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
           categoryId || null,
           extraPrints,
           String(note || '').slice(0, 200),
+          resolvedOwnerId,
           expIso,
           createdAt,
         );
@@ -883,9 +1141,13 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   router.post('/tickets/:id/revoke', (req, res) => {
+    const existing = db.prepare(`SELECT id, owner_id FROM tickets WHERE id = ?`).get(req.params.id);
+    if (!existing || (isOwner(req) && existing.owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'ticket_not_found' });
+    }
     const info = db
       .prepare(`UPDATE tickets SET status = 'revoked' WHERE id = ? AND status = 'unused'`)
-      .run(req.params.id);
+      .run(existing.id);
     if (info.changes === 0) return res.status(409).json({ error: 'ticket_cannot_be_revoked' });
     return res.json({ ok: true });
   });

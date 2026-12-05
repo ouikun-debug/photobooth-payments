@@ -1,38 +1,90 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { BarChart3, Download, Image, LogOut, Monitor, Ticket } from 'lucide-react';
+import {
+  BarChart3,
+  Copy,
+  Download,
+  Image,
+  KeyRound,
+  LogOut,
+  Monitor,
+  Shield,
+  Ticket,
+  UserPlus,
+  Users,
+} from 'lucide-react';
 import { adminApi } from './api';
 import { OverviewTab } from './components/OverviewTab';
 import { BoothsBrandingTab } from './components/BoothsBrandingTab';
 import { FramesTab } from './components/FramesTab';
 import { VouchersTicketsTab } from './components/VouchersTicketsTab';
 import { ReleasesTab } from './components/ReleasesTab';
+import { OwnersTab } from './components/OwnersTab';
+import type { AuthRole, OwnerProfile, SessionInfo } from '../../shared/types';
 
-type TabKey = 'overview' | 'booths' | 'frames' | 'vouchers' | 'releases';
+type TabKey = 'overview' | 'booths' | 'frames' | 'vouchers' | 'releases' | 'owners';
+type AuthMode = 'owner-login' | 'register' | 'superadmin';
+
+interface RegistrationResult {
+  role: AuthRole;
+  owner: OwnerProfile;
+  booth: {
+    id: string;
+    name: string;
+    deviceToken: string;
+  };
+  installCommand: string;
+  warning: string;
+}
 
 export default function App() {
-  const [authed, setAuthed] = useState<boolean | null>(null);
-  const [token, setToken] = useState('');
+  const [session, setSession] = useState<SessionInfo | null | undefined>(undefined);
+  const [authMode, setAuthMode] = useState<AuthMode>('owner-login');
   const [loginError, setLoginError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [tab, setTab] = useState<TabKey>('overview');
 
+  // Super Admin login state
+  const [token, setToken] = useState('');
+
+  // Owner login state
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+
+  // Owner Self-Registration state
+  const [regCode, setRegCode] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regDisplayName, setRegDisplayName] = useState('');
+  const [regShopName, setRegShopName] = useState('');
+  const [regPhone, setRegPhone] = useState('');
+  const [regBoothName, setRegBoothName] = useState('');
+  const [regBoothId, setRegBoothId] = useState('');
+
+  // One-time welcome token modal right after self-registration
+  const [welcomeBooth, setWelcomeBooth] = useState<RegistrationResult['booth'] | null>(null);
+  const [copiedOneLine, setCopiedOneLine] = useState(false);
+  const [copiedToken, setCopiedToken] = useState(false);
+
   useEffect(() => {
-    adminApi('/api/admin/session')
-      .then(() => setAuthed(true))
-      .catch(() => setAuthed(false));
+    adminApi<SessionInfo>('/api/admin/session')
+      .then((info) => setSession(info))
+      .catch(() => setSession(null));
   }, []);
 
-  async function handleLogin(e: FormEvent) {
+  async function handleSuperAdminLogin(e: FormEvent) {
     e.preventDefault();
     setSubmitting(true);
     setLoginError(null);
     try {
-      await adminApi('/api/admin/login', {
-        method: 'POST',
-        body: JSON.stringify({ token: token.trim() }),
-      });
+      const res = await adminApi<{ ok: boolean; role: AuthRole; owner: OwnerProfile | null }>(
+        '/api/admin/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({ token: token.trim() }),
+        },
+      );
       setToken('');
-      setAuthed(true);
+      setSession({ authenticated: true, role: res.role, owner: res.owner });
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : 'เข้าสู่ระบบไม่สำเร็จ');
     } finally {
@@ -40,51 +92,283 @@ export default function App() {
     }
   }
 
+  async function handleOwnerLogin(e: FormEvent) {
+    e.preventDefault();
+    setSubmitting(true);
+    setLoginError(null);
+    try {
+      const res = await adminApi<{ ok: boolean; role: AuthRole; owner: OwnerProfile | null }>(
+        '/api/admin/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({ email: loginEmail.trim(), password: loginPassword }),
+        },
+      );
+      setLoginPassword('');
+      setSession({ authenticated: true, role: res.role, owner: res.owner });
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'อีเมลหรือรหัสผ่านไม่ถูกต้อง');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleOwnerRegister(e: FormEvent) {
+    e.preventDefault();
+    setSubmitting(true);
+    setLoginError(null);
+    try {
+      const res = await adminApi<RegistrationResult>('/api/admin/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          activationCode: regCode.trim(),
+          email: regEmail.trim(),
+          password: regPassword,
+          displayName: regDisplayName.trim(),
+          shopName: regShopName.trim(),
+          phone: regPhone.trim(),
+          boothName: regBoothName.trim() || regShopName.trim() || regDisplayName.trim(),
+          boothId: regBoothId.trim() || undefined,
+        }),
+      });
+      setRegPassword('');
+      setWelcomeBooth(res.booth);
+      setCopiedOneLine(false);
+      setCopiedToken(false);
+      setSession({ authenticated: true, role: 'owner', owner: res.owner });
+      setTab('booths');
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'ลงทะเบียนไม่สำเร็จ');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function handleLogout() {
     await adminApi('/api/admin/logout', { method: 'POST' }).catch(() => {});
-    setAuthed(false);
+    setSession(null);
+    setWelcomeBooth(null);
+    setTab('overview');
   }
 
-  if (authed === null) {
-    return <div className="auth-box">กำลังตรวจสอบสิทธิ์ผู้ดูแลระบบ...</div>;
+  if (session === undefined) {
+    return <div className="auth-box">กำลังตรวจสอบสิทธิ์การใช้งาน...</div>;
   }
 
-  if (!authed) {
+  if (!session) {
     return (
-      <div className="auth-box stack">
+      <div className="auth-box stack" style={{ maxWidth: 520 }}>
         <div>
-          <h2 style={{ margin: '0 0 6px' }}>Photo Booth Studio Admin</h2>
+          <h2 style={{ margin: '0 0 6px' }}>Photo Booth Studio Portal</h2>
           <p className="muted" style={{ margin: 0 }}>
-            กรอก Admin Token เพื่อเข้าสู่ระบบจัดการหลังบ้าน (เก็บเซสชันด้วย HttpOnly Cookie)
+            ระบบจัดการตู้ถ่ายภาพสำหรับเจ้าของตู้และผู้ดูแลระบบส่วนกลาง
           </p>
         </div>
-        {loginError && <div className="banner error">{loginError}</div>}
-        <form onSubmit={handleLogin} className="stack">
-          <div className="field">
-            <label>Admin Token</label>
-            <input
-              type="password"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              placeholder="กรอก ADMIN_TOKEN"
-              autoComplete="current-password"
-              required
-            />
-          </div>
-          <button type="submit" disabled={submitting || !token.trim()}>
-            {submitting ? 'กำลังเข้าสู่ระบบ...' : 'เข้าใช้งาน'}
+
+        <div className="row" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className={`sm ${authMode === 'owner-login' ? '' : 'secondary'}`}
+            onClick={() => {
+              setAuthMode('owner-login');
+              setLoginError(null);
+            }}
+          >
+            <KeyRound size={13} /> เจ้าของตู้เข้าสู่ระบบ
           </button>
-        </form>
+          <button
+            type="button"
+            className={`sm ${authMode === 'register' ? '' : 'secondary'}`}
+            onClick={() => {
+              setAuthMode('register');
+              setLoginError(null);
+            }}
+          >
+            <UserPlus size={13} /> ลงทะเบียนตู้ใหม่
+          </button>
+          <button
+            type="button"
+            className={`sm ${authMode === 'superadmin' ? '' : 'secondary'}`}
+            onClick={() => {
+              setAuthMode('superadmin');
+              setLoginError(null);
+            }}
+          >
+            <Shield size={13} /> Super Admin
+          </button>
+        </div>
+
+        {loginError && <div className="banner error">{loginError}</div>}
+
+        {authMode === 'owner-login' && (
+          <form onSubmit={handleOwnerLogin} className="stack">
+            <div className="field">
+              <label>อีเมลเจ้าของตู้</label>
+              <input
+                type="email"
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                placeholder="owner@yourshop.com"
+                autoComplete="email"
+                required
+              />
+            </div>
+            <div className="field">
+              <label>รหัสผ่าน</label>
+              <input
+                type="password"
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                placeholder="กรอกรหัสผ่าน"
+                autoComplete="current-password"
+                required
+              />
+            </div>
+            <button type="submit" disabled={submitting || !loginEmail.trim() || !loginPassword}>
+              {submitting ? 'กำลังเข้าสู่ระบบ...' : 'เข้าสู่ Dashboard ส่วนตัว'}
+            </button>
+          </form>
+        )}
+
+        {authMode === 'register' && (
+          <form onSubmit={handleOwnerRegister} className="stack">
+            <div className="banner ok" style={{ fontSize: 13 }}>
+              สร้างบัญชีเจ้าของตู้พร้อมผูกตู้เครื่องแรกทันที (ใช้รหัสเปิดใช้งาน <code>PB-XXXX-XXXX</code> ที่ได้รับจากส่วนกลาง —
+              รับเงินผ่าน PromptPay ส่วนกลาง)
+            </div>
+            <div className="field">
+              <label>รหัสเปิดใช้งาน (Activation Code)</label>
+              <input
+                value={regCode}
+                onChange={(e) => setRegCode(e.target.value.toUpperCase())}
+                placeholder="เช่น PB-AB12-CD34"
+                required
+              />
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label>อีเมลสำหรับเข้าสู่ระบบ</label>
+                <input
+                  type="email"
+                  value={regEmail}
+                  onChange={(e) => setRegEmail(e.target.value)}
+                  placeholder="owner@yourshop.com"
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>รหัสผ่าน (อย่างน้อย 8 ตัวอักษร)</label>
+                <input
+                  type="password"
+                  minLength={8}
+                  value={regPassword}
+                  onChange={(e) => setRegPassword(e.target.value)}
+                  placeholder="อย่างน้อย 8 ตัวอักษร"
+                  required
+                />
+              </div>
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label>ชื่อผู้ดูแล / เจ้าของตู้</label>
+                <input
+                  value={regDisplayName}
+                  onChange={(e) => setRegDisplayName(e.target.value)}
+                  placeholder="เช่น คุณสมชาย"
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>ชื่อร้าน / แบรนด์</label>
+                <input
+                  value={regShopName}
+                  onChange={(e) => setRegShopName(e.target.value)}
+                  placeholder="เช่น Sun & Moon Studio"
+                />
+              </div>
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label>ชื่อเครื่องบูธ / สาขา</label>
+                <input
+                  value={regBoothName}
+                  onChange={(e) => setRegBoothName(e.target.value)}
+                  placeholder="เช่น สาขาอารีย์ ชั้น 1"
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>เบอร์โทรติดต่อ (ไม่บังคับ)</label>
+                <input
+                  value={regPhone}
+                  onChange={(e) => setRegPhone(e.target.value)}
+                  placeholder="08x-xxx-xxxx"
+                />
+              </div>
+            </div>
+            <div className="field">
+              <label>รหัสเครื่อง BOOTH_ID (เว้นว่างให้ระบบสร้างอัตโนมัติ)</label>
+              <input
+                value={regBoothId}
+                onChange={(e) => setRegBoothId(e.target.value.toLowerCase())}
+                placeholder="เช่น cafe-ari-01 (a-z, 0-9, -)"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={
+                submitting ||
+                !regCode.trim() ||
+                !regEmail.trim() ||
+                regPassword.length < 8 ||
+                !regDisplayName.trim() ||
+                !regBoothName.trim()
+              }
+            >
+              {submitting ? 'กำลังสร้างบัญชีและผูกเครื่อง...' : 'สร้างบัญชีและผูกตู้ทันที'}
+            </button>
+          </form>
+        )}
+
+        {authMode === 'superadmin' && (
+          <form onSubmit={handleSuperAdminLogin} className="stack">
+            <div className="field">
+              <label>Super Admin Token</label>
+              <input
+                type="password"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="กรอก ADMIN_TOKEN"
+                autoComplete="current-password"
+                required
+              />
+            </div>
+            <button type="submit" disabled={submitting || !token.trim()}>
+              {submitting ? 'กำลังเข้าสู่ระบบ...' : 'เข้าสู่ระบบส่วนกลาง'}
+            </button>
+          </form>
+        )}
       </div>
     );
   }
+
+  const isSuperAdmin = session.role === 'superadmin';
+  const effectiveTab: TabKey = !isSuperAdmin && tab === 'owners' ? 'overview' : tab;
 
   return (
     <>
       <header className="topbar">
         <div>
-          <h1>Photo Booth Studio — Multi-Booth Control Center</h1>
-          <p>จัดการรายได้, เครื่องบูธ, ธีมหน้าจอ Kiosk, กรอบรูป, คูปอง และบัตรคิวจากระยะไกล</p>
+          <h1>
+            {isSuperAdmin
+              ? 'Photo Booth Studio — Central Control Center'
+              : `Owner Dashboard — ${session.owner?.shopName || session.owner?.displayName || 'ร้านของฉัน'}`}
+          </h1>
+          <p>
+            {isSuperAdmin
+              ? 'สิทธิ์ Super Admin: จัดการทุกเครื่องบูธ เจ้าของตู้ รหัสเปิดใช้งาน ยอดขาย และอัปเดตซอฟต์แวร์'
+              : `บัญชีเจ้าของตู้ (${session.owner?.email}) — ดูยอดขายและจัดการเฉพาะเครื่องบูธของคุณ (รับเงินผ่าน PromptPay ส่วนกลาง)`}
+          </p>
         </div>
         <button type="button" className="secondary sm" onClick={handleLogout}>
           <LogOut size={14} /> ออกจากระบบ
@@ -94,48 +378,126 @@ export default function App() {
       <nav className="tabs">
         <button
           type="button"
-          className={`tab ${tab === 'overview' ? 'active' : ''}`}
+          className={`tab ${effectiveTab === 'overview' ? 'active' : ''}`}
           onClick={() => setTab('overview')}
         >
-          <BarChart3 size={15} /> ภาพรวม &amp; ยอดขาย
+          <BarChart3 size={15} /> {isSuperAdmin ? 'ภาพรวม & ยอดขาย' : 'ยอดขายตู้ของฉัน'}
         </button>
         <button
           type="button"
-          className={`tab ${tab === 'booths' ? 'active' : ''}`}
+          className={`tab ${effectiveTab === 'booths' ? 'active' : ''}`}
           onClick={() => setTab('booths')}
         >
-          <Monitor size={15} /> เครื่องบูธ &amp; ธีม Kiosk
+          <Monitor size={15} /> {isSuperAdmin ? 'เครื่องบูธ & ธีม Kiosk' : 'ตู้ของฉัน & ธีม Kiosk'}
         </button>
         <button
           type="button"
-          className={`tab ${tab === 'frames' ? 'active' : ''}`}
+          className={`tab ${effectiveTab === 'frames' ? 'active' : ''}`}
           onClick={() => setTab('frames')}
         >
           <Image size={15} /> หมวดหมู่ &amp; กรอบรูป
         </button>
         <button
           type="button"
-          className={`tab ${tab === 'vouchers' ? 'active' : ''}`}
+          className={`tab ${effectiveTab === 'vouchers' ? 'active' : ''}`}
           onClick={() => setTab('vouchers')}
         >
-          <Ticket size={15} /> คูปอง &amp; บัตรคิว QR
+          <Ticket size={15} /> คูปอง &amp; บัตรคิว
         </button>
         <button
           type="button"
-          className={`tab ${tab === 'releases' ? 'active' : ''}`}
+          className={`tab ${effectiveTab === 'releases' ? 'active' : ''}`}
           onClick={() => setTab('releases')}
         >
           <Download size={15} /> อัปเดต &amp; ตัวติดตั้ง Windows
         </button>
+        {isSuperAdmin && (
+          <button
+            type="button"
+            className={`tab ${effectiveTab === 'owners' ? 'active' : ''}`}
+            onClick={() => setTab('owners')}
+          >
+            <Users size={15} /> เจ้าของตู้ &amp; รหัสเปิดใช้งาน
+          </button>
+        )}
       </nav>
 
-      <main className="container">
-        {tab === 'overview' && <OverviewTab />}
-        {tab === 'booths' && <BoothsBrandingTab />}
-        {tab === 'frames' && <FramesTab />}
-        {tab === 'vouchers' && <VouchersTicketsTab />}
-        {tab === 'releases' && <ReleasesTab />}
+      <main className="main">
+        {effectiveTab === 'overview' && <OverviewTab />}
+        {effectiveTab === 'booths' && <BoothsBrandingTab role={session.role} />}
+        {effectiveTab === 'frames' && <FramesTab role={session.role} />}
+        {effectiveTab === 'vouchers' && <VouchersTicketsTab />}
+        {effectiveTab === 'releases' && <ReleasesTab role={session.role} />}
+        {effectiveTab === 'owners' && isSuperAdmin && <OwnersTab />}
       </main>
+
+      {welcomeBooth && (
+        <div className="modal-backdrop">
+          <div className="modal stack" style={{ maxWidth: 640 }}>
+            <h2 style={{ margin: 0 }}>ลงทะเบียนและผูกตู้เรียบร้อยแล้ว!</h2>
+            <p className="muted" style={{ margin: 0 }}>
+              กรุณาบันทึก <code>BOOTH_TOKEN</code> ของเครื่อง <strong>{welcomeBooth.name}</strong> (
+              <code>{welcomeBooth.id}</code>) ไว้ตอนนี้ ระบบจะแสดงเพียงครั้งเดียว (หากหายสามารถกด Rotate Token
+              ใหม่ได้ในแท็บตู้ของฉัน)
+            </p>
+            <code
+              style={{
+                padding: 12,
+                borderRadius: 8,
+                background: '#0f172a',
+                color: '#38bdf8',
+                wordBreak: 'break-all',
+                fontSize: 13,
+              }}
+            >
+              {welcomeBooth.deviceToken}
+            </code>
+            <div className="stack" style={{ gap: 6 }}>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>
+                คำสั่งติดตั้ง Windows อัตโนมัติ (วางใน PowerShell บนเครื่องตู้):
+              </label>
+              <code
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  background: '#0f172a',
+                  color: '#a7f3d0',
+                  wordBreak: 'break-all',
+                  fontSize: 12,
+                }}
+              >
+                {`$env:PB_BOOTH_ID='${welcomeBooth.id}'; $env:PB_BOOTH_TOKEN='${welcomeBooth.deviceToken}'; irm ${window.location.origin}/install.ps1 | iex`}
+              </code>
+            </div>
+            <div className="row" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  navigator.clipboard.writeText(welcomeBooth.deviceToken);
+                  setCopiedToken(true);
+                }}
+              >
+                <Copy size={14} /> {copiedToken ? 'คัดลอก Token แล้ว' : 'คัดลอก Token'}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  const cmd = `$env:PB_BOOTH_ID='${welcomeBooth.id}'; $env:PB_BOOTH_TOKEN='${welcomeBooth.deviceToken}'; irm ${window.location.origin}/install.ps1 | iex`;
+                  navigator.clipboard.writeText(cmd);
+                  setCopiedOneLine(true);
+                }}
+              >
+                <Copy size={14} /> {copiedOneLine ? 'คัดลอกคำสั่งแล้ว' : 'คัดลอกคำสั่งติดตั้ง Windows'}
+              </button>
+              <button type="button" onClick={() => setWelcomeBooth(null)}>
+                บันทึกแล้ว เข้าใช้งาน Dashboard
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

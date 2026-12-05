@@ -2,6 +2,7 @@ import { FormEvent, useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, CloudUpload, Copy, Download, RefreshCw, Trash2 } from 'lucide-react';
 import { adminApi } from '../api';
 import { formatDateTimeTh } from '../../../shared/format';
+import type { AuthRole } from '../../../shared/types';
 
 interface ReleaseRecord {
   id: string;
@@ -48,7 +49,8 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-export function ReleasesTab() {
+export function ReleasesTab({ role }: { role: AuthRole }) {
+  const isSuperAdmin = role === 'superadmin';
   const [data, setData] = useState<ReleasesResponse | null>(null);
   const [booths, setBooths] = useState<BoothFleetRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -218,63 +220,65 @@ export function ReleasesTab() {
         </div>
       </div>
 
-      <div className="grid-split">
-        <div className="card">
-          <h2>อัปโหลด Windows Release (.zip)</h2>
-          <form onSubmit={handleUpload} className="stack">
-            <div className="grid-2">
+      <div className={isSuperAdmin ? 'grid-split' : 'stack'}>
+        {isSuperAdmin && (
+          <div className="card">
+            <h2>อัปโหลด Windows Release (.zip)</h2>
+            <form onSubmit={handleUpload} className="stack">
+              <div className="grid-2">
+                <div className="field">
+                  <label>เวอร์ชัน (SemVer)</label>
+                  <input
+                    value={version}
+                    onChange={(e) => setVersion(e.target.value)}
+                    placeholder="เช่น 1.1.0"
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label>Channel</label>
+                  <select value={channel} onChange={(e) => setChannel(e.target.value as 'stable' | 'beta')}>
+                    <option value="stable">stable (ตู้ใช้งานจริง)</option>
+                    <option value="beta">beta (ตู้ทดสอบ)</option>
+                  </select>
+                </div>
+              </div>
+
               <div className="field">
-                <label>เวอร์ชัน (SemVer)</label>
+                <label>Git Commit SHA (ไม่บังคับ)</label>
                 <input
-                  value={version}
-                  onChange={(e) => setVersion(e.target.value)}
-                  placeholder="เช่น 1.1.0"
+                  value={commitSha}
+                  onChange={(e) => setCommitSha(e.target.value)}
+                  placeholder="เช่น 06534ce"
+                />
+              </div>
+
+              <div className="field">
+                <label>Release Notes</label>
+                <textarea
+                  rows={2}
+                  value={releaseNotes}
+                  onChange={(e) => setReleaseNotes(e.target.value)}
+                  placeholder="สรุปสิ่งเปลี่ยนแปลงในเวอร์ชันนี้"
+                />
+              </div>
+
+              <div className="field">
+                <label>ไฟล์ photobooth-windows-booth.zip (สร้างจาก npm run pack:windows)</label>
+                <input
+                  type="file"
+                  accept=".zip,application/zip"
+                  onChange={(e) => setZipFile(e.target.files?.[0] || null)}
                   required
                 />
               </div>
-              <div className="field">
-                <label>Channel</label>
-                <select value={channel} onChange={(e) => setChannel(e.target.value as 'stable' | 'beta')}>
-                  <option value="stable">stable (ตู้ใช้งานจริง)</option>
-                  <option value="beta">beta (ตู้ทดสอบ)</option>
-                </select>
-              </div>
-            </div>
 
-            <div className="field">
-              <label>Git Commit SHA (ไม่บังคับ)</label>
-              <input
-                value={commitSha}
-                onChange={(e) => setCommitSha(e.target.value)}
-                placeholder="เช่น 06534ce"
-              />
-            </div>
-
-            <div className="field">
-              <label>Release Notes</label>
-              <textarea
-                rows={2}
-                value={releaseNotes}
-                onChange={(e) => setReleaseNotes(e.target.value)}
-                placeholder="สรุปสิ่งเปลี่ยนแปลงในเวอร์ชันนี้"
-              />
-            </div>
-
-            <div className="field">
-              <label>ไฟล์ photobooth-windows-booth.zip (สร้างจาก npm run pack:windows)</label>
-              <input
-                type="file"
-                accept=".zip,application/zip"
-                onChange={(e) => setZipFile(e.target.files?.[0] || null)}
-                required
-              />
-            </div>
-
-            <button type="submit" disabled={uploading || !zipFile || !version.trim()}>
-              <CloudUpload size={15} /> {uploading ? 'กำลังอัปโหลดและคำนวณ SHA-256...' : 'เผยแพร่ Release ใหม่'}
-            </button>
-          </form>
-        </div>
+              <button type="submit" disabled={uploading || !zipFile || !version.trim()}>
+                <CloudUpload size={15} /> {uploading ? 'กำลังอัปโหลดและคำนวณ SHA-256...' : 'เผยแพร่ Release ใหม่'}
+              </button>
+            </form>
+          </div>
+        )}
 
         <div className="card">
           <h2>รายการ Release ที่เผยแพร่ ({data?.releases.length || 0})</h2>
@@ -287,7 +291,7 @@ export function ReleasesTab() {
                   <th>ขนาด</th>
                   <th>SHA-256</th>
                   <th>เผยแพร่เมื่อ</th>
-                  <th>จัดการ</th>
+                  {isSuperAdmin && <th>จัดการ</th>}
                 </tr>
               </thead>
               <tbody>
@@ -312,29 +316,31 @@ export function ReleasesTab() {
                       <code title={r.sha256}>{r.sha256.slice(0, 12)}...</code>
                     </td>
                     <td>{formatDateTimeTh(r.createdAt)}</td>
-                    <td>
-                      <div className="row">
-                        {!r.isLatest && (
-                          <>
-                            <button
-                              type="button"
-                              className="sm secondary"
-                              onClick={() => promoteRelease(r.id)}
-                            >
-                              <CheckCircle2 size={12} /> ตั้งเป็น Latest
-                            </button>
-                            <button type="button" className="sm danger" onClick={() => deleteRelease(r.id)}>
-                              <Trash2 size={12} />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </td>
+                    {isSuperAdmin && (
+                      <td>
+                        <div className="row">
+                          {!r.isLatest && (
+                            <>
+                              <button
+                                type="button"
+                                className="sm secondary"
+                                onClick={() => promoteRelease(r.id)}
+                              >
+                                <CheckCircle2 size={12} /> ตั้งเป็น Latest
+                              </button>
+                              <button type="button" className="sm danger" onClick={() => deleteRelease(r.id)}>
+                                <Trash2 size={12} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))}
                 {data && data.releases.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="muted">
+                    <td colSpan={isSuperAdmin ? 6 : 5} className="muted">
                       ยังไม่มี Release บนเซิร์ฟเวอร์ — อัปโหลดจากฟอร์มซ้ายมือ หรือรัน <code>npm run release:publish</code>
                     </td>
                   </tr>

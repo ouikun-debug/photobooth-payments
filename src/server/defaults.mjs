@@ -50,6 +50,9 @@ export const DEFAULT_BOOTH_CONFIG = {
     retentionDays: 30,
     customBaseUrl: '',
   },
+  catalog: {
+    includeCentralFrames: true,
+  },
 };
 
 export const FRAME_PRESETS = {

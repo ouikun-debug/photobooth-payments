@@ -51,6 +51,25 @@ export interface BoothConfig {
     retentionDays: number;
     customBaseUrl?: string;
   };
+  catalog?: {
+    includeCentralFrames?: boolean;
+  };
+}
+
+export type AuthRole = 'superadmin' | 'owner';
+
+export interface OwnerProfile {
+  id: string;
+  email: string;
+  displayName: string;
+  shopName: string;
+  phone: string;
+}
+
+export interface SessionInfo {
+  authenticated: boolean;
+  role: AuthRole;
+  owner: OwnerProfile | null;
 }
 
 export interface FrameSlot {
@@ -87,6 +106,8 @@ export interface FrameItem {
   boothIds?: string[] | null;
   sortOrder?: number;
   enabled?: boolean;
+  ownerId?: string | null;
+  isShared?: boolean;
 }
 
 export interface PricingBreakdown {

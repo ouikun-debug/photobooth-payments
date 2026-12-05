@@ -253,6 +253,56 @@ export function migrateDatabase(db) {
     });
 
     runMigrationV2();
+    currentVersion = 2;
+  }
+
+  if (currentVersion < 3) {
+    const runMigrationV3 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS owners (
+          id TEXT PRIMARY KEY,
+          email TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          shop_name TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+          created_at TEXT NOT NULL,
+          last_login_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS activation_codes (
+          id TEXT PRIMARY KEY,
+          code TEXT NOT NULL UNIQUE,
+          note TEXT NOT NULL DEFAULT '',
+          max_booths INTEGER NOT NULL DEFAULT 1 CHECK(max_booths >= 1 AND max_booths <= 100),
+          used_booths INTEGER NOT NULL DEFAULT 0 CHECK(used_booths >= 0),
+          owner_id TEXT REFERENCES owners(id) ON DELETE SET NULL,
+          expires_at TEXT,
+          enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+          created_at TEXT NOT NULL
+        );
+      `);
+
+      const ownerTables = ['booths', 'frame_categories', 'vouchers', 'tickets'];
+      for (const tbl of ownerTables) {
+        if (tableExists(db, tbl) && !hasColumn(db, tbl, 'owner_id')) {
+          db.exec(`ALTER TABLE ${tbl} ADD COLUMN owner_id TEXT REFERENCES owners(id) ON DELETE SET NULL`);
+        }
+      }
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS booths_owner_id ON booths(owner_id);
+        CREATE INDEX IF NOT EXISTS categories_owner_id ON frame_categories(owner_id);
+        CREATE INDEX IF NOT EXISTS vouchers_owner_id ON vouchers(owner_id);
+        CREATE INDEX IF NOT EXISTS tickets_owner_id ON tickets(owner_id);
+        CREATE INDEX IF NOT EXISTS activation_codes_owner_id ON activation_codes(owner_id);
+      `);
+
+      db.pragma('user_version = 3');
+    });
+
+    runMigrationV3();
   }
 }
 
