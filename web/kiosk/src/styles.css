@@ -216,8 +216,11 @@ input {
 .frames-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  align-content: start;
+  align-items: start;
   gap: 14px;
   flex: 1;
+  min-height: 0;
   overflow: auto;
   padding-bottom: 12px;
 }
@@ -252,10 +255,17 @@ input {
 
 .pay-layout {
   display: grid;
-  grid-template-columns: 1.1fr 0.9fr;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
   gap: 20px;
   flex: 1;
+  min-height: 0;
   align-items: start;
+}
+.pay-layout > .panel,
+.review-layout > .panel {
+  min-width: 0;
+  max-height: 100%;
+  overflow-y: auto;
 }
 
 .qr-box {

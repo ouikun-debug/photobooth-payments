@@ -37,7 +37,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 12px 16px;
 }
 .topbar h1 {
   margin: 0;
@@ -52,23 +53,24 @@ body {
 .tabs {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: 0 24px;
+  padding: 0 20px;
   display: flex;
-  gap: 6px;
-  overflow-x: auto;
+  flex-wrap: wrap;
+  gap: 2px;
 }
 button.tab {
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--muted);
-  padding: 13px 16px;
+  padding: 11px 13px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   border-radius: 0;
 }
 button.tab:hover:not(:disabled) {
@@ -82,10 +84,12 @@ button.tab.active:hover:not(:disabled) {
   border-bottom-color: var(--accent);
 }
 
-.container {
-  max-width: 1280px;
-  margin: 22px auto;
+.container,
+.main {
+  max-width: 1320px;
+  margin: 20px auto;
   padding: 0 20px 48px;
+  width: 100%;
 }
 
 .card {
@@ -93,6 +97,7 @@ button.tab.active:hover:not(:disabled) {
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 18px;
+  min-width: 0;
 }
 .card + .card {
   margin-top: 16px;
@@ -201,11 +206,15 @@ input[type='color'] {
 input[type='checkbox'] {
   width: 16px;
   height: 16px;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
   accent-color: var(--accent);
   cursor: pointer;
 }
 
-button {
+button,
+a.button {
   font: inherit;
   font-weight: 600;
   border: 1px solid var(--accent);
@@ -218,32 +227,39 @@ button {
   align-items: center;
   justify-content: center;
   gap: 6px;
+  text-decoration: none;
 }
-button:hover:not(:disabled) {
+button:hover:not(:disabled),
+a.button:hover {
   background: var(--accent-hover);
 }
 button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
-button.secondary {
+button.secondary,
+a.button.secondary {
   background: #fff;
   color: var(--text);
   border-color: #cbd5e1;
 }
-button.secondary:hover:not(:disabled) {
+button.secondary:hover:not(:disabled),
+a.button.secondary:hover {
   background: #f8fafc;
 }
-button.danger {
+button.danger,
+a.button.danger {
   background: var(--danger);
   border-color: var(--danger);
   color: #fff;
 }
-button.danger:hover:not(:disabled) {
+button.danger:hover:not(:disabled),
+a.button.danger:hover {
   background: #991b1b;
   border-color: #991b1b;
 }
-button.sm {
+button.sm,
+a.button.sm {
   padding: 5px 10px;
   font-size: 12px;
 }
@@ -253,6 +269,7 @@ button.sm {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 .between {
   display: flex;
@@ -260,11 +277,13 @@ button.sm {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .stack {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .banner {
@@ -387,26 +406,97 @@ code {
 
 .frame-preview-box {
   position: relative;
-  background: #1e293b;
+  background: linear-gradient(
+    45deg,
+    #1e293b 25%,
+    #273449 25%,
+    #273449 50%,
+    #1e293b 50%,
+    #1e293b 75%,
+    #273449 75%
+  );
+  background-size: 16px 16px;
   border-radius: 10px;
   margin: 0 auto;
   overflow: hidden;
   border: 1px solid var(--border);
+  user-select: none;
+  touch-action: none;
 }
 .frame-slot-box {
   position: absolute;
   border: 2px dashed #38bdf8;
-  background: rgba(56, 189, 248, 0.18);
+  background: rgba(56, 189, 248, 0.2);
   color: #fff;
   font-size: 12px;
   font-weight: 700;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  cursor: move;
+  z-index: 5;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
 }
 .frame-slot-box.selected {
+  border: 2px solid #fb7185;
+  background: rgba(251, 113, 133, 0.28);
+  box-shadow: 0 0 0 2px rgba(251, 113, 133, 0.35);
+  z-index: 20;
+}
+.frame-slot-meta {
+  font-size: 10px;
+  font-weight: 500;
+  opacity: 0.9;
+  pointer-events: none;
+}
+.frame-resize-handle {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 14px;
+  height: 14px;
+  background: #fb7185;
+  border: 2px solid #fff;
+  border-radius: 3px;
+  cursor: nwse-resize;
+  z-index: 25;
+}
+.slot-pill {
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: var(--text);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.slot-pill:hover {
+  background: #f8fafc;
+}
+.slot-pill.active {
+  background: #fff1f2;
   border-color: #fb7185;
-  background: rgba(251, 113, 133, 0.25);
+  color: #be123c;
+}
+.nudge-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.nudge-row input {
+  flex: 1;
+  min-width: 64px;
+}
+.nudge-btn {
+  padding: 6px 7px;
+  font-size: 11px;
+  min-width: 28px;
 }
 
 .ticket-grid {
@@ -435,13 +525,30 @@ code {
 }
 
 @media (max-width: 960px) {
+  .topbar {
+    padding: 12px 16px;
+  }
+  .tabs {
+    padding: 0 12px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .container,
+  .main {
+    margin: 14px auto;
+    padding: 0 12px 36px;
+  }
+  .card {
+    padding: 14px;
+  }
   .grid-5 {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .grid-2,
   .grid-3,
   .grid-split {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

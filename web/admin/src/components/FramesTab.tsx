@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Plus, Trash2, Upload } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlignCenterHorizontal,
+  ArrowDown,
+  ArrowUp,
+  Copy,
+  Edit3,
+  Eye,
+  Plus,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { adminApi } from '../api';
 import { formatBaht, readFileAsDataUrl } from '../../../shared/format';
 import type { AuthRole, FrameItem, FrameSlot } from '../../../shared/types';
@@ -23,6 +34,24 @@ interface PresetDef {
   slots: FrameSlot[];
 }
 
+interface DragState {
+  mode: 'move' | 'resize';
+  slotIdx: number;
+  startClientX: number;
+  startClientY: number;
+  origX: number;
+  origY: number;
+  origW: number;
+  origH: number;
+}
+
+const DEFAULT_SLOTS: FrameSlot[] = [
+  { x: 40, y: 60, width: 520, height: 370, rotation: 0 },
+  { x: 40, y: 455, width: 520, height: 370, rotation: 0 },
+  { x: 40, y: 850, width: 520, height: 370, rotation: 0 },
+  { x: 40, y: 1245, width: 520, height: 370, rotation: 0 },
+];
+
 export function FramesTab({ role }: { role: AuthRole }) {
   const isSuperAdmin = role === 'superadmin';
   const [categories, setCategories] = useState<AdminCategory[]>([]);
@@ -37,20 +66,21 @@ export function FramesTab({ role }: { role: AuthRole }) {
   const [catExtraPriceThb, setCatExtraPriceThb] = useState('50');
   const [catMaxExtra, setCatMaxExtra] = useState('5');
 
-  // New Frame editor
+  // Frame editor (supports both Create new and Edit existing frame)
+  const editorCardRef = useRef<HTMLDivElement | null>(null);
+  const [editingFrameId, setEditingFrameId] = useState<string | null>(null);
   const [frameName, setFrameName] = useState('');
   const [frameCategoryId, setFrameCategoryId] = useState('');
   const [canvasWidth, setCanvasWidth] = useState(600);
   const [canvasHeight, setCanvasHeight] = useState(1800);
-  const [slots, setSlots] = useState<FrameSlot[]>([
-    { x: 40, y: 60, width: 520, height: 370, rotation: 0 },
-    { x: 40, y: 455, width: 520, height: 370, rotation: 0 },
-    { x: 40, y: 850, width: 520, height: 370, rotation: 0 },
-    { x: 40, y: 1245, width: 520, height: 370, rotation: 0 },
-  ]);
+  const [slots, setSlots] = useState<FrameSlot[]>(() => structuredClone(DEFAULT_SLOTS));
   const [selectedSlotIdx, setSelectedSlotIdx] = useState(0);
   const [overlayDataUrl, setOverlayDataUrl] = useState('');
+  const [existingOverlayUrl, setExistingOverlayUrl] = useState('');
   const [selectedBoothIds, setSelectedBoothIds] = useState<string[]>([]);
+  const [snapToGrid, setSnapToGrid] = useState(true);
+  const [overlayOpacity, setOverlayOpacity] = useState<number>(0.85);
+  const dragRef = useRef<DragState | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -127,29 +157,161 @@ export function FramesTab({ role }: { role: AuthRole }) {
     setSelectedSlotIdx(0);
   }
 
-  async function createFrame() {
+  function resetEditor() {
+    setEditingFrameId(null);
+    setFrameName('');
+    setOverlayDataUrl('');
+    setExistingOverlayUrl('');
+    setSelectedBoothIds([]);
+    setCanvasWidth(600);
+    setCanvasHeight(1800);
+    setSlots(structuredClone(DEFAULT_SLOTS));
+    setSelectedSlotIdx(0);
+  }
+
+  function startEditingFrame(f: FrameItem) {
+    setEditingFrameId(f.id);
+    setFrameName(f.name);
+    setFrameCategoryId(f.categoryId);
+    setCanvasWidth(f.canvasWidth);
+    setCanvasHeight(f.canvasHeight);
+    setSlots(
+      f.slots.length > 0
+        ? f.slots.map((s) => ({
+            x: Math.round(s.x),
+            y: Math.round(s.y),
+            width: Math.round(s.width),
+            height: Math.round(s.height),
+            rotation: Number(s.rotation || 0),
+          }))
+        : structuredClone(DEFAULT_SLOTS),
+    );
+    setSelectedSlotIdx(0);
+    setOverlayDataUrl('');
+    setExistingOverlayUrl(f.overlayUrl || '');
+    setSelectedBoothIds(Array.isArray(f.boothIds) ? [...f.boothIds] : []);
+    setNotice(`กำลังแก้ไขกรอบรูป "${f.name}" — ปรับพิกัดช่องที่ต้องการแล้วกดบันทึกได้เลย`);
+    editorCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function updateSlotProp(idx: number, prop: keyof FrameSlot, rawVal: number) {
+    setSlots((prev) => {
+      if (!prev[idx]) return prev;
+      const next = [...prev];
+      const cur = { ...next[idx] };
+      if (prop === 'width' || prop === 'height') {
+        cur[prop] = Math.max(20, Math.min(prop === 'width' ? canvasWidth : canvasHeight, Math.round(rawVal)));
+      } else if (prop === 'rotation') {
+        cur.rotation = Math.max(-180, Math.min(180, Math.round(rawVal)));
+      } else {
+        cur[prop] = Math.round(rawVal);
+      }
+      next[idx] = cur;
+      return next;
+    });
+  }
+
+  function nudgeSelected(prop: keyof FrameSlot, delta: number) {
+    const cur = slots[selectedSlotIdx];
+    if (!cur) return;
+    updateSlotProp(selectedSlotIdx, prop, Number(cur[prop] || 0) + delta);
+  }
+
+  function addSmartSlot() {
+    const ref = slots[selectedSlotIdx] || slots[slots.length - 1];
+    const baseW = ref ? ref.width : Math.min(400, Math.round(canvasWidth * 0.8));
+    const baseH = ref ? ref.height : Math.min(300, Math.round(canvasHeight * 0.25));
+    const nextX = ref ? Math.min(Math.max(0, ref.x + 20), Math.max(0, canvasWidth - baseW)) : 40;
+    const nextY = ref ? Math.min(Math.max(0, ref.y + 40), Math.max(0, canvasHeight - baseH)) : 40;
+    const newSlot: FrameSlot = { x: nextX, y: nextY, width: baseW, height: baseH, rotation: 0 };
+    setSlots((prev) => {
+      const next = [...prev, newSlot];
+      setSelectedSlotIdx(next.length - 1);
+      return next;
+    });
+  }
+
+  function duplicateSelectedSlot() {
+    const cur = slots[selectedSlotIdx];
+    if (!cur) return;
+    const copy: FrameSlot = {
+      ...cur,
+      x: Math.min(cur.x + 25, Math.max(0, canvasWidth - cur.width)),
+      y: Math.min(cur.y + 25, Math.max(0, canvasHeight - cur.height)),
+    };
+    setSlots((prev) => {
+      const next = [...prev.slice(0, selectedSlotIdx + 1), copy, ...prev.slice(selectedSlotIdx + 1)];
+      setSelectedSlotIdx(selectedSlotIdx + 1);
+      return next;
+    });
+  }
+
+  function moveSlotOrder(delta: -1 | 1) {
+    const targetIdx = selectedSlotIdx + delta;
+    if (targetIdx < 0 || targetIdx >= slots.length) return;
+    setSlots((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(selectedSlotIdx, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
+    setSelectedSlotIdx(targetIdx);
+  }
+
+  function centerSelectedHorizontally() {
+    const cur = slots[selectedSlotIdx];
+    if (!cur) return;
+    updateSlotProp(selectedSlotIdx, 'x', Math.round((canvasWidth - cur.width) / 2));
+  }
+
+  function matchFirstSlotSize() {
+    const first = slots[0];
+    if (!first || selectedSlotIdx === 0) return;
+    setSlots((prev) => {
+      const next = [...prev];
+      next[selectedSlotIdx] = {
+        ...next[selectedSlotIdx],
+        width: first.width,
+        height: first.height,
+      };
+      return next;
+    });
+  }
+
+  async function saveFrame() {
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await adminApi('/api/admin/frames', {
-        method: 'POST',
-        body: JSON.stringify({
-          categoryId: frameCategoryId,
-          name: frameName.trim(),
-          overlayDataUrl: overlayDataUrl || undefined,
-          canvasWidth,
-          canvasHeight,
-          slots,
-          boothIds: selectedBoothIds.length > 0 ? selectedBoothIds : null,
-        }),
-      });
-      setFrameName('');
-      setOverlayDataUrl('');
-      setNotice('เพิ่มกรอบรูปเรียบร้อยแล้ว (เครื่องบูธจะซิงค์อัตโนมัติ)');
+      const payload = {
+        categoryId: frameCategoryId,
+        name: frameName.trim(),
+        overlayDataUrl: overlayDataUrl || undefined,
+        canvasWidth: Math.round(canvasWidth),
+        canvasHeight: Math.round(canvasHeight),
+        slots,
+        boothIds: selectedBoothIds.length > 0 ? selectedBoothIds : null,
+      };
+
+      if (editingFrameId) {
+        await adminApi(`/api/admin/frames/${encodeURIComponent(editingFrameId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        setNotice(`อัปเดตกรอบรูป "${payload.name}" เรียบร้อยแล้ว (เครื่องบูธจะซิงค์อัตโนมัติ)`);
+        resetEditor();
+      } else {
+        await adminApi('/api/admin/frames', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setFrameName('');
+        setOverlayDataUrl('');
+        setNotice('เพิ่มกรอบรูปเรียบร้อยแล้ว (เครื่องบูธจะซิงค์อัตโนมัติ)');
+      }
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'เพิ่มกรอบรูปไม่สำเร็จ');
+      setError(err instanceof Error ? err.message : 'บันทึกกรอบรูปไม่สำเร็จ');
     } finally {
       setBusy(false);
     }
@@ -164,12 +326,67 @@ export function FramesTab({ role }: { role: AuthRole }) {
   }
 
   async function deleteFrame(f: FrameItem) {
+    if (!window.confirm(`ยืนยันลบกรอบรูป "${f.name}"?`)) return;
     await adminApi(`/api/admin/frames/${encodeURIComponent(f.id)}`, { method: 'DELETE' });
+    if (editingFrameId === f.id) resetEditor();
     await loadAll();
   }
 
-  const previewScale = Math.min(240 / canvasWidth, 380 / canvasHeight);
-  const activeSlot = slots[selectedSlotIdx];
+  const previewScale = Math.min(340 / canvasWidth, 500 / canvasHeight);
+  const safeSelectedIdx = Math.min(selectedSlotIdx, Math.max(0, slots.length - 1));
+  const activeSlot = slots[safeSelectedIdx];
+  const activeOverlaySrc = overlayDataUrl || existingOverlayUrl;
+
+  function snap(val: number) {
+    return snapToGrid ? Math.round(val / 5) * 5 : Math.round(val);
+  }
+
+  function handleSlotPointerDown(
+    e: React.PointerEvent<HTMLDivElement>,
+    idx: number,
+    mode: 'move' | 'resize',
+  ) {
+    e.stopPropagation();
+    const s = slots[idx];
+    if (!s) return;
+    setSelectedSlotIdx(idx);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      mode,
+      slotIdx: idx,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: s.x,
+      origY: s.y,
+      origW: s.width,
+      origH: s.height,
+    };
+  }
+
+  function handleSlotPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dx = (e.clientX - drag.startClientX) / previewScale;
+    const dy = (e.clientY - drag.startClientY) / previewScale;
+    setSlots((prev) => {
+      if (!prev[drag.slotIdx]) return prev;
+      const next = [...prev];
+      const cur = { ...next[drag.slotIdx] };
+      if (drag.mode === 'move') {
+        cur.x = Math.max(-cur.width + 20, Math.min(canvasWidth - 20, snap(drag.origX + dx)));
+        cur.y = Math.max(-cur.height + 20, Math.min(canvasHeight - 20, snap(drag.origY + dy)));
+      } else {
+        cur.width = Math.max(20, Math.min(canvasWidth, snap(drag.origW + dx)));
+        cur.height = Math.max(20, Math.min(canvasHeight, snap(drag.origH + dy)));
+      }
+      next[drag.slotIdx] = cur;
+      return next;
+    });
+  }
+
+  function handleSlotPointerUp() {
+    dragRef.current = null;
+  }
 
   return (
     <div className="stack">
@@ -305,8 +522,20 @@ export function FramesTab({ role }: { role: AuthRole }) {
         </div>
       </div>
 
-      <div className="card">
-        <h2>สร้างกรอบรูปใหม่ &amp; กำหนดตำแหน่งช่องรูป (Visual Slot Editor)</h2>
+      <div className="card" ref={editorCardRef}>
+        <div className="between" style={{ marginBottom: 12 }}>
+          <h2 style={{ margin: 0 }}>
+            {editingFrameId
+              ? `แก้ไขกรอบรูป: ${frameName || '(ไม่มีชื่อ)'}`
+              : 'สร้างกรอบรูปใหม่ & กำหนดตำแหน่งช่องรูป (Visual Slot Editor)'}
+          </h2>
+          {editingFrameId && (
+            <button type="button" className="sm secondary" onClick={resetEditor}>
+              <X size={13} /> ยกเลิกการแก้ไข (กลับไปสร้างกรอบใหม่)
+            </button>
+          )}
+        </div>
+
         <div className="grid-split">
           <div className="stack">
             <div className="grid-2">
@@ -379,69 +608,221 @@ export function FramesTab({ role }: { role: AuthRole }) {
                     }}
                   />
                   <span className="badge" style={{ padding: '8px 12px' }}>
-                    <Upload size={13} /> เลือกไฟล์ PNG
+                    <Upload size={13} /> {activeOverlaySrc ? 'เปลี่ยนไฟล์ PNG' : 'เลือกไฟล์ PNG'}
                   </span>
                 </label>
-                {overlayDataUrl && <span className="muted">เลือกไฟล์กรอบแล้ว</span>}
+                {overlayDataUrl && <span className="muted">เลือกไฟล์กรอบใหม่แล้ว</span>}
+                {!overlayDataUrl && existingOverlayUrl && <span className="muted">ใช้ไฟล์ Overlay เดิมอยู่</span>}
               </div>
             </div>
 
-            {activeSlot && (
-              <div
-                style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12 }}
-                className="stack"
-              >
-                <div className="between">
-                  <strong>
-                    ปรับพิกัดช่องรูปที่ #{selectedSlotIdx + 1} (จาก {slots.length} ช่อง)
-                  </strong>
-                  <div className="row">
-                    <button
-                      type="button"
-                      className="sm secondary"
-                      onClick={() => {
-                        setSlots([...slots, { x: 40, y: 40, width: 400, height: 300, rotation: 0 }]);
-                        setSelectedSlotIdx(slots.length);
-                      }}
-                    >
-                      <Plus size={12} /> เพิ่มช่อง
-                    </button>
-                    {slots.length > 1 && (
+            {/* Slot Selector & Fine-Tuning Inspector */}
+            <div
+              style={{
+                border: '1px solid var(--border)',
+                borderRadius: 10,
+                padding: 14,
+                background: '#fafbfc',
+              }}
+              className="stack"
+            >
+              <div className="between">
+                <div>
+                  <strong>เลือกช่องที่ต้องการปรับพิกัด ({slots.length} ช่อง)</strong>
+                  <div className="muted">สลับเลือกแก้ไขได้ทุกช่องแม้ซ้อนทับกัน โดยไม่ต้องลบช่องล่าสุด</div>
+                </div>
+                <div className="row">
+                  <button type="button" className="sm secondary" onClick={addSmartSlot}>
+                    <Plus size={12} /> เพิ่มช่อง
+                  </button>
+                  <button type="button" className="sm secondary" onClick={duplicateSelectedSlot}>
+                    <Copy size={12} /> ทำสำเนาช่อง
+                  </button>
+                </div>
+              </div>
+
+              {/* Slot Pills Selector */}
+              <div className="row" style={{ gap: 6 }}>
+                {slots.map((s, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className={`slot-pill ${idx === safeSelectedIdx ? 'active' : ''}`}
+                    onClick={() => setSelectedSlotIdx(idx)}
+                  >
+                    <span>ช่อง #{idx + 1}</span>
+                    <span className="muted" style={{ fontSize: 11 }}>
+                      {s.x},{s.y} ({s.width}×{s.height})
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              {activeSlot && (
+                <>
+                  <div className="between" style={{ borderTop: '1px solid var(--border)', paddingTop: 10 }}>
+                    <strong style={{ color: '#be123c' }}>กำลังปรับละเอียด: ช่องรูปที่ #{safeSelectedIdx + 1}</strong>
+                    <div className="row">
                       <button
                         type="button"
                         className="sm secondary"
-                        onClick={() => {
-                          const next = slots.filter((_, i) => i !== selectedSlotIdx);
-                          setSlots(next);
-                          setSelectedSlotIdx(Math.max(0, selectedSlotIdx - 1));
-                        }}
+                        disabled={safeSelectedIdx === 0}
+                        onClick={() => moveSlotOrder(-1)}
+                        title="เลื่อนลำดับขึ้น"
                       >
-                        <Trash2 size={12} /> ลบช่องนี้
+                        <ArrowUp size={12} />
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        className="sm secondary"
+                        disabled={safeSelectedIdx >= slots.length - 1}
+                        onClick={() => moveSlotOrder(1)}
+                        title="เลื่อนลำดับลง"
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="sm secondary"
+                        onClick={centerSelectedHorizontally}
+                        title="จัดกึ่งกลางแนวนอน"
+                      >
+                        <AlignCenterHorizontal size={12} /> กึ่งกลาง X
+                      </button>
+                      {safeSelectedIdx > 0 && (
+                        <button
+                          type="button"
+                          className="sm secondary"
+                          onClick={matchFirstSlotSize}
+                          title="ปรับกว้าง×สูงให้เท่ากับช่อง #1"
+                        >
+                          ขนาดเท่า #1
+                        </button>
+                      )}
+                      {slots.length > 1 && (
+                        <button
+                          type="button"
+                          className="sm danger"
+                          onClick={() => {
+                            const next = slots.filter((_, i) => i !== safeSelectedIdx);
+                            setSlots(next);
+                            setSelectedSlotIdx(Math.max(0, safeSelectedIdx - 1));
+                          }}
+                        >
+                          <Trash2 size={12} /> ลบช่อง #{safeSelectedIdx + 1}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-                <div className="grid-2">
-                  {(['x', 'y', 'width', 'height'] as const).map((prop) => (
-                    <div key={prop} className="field">
-                      <label>{prop.toUpperCase()} (px)</label>
+
+                  <div className="grid-2">
+                    {(
+                      [
+                        { prop: 'x', label: 'แกน X (ซ้าย -> ขวา px)' },
+                        { prop: 'y', label: 'แกน Y (บน -> ล่าง px)' },
+                        { prop: 'width', label: 'ความกว้าง Width (px)' },
+                        { prop: 'height', label: 'ความสูง Height (px)' },
+                      ] as const
+                    ).map(({ prop, label }) => (
+                      <div key={prop} className="field">
+                        <label>{label}</label>
+                        <div className="nudge-row">
+                          <button
+                            type="button"
+                            className="secondary nudge-btn"
+                            onClick={() => nudgeSelected(prop, -10)}
+                            title="-10px"
+                          >
+                            -10
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary nudge-btn"
+                            onClick={() => nudgeSelected(prop, -1)}
+                            title="-1px"
+                          >
+                            -1
+                          </button>
+                          <input
+                            type="number"
+                            value={activeSlot[prop]}
+                            onChange={(e) =>
+                              updateSlotProp(safeSelectedIdx, prop, Number(e.target.value) || 0)
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="secondary nudge-btn"
+                            onClick={() => nudgeSelected(prop, 1)}
+                            title="+1px"
+                          >
+                            +1
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary nudge-btn"
+                            onClick={() => nudgeSelected(prop, 10)}
+                            title="+10px"
+                          >
+                            +10
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="field">
+                    <label>องศาการเอียง Rotation ({activeSlot.rotation || 0}°)</label>
+                    <div className="nudge-row">
+                      <button
+                        type="button"
+                        className="secondary nudge-btn"
+                        onClick={() => nudgeSelected('rotation', -5)}
+                      >
+                        -5°
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary nudge-btn"
+                        onClick={() => nudgeSelected('rotation', -1)}
+                      >
+                        -1°
+                      </button>
                       <input
                         type="number"
-                        value={activeSlot[prop]}
-                        onChange={(e) => {
-                          const next = [...slots];
-                          next[selectedSlotIdx] = {
-                            ...next[selectedSlotIdx],
-                            [prop]: Number(e.target.value) || 0,
-                          };
-                          setSlots(next);
-                        }}
+                        min={-180}
+                        max={180}
+                        value={activeSlot.rotation || 0}
+                        onChange={(e) =>
+                          updateSlotProp(safeSelectedIdx, 'rotation', Number(e.target.value) || 0)
+                        }
                       />
+                      <button
+                        type="button"
+                        className="secondary nudge-btn"
+                        onClick={() => nudgeSelected('rotation', 1)}
+                      >
+                        +1°
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary nudge-btn"
+                        onClick={() => nudgeSelected('rotation', 5)}
+                      >
+                        +5°
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary nudge-btn"
+                        onClick={() => updateSlotProp(safeSelectedIdx, 'rotation', 0)}
+                      >
+                        0°
+                      </button>
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
+                  </div>
+                </>
+              )}
+            </div>
 
             {booths.length > 0 && (
               <div className="field">
@@ -467,42 +848,83 @@ export function FramesTab({ role }: { role: AuthRole }) {
 
             <button
               type="button"
-              onClick={createFrame}
+              onClick={saveFrame}
               disabled={busy || !frameName.trim() || !frameCategoryId}
             >
-              <Plus size={14} /> บันทึกกรอบรูปนี้
+              <Plus size={14} /> {editingFrameId ? 'บันทึกการแก้ไขกรอบรูปนี้' : 'บันทึกกรอบรูปนี้'}
             </button>
           </div>
 
           <div className="stack" style={{ alignItems: 'center' }}>
-            <span className="muted">
-              คลิกที่ช่องสีฟ้าเพื่อเลือกแก้ไขพิกัด ({canvasWidth}x{canvasHeight}px)
-            </span>
+            <div className="row" style={{ justifyContent: 'center', fontSize: 12 }}>
+              <span className="muted">
+                ลากเพื่อย้าย หรือดึงมุมขวาล่างเพื่อปรับขนาด ({canvasWidth}×{canvasHeight}px)
+              </span>
+            </div>
+            <div className="row" style={{ justifyContent: 'center' }}>
+              <label className="row" style={{ cursor: 'pointer', fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={snapToGrid}
+                  onChange={(e) => setSnapToGrid(e.target.checked)}
+                />
+                <span>Snap ทีละ 5px</span>
+              </label>
+              {activeOverlaySrc && (
+                <button
+                  type="button"
+                  className="sm secondary"
+                  onClick={() =>
+                    setOverlayOpacity((prev) => (prev === 0.85 ? 0.35 : prev === 0.35 ? 0 : 0.85))
+                  }
+                >
+                  <Eye size={12} /> Overlay: {Math.round(overlayOpacity * 100)}%
+                </button>
+              )}
+            </div>
+
             <div
               className="frame-preview-box"
               style={{
                 width: Math.round(canvasWidth * previewScale),
                 height: Math.round(canvasHeight * previewScale),
               }}
+              onPointerMove={handleSlotPointerMove}
+              onPointerUp={handleSlotPointerUp}
+              onPointerCancel={handleSlotPointerUp}
             >
-              {slots.map((s, idx) => (
-                <div
-                  key={idx}
-                  className={`frame-slot-box ${idx === selectedSlotIdx ? 'selected' : ''}`}
-                  onClick={() => setSelectedSlotIdx(idx)}
-                  style={{
-                    left: Math.round(s.x * previewScale),
-                    top: Math.round(s.y * previewScale),
-                    width: Math.round(s.width * previewScale),
-                    height: Math.round(s.height * previewScale),
-                  }}
-                >
-                  #{idx + 1}
-                </div>
-              ))}
-              {overlayDataUrl && (
+              {slots.map((s, idx) => {
+                const isSelected = idx === safeSelectedIdx;
+                return (
+                  <div
+                    key={idx}
+                    className={`frame-slot-box ${isSelected ? 'selected' : ''}`}
+                    onPointerDown={(e) => handleSlotPointerDown(e, idx, 'move')}
+                    style={{
+                      left: Math.round(s.x * previewScale),
+                      top: Math.round(s.y * previewScale),
+                      width: Math.round(s.width * previewScale),
+                      height: Math.round(s.height * previewScale),
+                      transform: s.rotation ? `rotate(${s.rotation}deg)` : undefined,
+                    }}
+                  >
+                    <span>#{idx + 1}</span>
+                    <span className="frame-slot-meta">
+                      {s.x},{s.y} · {s.width}×{s.height}
+                    </span>
+                    {isSelected && (
+                      <div
+                        className="frame-resize-handle"
+                        title="ลากเพื่อปรับขนาดช่อง"
+                        onPointerDown={(e) => handleSlotPointerDown(e, idx, 'resize')}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+              {activeOverlaySrc && overlayOpacity > 0 && (
                 <img
-                  src={overlayDataUrl}
+                  src={activeOverlaySrc}
                   alt="Frame Overlay"
                   style={{
                     position: 'absolute',
@@ -510,6 +932,8 @@ export function FramesTab({ role }: { role: AuthRole }) {
                     width: '100%',
                     height: '100%',
                     pointerEvents: 'none',
+                    opacity: overlayOpacity,
+                    zIndex: 10,
                   }}
                 />
               )}
@@ -558,7 +982,7 @@ export function FramesTab({ role }: { role: AuthRole }) {
                     {f.categoryName} ({formatBaht(f.priceSatang)})
                   </td>
                   <td>
-                    {f.canvasWidth}x{f.canvasHeight} · {f.slots.length} ช่อง
+                    {f.canvasWidth}×{f.canvasHeight} · {f.slots.length} ช่อง
                   </td>
                   <td className="muted">
                     {f.boothIds && f.boothIds.length > 0 ? f.boothIds.join(', ') : 'ทุกเครื่อง'}
@@ -569,6 +993,9 @@ export function FramesTab({ role }: { role: AuthRole }) {
                   <td>
                     {isSuperAdmin || !f.isShared ? (
                       <div className="row">
+                        <button type="button" className="sm secondary" onClick={() => startEditingFrame(f)}>
+                          <Edit3 size={12} /> แก้ไขพิกัด
+                        </button>
                         <button type="button" className="sm secondary" onClick={() => toggleFrame(f)}>
                           {f.enabled ? 'ปิด' : 'เปิด'}
                         </button>

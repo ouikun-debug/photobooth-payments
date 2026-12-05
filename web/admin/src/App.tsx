@@ -471,7 +471,7 @@ export default function App() {
         )}
       </nav>
 
-      <main className="main">
+      <main className="container">
         {effectiveTab === 'overview' && <OverviewTab />}
         {effectiveTab === 'booths' && <BoothsBrandingTab role={session.role} />}
         {effectiveTab === 'frames' && <FramesTab role={session.role} />}

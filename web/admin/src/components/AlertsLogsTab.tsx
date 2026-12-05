@@ -94,8 +94,8 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
 
   const loadBooths = useCallback(async () => {
     try {
-      const res = await adminApi<{ booths: BoothSimple[] }>('/api/admin/booths');
-      setBooths(res.booths || []);
+      const res = await adminApi<BoothSimple[] | { booths: BoothSimple[] }>('/api/admin/booths');
+      setBooths(Array.isArray(res) ? res : res.booths || []);
     } catch {
       // ignore
     }
@@ -380,22 +380,12 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
           </div>
         </div>
         {error && (
-          <div className="error-msg" style={{ marginTop: 10 }}>
+          <div className="banner error" style={{ marginTop: 10, marginBottom: 0 }}>
             {error}
           </div>
         )}
         {notice && (
-          <div
-            style={{
-              marginTop: 10,
-              padding: '8px 12px',
-              borderRadius: 8,
-              background: '#ecfdf5',
-              color: '#065f46',
-              border: '1px solid #a7f3d0',
-              fontSize: 13,
-            }}
-          >
+          <div className="banner ok" style={{ marginTop: 10, marginBottom: 0 }}>
             {notice}
           </div>
         )}

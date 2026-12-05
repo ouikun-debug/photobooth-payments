@@ -144,7 +144,7 @@ export default function App() {
 
   // Derived selections
   const selectedCategory: FrameCategory | undefined = useMemo(
-    () => bootstrap?.categories.find((c) => c.id === selectedCategoryId) || bootstrap?.categories[0],
+    () => bootstrap?.categories?.find((c) => c.id === selectedCategoryId) || bootstrap?.categories?.[0],
     [bootstrap, selectedCategoryId],
   );
 
@@ -785,6 +785,7 @@ export default function App() {
                                   top: s.y * scale,
                                   width: s.width * scale,
                                   height: s.height * scale,
+                                  transform: s.rotation ? `rotate(${s.rotation}deg)` : undefined,
                                   background: 'rgba(255,255,255,0.22)',
                                   border: '1px solid rgba(255,255,255,0.45)',
                                 }}
