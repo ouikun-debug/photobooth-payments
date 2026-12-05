@@ -9,6 +9,7 @@ import { createDslrAdapter } from './camera-dslr.mjs';
 import { createPrinter } from './printer.mjs';
 import { createAssetCache } from './asset-cache.mjs';
 import { createEnvStore } from './env-store.mjs';
+import { createBoothTelemetry } from './telemetry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
@@ -61,6 +62,7 @@ function reloadRuntimeAdapters(envObj) {
   printer = createPrinter({
     defaultPrinterName: envObj.PRINTER_NAME || '',
     dryRun: envObj.PRINT_DRY_RUN === 'true',
+    stateDir: dataDir,
   });
   try {
     dslrAdapter = createDslrAdapter({
@@ -88,6 +90,12 @@ function reloadRuntimeAdapters(envObj) {
 
 reloadRuntimeAdapters(initialEnv);
 
+const telemetry = createBoothTelemetry({
+  logsDir: path.join(dataDir, 'logs'),
+  getCentralClient: () => centralClient,
+});
+telemetry.start();
+
 let centralReachable = false;
 let latestBootstrap = assetCache.readCachedBootstrap();
 let activeOrderId = null;
@@ -97,6 +105,9 @@ let targetReleaseId = null;
 let latestReleaseInfo = null;
 let lastOtaCheckAt = null;
 let otaUpdateInFlight = false;
+let latestPrinterHealth = null;
+let lastReportedPrinterCode = 'ok';
+let lastDslrReady = true;
 
 // Short-lived loopback Setup UI unlock tokens (30 min TTL)
 const setupTokens = new Map();
@@ -361,7 +372,75 @@ app.post('/api/local/ota/apply', requireSetupUnlock, (_req, res) => {
   return res.status(202).json(result);
 });
 
-// Preflight readiness check before Kiosk accepts payment
+// Kiosk SPA telemetry & crash reporting (loopback only)
+app.post('/api/local/events', (req, res) => {
+  const rawList = Array.isArray(req.body?.events) ? req.body.events : req.body ? [req.body] : [];
+  let recorded = 0;
+  for (const item of rawList.slice(0, 30)) {
+    if (!item || typeof item !== 'object') continue;
+    telemetry.record({
+      category: item.category || 'kiosk_ui',
+      severity: item.severity || 'info',
+      code: item.code || 'kiosk_event',
+      message: item.message || '',
+      orderId: item.orderId || activeOrderId || null,
+      metadata: item.metadata || {},
+      occurredAt: item.occurredAt || null,
+    });
+    recorded += 1;
+  }
+  return res.status(202).json({ ok: true, recorded });
+});
+
+app.get('/api/local/logs', requireSetupUnlock, async (req, res) => {
+  const limit = Math.min(200, Math.max(10, Number(req.query.limit || 60) || 60));
+  const printerHealth = await printer.inspectPrinterStatus(
+    latestBootstrap?.config?.printer?.printerName || '',
+  );
+  latestPrinterHealth = printerHealth;
+  return res.json({
+    logs: telemetry.getRecentLogs(limit),
+    printerHealth,
+    queuedUploads: centralClient ? centralClient.queuedCount() : 0,
+  });
+});
+
+app.post('/api/local/printer/reset-paper', requireSetupUnlock, (req, res) => {
+  const paper = printer.resetPaperRoll({
+    rollCapacity: req.body?.rollCapacity,
+    lowThreshold: req.body?.lowThreshold,
+  });
+  telemetry.record({
+    category: 'printer',
+    severity: 'info',
+    code: 'paper_roll_reset',
+    message: `รีเซ็ตม้วนกระดาษใหม่ ${paper.remaining}/${paper.rollCapacity} แผ่น`,
+    metadata: paper,
+  });
+  if (lastReportedPrinterCode === 'paper_low' || lastReportedPrinterCode === 'paper_out') {
+    lastReportedPrinterCode = 'ok';
+  }
+  return res.json({ ok: true, paper });
+});
+
+app.post('/api/local/printer/clear-queue', requireSetupUnlock, async (_req, res) => {
+  try {
+    const result = await printer.clearPrintQueue(latestBootstrap?.config?.printer?.printerName || '');
+    telemetry.record({
+      category: 'printer',
+      severity: 'info',
+      code: 'printer_recovered',
+      message: `ช่างสั่งล้างคิวพิมพ์บน Windows Spooler (${result.cleared || 0} งาน)`,
+      metadata: result,
+    });
+    lastReportedPrinterCode = 'ok';
+    return res.json({ ok: true, result });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Preflight readiness check before Kiosk accepts payment (warn_only policy for printer hardware)
 app.get('/api/readiness', async (_req, res) => {
   clearStaleActiveOrder();
   const configured = isConfiguredEnv(runtimeEnv);
@@ -369,6 +448,25 @@ app.get('/api/readiness', async (_req, res) => {
   const dslrStatus = cameraMode === 'webrtc' ? { ready: true } : await dslrAdapter.checkReady();
   const printerEnabled = latestBootstrap?.config?.printer?.enabled !== false;
   const printerConfigured = !printerEnabled || printer.isConfigured();
+  const paper = printer.getPaperState();
+  const printerHealth = latestPrinterHealth || {
+    ok: true,
+    code: paper.isEmpty ? 'paper_out' : paper.isLow ? 'paper_low' : 'ok',
+    severity: paper.isEmpty || paper.isLow ? 'warn' : 'info',
+    message: 'เครื่องพิมพ์พร้อมใช้งาน',
+    spoolerJobs: 0,
+    paper,
+  };
+
+  const hardwareWarnings = [];
+  if (printerEnabled && printerHealth.code && printerHealth.code !== 'ok') {
+    hardwareWarnings.push({
+      category: 'printer',
+      code: printerHealth.code,
+      severity: printerHealth.severity || 'warn',
+      message: printerHealth.message,
+    });
+  }
 
   let reason = null;
   if (!configured) reason = 'ยังไม่ได้ตั้งค่าการเชื่อมต่อเครื่องตู้ (BOOTH_ID / BOOTH_TOKEN)';
@@ -381,6 +479,8 @@ app.get('/api/readiness', async (_req, res) => {
     centralReachable,
     dslrReachable: dslrStatus.ready,
     printerConfigured,
+    printerHealth,
+    hardwareWarnings,
     activeOrderId,
     cameraMode,
     queuedUploads: centralClient ? centralClient.queuedCount() : 0,
@@ -539,6 +639,13 @@ app.post('/api/camera/capture', async (_req, res) => {
     const result = await dslrAdapter.capturePhoto();
     return res.json(result);
   } catch (err) {
+    telemetry.record({
+      category: 'camera',
+      severity: 'error',
+      code: 'dslr_capture_failed',
+      message: `ถ่ายภาพจากกล้อง DSLR ไม่สำเร็จ: ${err.message}`,
+      orderId: activeOrderId,
+    });
     return res.status(502).json({ error: err.message });
   }
 });
@@ -556,9 +663,43 @@ app.post('/api/print', async (req, res) => {
       printerName: req.body?.printerName || printerCfg.printerName || '',
       paperProfile: req.body?.paperProfile || printerCfg.paperProfile || '4x6',
     });
+    if (result.status === 'printed') {
+      telemetry.record({
+        category: 'printer',
+        severity: 'info',
+        code: 'print_ok',
+        message: `พิมพ์สำเร็จ ${result.copies} แผ่น (คงเหลือ ${result.paper?.remaining ?? '?'}/${result.paper?.rollCapacity ?? '?'})`,
+        orderId: req.body?.orderId || activeOrderId || null,
+        metadata: { copies: result.copies, paperRemaining: result.paper?.remaining },
+      });
+      if (result.paper?.isEmpty) {
+        telemetry.record({
+          category: 'printer',
+          severity: 'warn',
+          code: 'paper_out',
+          message: `ตัวนับกระดาษในม้วนหมดแล้ว (0/${result.paper.rollCapacity} แผ่น)`,
+          metadata: result.paper,
+        });
+      } else if (result.paper?.isLow) {
+        telemetry.record({
+          category: 'printer',
+          severity: 'warn',
+          code: 'paper_low',
+          message: `กระดาษใกล้หมด เหลือประมาณ ${result.paper.remaining}/${result.paper.rollCapacity} แผ่น`,
+          metadata: result.paper,
+        });
+      }
+    }
     return res.json(result);
   } catch (err) {
     console.error('Silent print failed:', err.message);
+    telemetry.record({
+      category: 'printer',
+      severity: 'error',
+      code: 'print_failed',
+      message: `สั่งพิมพ์รูปไม่สำเร็จ: ${err.message}`,
+      orderId: req.body?.orderId || activeOrderId || null,
+    });
     return res.status(500).json({ status: 'failed', error: err.message });
   }
 });
@@ -620,26 +761,86 @@ if (fs.existsSync(kioskDistDir)) {
 let stopped = false;
 
 async function syncHeartbeat() {
+  const cameraMode = latestBootstrap?.config?.studio?.cameraMode || 'webrtc';
+  const dslrStatus = cameraMode === 'webrtc' ? { ready: true } : await dslrAdapter.checkReady();
+  const printerHealth = await printer.inspectPrinterStatus(
+    latestBootstrap?.config?.printer?.printerName || '',
+  );
+  latestPrinterHealth = printerHealth;
+
+  // Detect printer hardware state transitions (healthy <-> faulted)
+  if (printerHealth.code !== lastReportedPrinterCode) {
+    if (printerHealth.code !== 'ok') {
+      telemetry.record({
+        category: 'printer',
+        severity: printerHealth.severity || 'error',
+        code: printerHealth.code,
+        message: printerHealth.message,
+        metadata: {
+          printerName: printerHealth.printerName,
+          spoolerJobs: printerHealth.spoolerJobs,
+          paper: printerHealth.paper,
+        },
+      });
+    } else if (lastReportedPrinterCode !== 'ok') {
+      telemetry.record({
+        category: 'printer',
+        severity: 'info',
+        code: 'printer_recovered',
+        message: `เครื่องพิมพ์ (${printerHealth.printerName}) กลับมาพร้อมใช้งานแล้ว`,
+        metadata: { previousCode: lastReportedPrinterCode },
+      });
+    }
+    lastReportedPrinterCode = printerHealth.code;
+  }
+
+  // Detect DSLR camera transitions
+  if (cameraMode === 'dslr' && dslrStatus.ready !== lastDslrReady) {
+    telemetry.record({
+      category: 'camera',
+      severity: dslrStatus.ready ? 'info' : 'critical',
+      code: dslrStatus.ready ? 'camera_recovered' : 'camera_lost',
+      message: dslrStatus.ready ? 'กล้อง DSLR กลับมาเชื่อมต่อแล้ว' : 'ไม่สามารถติดต่อกล้อง DSLR ได้',
+    });
+    lastDslrReady = dslrStatus.ready;
+  }
+
   if (!centralClient) {
     centralReachable = false;
     return;
   }
   try {
-    const cameraMode = latestBootstrap?.config?.studio?.cameraMode || 'webrtc';
-    const dslrStatus = cameraMode === 'webrtc' ? { ready: true } : await dslrAdapter.checkReady();
+    let diskFreeMb = null;
+    try {
+      const statfs = fs.statfsSync(dataDir);
+      diskFreeMb = Math.round((Number(statfs.bavail) * Number(statfs.bsize)) / (1024 * 1024));
+    } catch {
+      diskFreeMb = null;
+    }
+
     const hb = await centralClient.request(centralClient.boothPath('/heartbeat'), {
       method: 'POST',
       body: {
         cameraReady: cameraMode === 'webrtc' ? true : dslrStatus.ready,
-        printerReady: printer.isConfigured(),
+        printerReady: printer.isConfigured() && printerHealth.ok,
         activeOrderId,
         bridgeVersion: buildInfo.commit ? `${buildInfo.version}+${buildInfo.commit}` : buildInfo.version,
+        hardwareHealth: {
+          printerCode: printerHealth.code,
+          printerMessage: printerHealth.message,
+          spoolerJobs: printerHealth.spoolerJobs || 0,
+          paperRemaining: printerHealth.paper?.remaining ?? null,
+          paperCapacity: printerHealth.paper?.rollCapacity ?? null,
+          queuedUploads: centralClient.queuedCount(),
+          diskFreeMb,
+        },
       },
       timeoutMs: 8000,
     });
     pendingUpdate = Boolean(hb?.pendingUpdate);
     targetReleaseId = hb?.targetReleaseId || null;
     centralReachable = true;
+    await telemetry.flush();
     await centralClient.flushQueue();
 
     // Auto-apply OTA cleanly when enabled, triggered by admin/owner, and booth is completely idle
@@ -651,6 +852,12 @@ async function syncHeartbeat() {
       !otaUpdateInFlight &&
       process.platform === 'win32'
     ) {
+      telemetry.record({
+        category: 'ota',
+        severity: 'info',
+        code: 'auto_ota_triggered',
+        message: `เริ่มอัปเดต OTA อัตโนมัติตอนตู้ว่าง (target ${targetReleaseId || 'latest'})`,
+      });
       console.log(JSON.stringify({ event: 'auto_ota_triggered', targetReleaseId }));
       spawnWindowsOtaUpdater();
     }
@@ -698,6 +905,7 @@ function shutdown(signal) {
   stopped = true;
   clearInterval(heartbeatTimer);
   clearInterval(otaCheckTimer);
+  telemetry.stop();
   activeOrderId = null;
   console.log(JSON.stringify({ event: 'bridge_shutdown', signal }));
   server.close(() => process.exit(0));

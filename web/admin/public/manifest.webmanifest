@@ -1,0 +1,18 @@
+{
+  "name": "Photo Booth Studio Admin",
+  "short_name": "PhotoBooth",
+  "description": "ระบบจัดการตู้ Photo Booth แจ้งเตือนเครื่องพิมพ์ กล้อง และยอดขายแบบเรียลไทม์",
+  "start_url": "/?tab=alerts",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f766e",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

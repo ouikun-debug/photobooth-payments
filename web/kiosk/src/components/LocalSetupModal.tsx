@@ -102,6 +102,54 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Diagnostics & local logs state
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [printerHealth, setPrinterHealth] = useState<{
+    ok: boolean;
+    code: string;
+    severity: string;
+    message: string;
+    spoolerJobs: number;
+    printerName?: string;
+    paper?: {
+      rollCapacity: number;
+      lowThreshold: number;
+      remaining: number;
+      totalPrinted: number;
+      isLow: boolean;
+      isEmpty: boolean;
+    };
+  } | null>(null);
+  const [localLogs, setLocalLogs] = useState<
+    Array<{ occurredAt: string; category: string; severity: string; code: string; message: string }>
+  >([]);
+  const [rollCapInput, setRollCapInput] = useState('400');
+
+  const loadDiagnostics = useCallback(async (tok: string | null) => {
+    setDiagLoading(true);
+    try {
+      const res = await localApi<{
+        logs: Array<{
+          occurredAt: string;
+          category: string;
+          severity: string;
+          code: string;
+          message: string;
+        }>;
+        printerHealth: NonNullable<typeof printerHealth>;
+      }>('/api/local/logs?limit=50', tok);
+      setLocalLogs(res.logs || []);
+      setPrinterHealth(res.printerHealth || null);
+      if (res.printerHealth?.paper?.rollCapacity) {
+        setRollCapInput(String(res.printerHealth.paper.rollCapacity));
+      }
+    } catch {
+      // ignore diagnostics load failure
+    } finally {
+      setDiagLoading(false);
+    }
+  }, []);
+
   const hydrateForm = useCallback((res: LocalConfigResponse) => {
     setCfgData(res);
     setCentralApiUrl(res.config.centralApiUrl || 'https://photobooth.betweensunandmoon.coffee');
@@ -122,9 +170,52 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
     async (tok: string | null) => {
       const res = await localApi<LocalConfigResponse>('/api/local/config', tok);
       hydrateForm(res);
+      void loadDiagnostics(tok);
     },
-    [hydrateForm],
+    [hydrateForm, loadDiagnostics],
   );
+
+  async function handleResetPaper() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const cap = Math.max(10, Math.min(5000, Number(rollCapInput) || 400));
+      const res = await localApi<{ ok: boolean; paper: { remaining: number; rollCapacity: number } }>(
+        '/api/local/printer/reset-paper',
+        setupToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({ rollCapacity: cap }),
+        },
+      );
+      setNotice(`รีเซ็ตม้วนกระดาษเรียบร้อย (${res.paper.remaining}/${res.paper.rollCapacity} แผ่น)`);
+      await loadDiagnostics(setupToken);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'รีเซ็ตตัวนับกระดาษไม่สำเร็จ');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClearPrintQueue() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await localApi<{ ok: boolean; result: { cleared?: number } }>(
+        '/api/local/printer/clear-queue',
+        setupToken,
+        { method: 'POST', body: '{}' },
+      );
+      setNotice(`ล้างคิวพิมพ์ค้างบน Windows Spooler เรียบร้อย (${res.result?.cleared ?? 0} งาน)`);
+      await loadDiagnostics(setupToken);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ล้างคิวพิมพ์ไม่สำเร็จ');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -693,6 +784,157 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
                     <Download size={14} /> อัปเดตเดี๋ยวนี้
                   </button>
                 </div>
+              </div>
+            </div>
+
+            {/* Section 4: Hardware Diagnostics, Paper Roll Counter & Recent Local Logs */}
+            <div style={{ border: '1px solid rgba(148,163,184,0.2)', borderRadius: 12, padding: 14 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: 10,
+                  gap: 8,
+                }}
+              >
+                <h3 style={{ margin: 0, fontSize: 15, color: '#38bdf8' }}>
+                  4. ตรวจสุขภาพเครื่องพิมพ์ ตัวนับกระดาษ และ Log หน้าเครื่อง
+                </h3>
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => void loadDiagnostics(setupToken)}
+                  disabled={diagLoading}
+                  style={{ padding: '6px 12px', minHeight: 'auto', fontSize: 12 }}
+                >
+                  <RefreshCw size={13} /> {diagLoading ? 'กำลังโหลด...' : 'รีเฟรช'}
+                </button>
+              </div>
+
+              {printerHealth && (
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    background: 'rgba(30,41,59,0.75)',
+                    marginBottom: 12,
+                    display: 'grid',
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontSize: 13 }}>
+                      สถานะ Spooler:{' '}
+                      <strong
+                        style={{
+                          color:
+                            printerHealth.code === 'ok'
+                              ? '#34d399'
+                              : printerHealth.severity === 'warn'
+                                ? '#fbbf24'
+                                : '#f87171',
+                        }}
+                      >
+                        {printerHealth.message} ({printerHealth.code})
+                      </strong>
+                      {printerHealth.spoolerJobs > 0 && ` · คิวพิมพ์ค้าง ${printerHealth.spoolerJobs} งาน`}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      onClick={handleClearPrintQueue}
+                      disabled={busy}
+                      style={{ padding: '6px 10px', minHeight: 'auto', fontSize: 12 }}
+                    >
+                      ล้างคิวพิมพ์ค้าง
+                    </button>
+                  </div>
+
+                  {printerHealth.paper && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <div style={{ fontSize: 13, flex: 1, minWidth: 180 }}>
+                        กระดาษคงเหลือ:{' '}
+                        <strong
+                          style={{
+                            color: printerHealth.paper.isEmpty
+                              ? '#f87171'
+                              : printerHealth.paper.isLow
+                                ? '#fbbf24'
+                                : '#34d399',
+                          }}
+                        >
+                          {printerHealth.paper.remaining} / {printerHealth.paper.rollCapacity} แผ่น
+                        </strong>{' '}
+                        <span style={{ opacity: 0.7 }}>(พิมพ์สะสม {printerHealth.paper.totalPrinted} แผ่น)</span>
+                      </div>
+                      <input
+                        type="number"
+                        min={10}
+                        max={5000}
+                        value={rollCapInput}
+                        onChange={(e) => setRollCapInput(e.target.value)}
+                        style={{ ...inputStyle, width: 90, padding: '6px 8px', fontSize: 13 }}
+                        title="จำนวนแผ่นต่อม้วน"
+                      />
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        onClick={handleResetPaper}
+                        disabled={busy}
+                        style={{ padding: '6px 12px', minHeight: 'auto', fontSize: 12 }}
+                      >
+                        เปลี่ยนม้วนกระดาษใหม่ (Reset)
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div
+                style={{
+                  maxHeight: 170,
+                  overflowY: 'auto',
+                  background: '#020617',
+                  border: '1px solid rgba(148,163,184,0.2)',
+                  borderRadius: 8,
+                  padding: 8,
+                  fontFamily: 'ui-monospace, SFMono-Regular, monospace',
+                  fontSize: 11,
+                }}
+              >
+                {localLogs.length === 0 ? (
+                  <div style={{ opacity: 0.6, padding: 6 }}>ยังไม่มี Log ในวันนี้</div>
+                ) : (
+                  localLogs.slice(0, 40).map((log, idx) => (
+                    <div
+                      key={`${log.occurredAt}-${idx}`}
+                      style={{
+                        padding: '3px 4px',
+                        borderBottom: '1px solid rgba(148,163,184,0.08)',
+                        color:
+                          log.severity === 'critical' || log.severity === 'error'
+                            ? '#fca5a5'
+                            : log.severity === 'warn'
+                              ? '#fde68a'
+                              : '#cbd5e1',
+                      }}
+                    >
+                      <span style={{ opacity: 0.6 }}>
+                        {new Date(log.occurredAt).toLocaleTimeString('th-TH')}
+                      </span>{' '}
+                      [{log.category}/{log.code}] {log.message}
+                    </div>
+                  ))
+                )}
               </div>
             </div>
 

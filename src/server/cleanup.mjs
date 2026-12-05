@@ -161,14 +161,53 @@ export function sweepOrphanMedia(db, mediaStore, { minAgeMs = 24 * 60 * 60 * 100
   return { orphansDeleted, bytesFreed };
 }
 
+export function checkOfflineBooths(db, alertEngine, offlineThresholdMs = 3 * 60 * 1000) {
+  if (!alertEngine) return 0;
+  const cutoffIso = new Date(Date.now() - offlineThresholdMs).toISOString();
+  const staleBooths = db
+    .prepare(
+      `SELECT id, name, owner_id, last_seen_at
+       FROM booths
+       WHERE enabled = 1 AND last_seen_at IS NOT NULL AND last_seen_at <= ?`,
+    )
+    .all(cutoffIso);
+
+  let flagged = 0;
+  for (const b of staleBooths) {
+    const minutesAgo = Math.max(1, Math.round((Date.now() - Date.parse(b.last_seen_at)) / 60_000));
+    alertEngine.recordBoothEvent({
+      boothId: b.id,
+      ownerId: b.owner_id || null,
+      boothName: b.name,
+      category: 'network',
+      severity: 'critical',
+      code: 'booth_offline',
+      message: `ขาดการติดต่อมาแล้ว ${minutesAgo} นาที (พบล่าสุด ${b.last_seen_at})`,
+      metadata: { lastSeenAt: b.last_seen_at, minutesAgo },
+    });
+    flagged += 1;
+  }
+  return flagged;
+}
+
+export function pruneOldBoothEvents(db, retentionDays = 90) {
+  const days = Math.max(7, Number(retentionDays) || 90);
+  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+  const res = db.prepare(`DELETE FROM booth_events WHERE occurred_at < ?`).run(cutoff);
+  return res.changes;
+}
+
 export function createCleanupWorker({
   db,
   stripe,
   mediaStore,
   backupManager = null,
+  alertEngine = null,
   maxMediaBytes = 150 * 1024 * 1024 * 1024,
   backupIntervalHours = 24,
-  intervalMs = 5 * 60 * 1000,
+  eventRetentionDays = 90,
+  offlineThresholdMs = 3 * 60 * 1000,
+  intervalMs = 60 * 1000,
   pendingMaxAgeMs = 20 * 60 * 1000,
   orphanSweepIntervalMs = 60 * 60 * 1000,
 }) {
@@ -282,6 +321,20 @@ export function createCleanupWorker({
         } catch (err) {
           console.error('Scheduled SQLite backup error:', err.message);
         }
+      }
+
+      // 6. Detect booths that stopped sending heartbeat (>3 min) and prune old telemetry logs
+      if (alertEngine) {
+        try {
+          checkOfflineBooths(db, alertEngine, offlineThresholdMs);
+        } catch (err) {
+          console.error('Offline booth watcher error:', err.message);
+        }
+      }
+      try {
+        pruneOldBoothEvents(db, eventRetentionDays);
+      } catch (err) {
+        console.error('Event pruning error:', err.message);
       }
     } finally {
       running = false;

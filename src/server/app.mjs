@@ -6,11 +6,22 @@ import { mountStripeWebhook } from './webhooks.mjs';
 import { createAdminRouter } from './routes/admin.mjs';
 import { createOwnersRouter } from './routes/owners.mjs';
 import { createStorageAdminRouter } from './routes/storage-admin.mjs';
+import { createTelemetryAdminRouter } from './routes/telemetry-admin.mjs';
 import { createBoothRouter } from './routes/booth.mjs';
 import { createPublicRouter } from './routes/public.mjs';
 import { mountReleaseRoutes } from './routes/releases.mjs';
+import { createAlertEngine } from './alerts.mjs';
 
-export function createApp({ db, stripe, mediaStore, mailer, backupManager = null, config }) {
+export function createApp({
+  db,
+  stripe,
+  mediaStore,
+  mailer,
+  backupManager = null,
+  alertEngine = null,
+  config,
+}) {
+  const resolvedAlertEngine = alertEngine || createAlertEngine({ db, config });
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -31,7 +42,7 @@ export function createApp({ db, stripe, mediaStore, mailer, backupManager = null
     if (!req.path.startsWith('/d/')) {
       res.setHeader(
         'Content-Security-Policy',
-        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'",
       );
     }
     next();
@@ -42,6 +53,7 @@ export function createApp({ db, stripe, mediaStore, mailer, backupManager = null
     db,
     stripe,
     webhookSecret: config.webhookSecret,
+    alertEngine: resolvedAlertEngine,
   });
 
   // Default JSON body parser (upload routes mount larger route-specific parsers)
@@ -123,6 +135,15 @@ export function createApp({ db, stripe, mediaStore, mailer, backupManager = null
 
   app.use(
     '/api/admin',
+    createTelemetryAdminRouter({
+      db,
+      adminAuth,
+      alertEngine: resolvedAlertEngine,
+    }),
+  );
+
+  app.use(
+    '/api/admin',
     createAdminRouter({
       db,
       adminAuth,
@@ -141,6 +162,7 @@ export function createApp({ db, stripe, mediaStore, mailer, backupManager = null
       mediaStore,
       mailer,
       orderLimiter,
+      alertEngine: resolvedAlertEngine,
       publicBaseUrl,
       defaultPromptPayEmail: config.defaultPromptPayEmail,
     }),

@@ -1,7 +1,7 @@
 import express from 'express';
 import { nowIso } from './db.mjs';
 
-export function mountStripeWebhook(app, { db, stripe, webhookSecret }) {
+export function mountStripeWebhook(app, { db, stripe, webhookSecret, alertEngine = null }) {
   const findEvent = db.prepare(`SELECT id FROM stripe_events WHERE id = ?`);
   const insertEvent = db.prepare(
     `INSERT INTO stripe_events (id, type, outcome, received_at) VALUES (?, ?, ?, ?)`,
@@ -85,6 +85,21 @@ export function mountStripeWebhook(app, { db, stripe, webhookSecret }) {
             paymentIntentId: pi.id,
             flagged: flagged.changes > 0,
           });
+          if (alertEngine) {
+            alertEngine.recordBoothEvent({
+              boothId: order.booth_id,
+              category: 'payment',
+              severity: 'critical',
+              code: 'paid_after_cancel',
+              orderId: order.id,
+              message: `ออเดอร์ ${order.id.slice(0, 8)} ถูกจ่ายเงิน ${Math.round(order.amount / 100)} บาท หลังหมดเวลา/ยกเลิก กรุณาตรวจสอบคืนเงิน`,
+              metadata: {
+                previousStatus: order.payment_status,
+                paymentIntentId: pi.id,
+                amountSatang: order.amount,
+              },
+            });
+          }
         }
         return { duplicate: false };
       }

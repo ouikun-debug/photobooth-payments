@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from 'react';
 import {
   BarChart3,
+  Bell,
   Copy,
   Download,
   HardDrive,
@@ -21,9 +22,10 @@ import { VouchersTicketsTab } from './components/VouchersTicketsTab';
 import { ReleasesTab } from './components/ReleasesTab';
 import { OwnersTab } from './components/OwnersTab';
 import { StorageBackupsTab } from './components/StorageBackupsTab';
+import { AlertsLogsTab } from './components/AlertsLogsTab';
 import type { AuthRole, OwnerProfile, SessionInfo } from '../../shared/types';
 
-type TabKey = 'overview' | 'booths' | 'frames' | 'vouchers' | 'releases' | 'owners' | 'storage';
+type TabKey = 'overview' | 'booths' | 'frames' | 'vouchers' | 'releases' | 'alerts' | 'owners' | 'storage';
 type AuthMode = 'owner-login' | 'register' | 'superadmin';
 
 interface RegistrationResult {
@@ -43,7 +45,14 @@ export default function App() {
   const [authMode, setAuthMode] = useState<AuthMode>('owner-login');
   const [loginError, setLoginError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [tab, setTab] = useState<TabKey>('overview');
+  const [tab, setTab] = useState<TabKey>(() => {
+    if (typeof window !== 'undefined') {
+      const p = new URLSearchParams(window.location.search).get('tab');
+      if (p === 'alerts') return 'alerts';
+    }
+    return 'overview';
+  });
+  const [openIncidentCount, setOpenIncidentCount] = useState(0);
 
   // Super Admin login state
   const [token, setToken] = useState('');
@@ -72,6 +81,13 @@ export default function App() {
       .then((info) => setSession(info))
       .catch(() => setSession(null));
   }, []);
+
+  useEffect(() => {
+    if (!session?.authenticated) return;
+    adminApi<{ openCount: number }>('/api/admin/telemetry/incidents?status=active&limit=1')
+      .then((res) => setOpenIncidentCount(res.openCount || 0))
+      .catch(() => {});
+  }, [session?.authenticated]);
 
   async function handleSuperAdminLogin(e: FormEvent) {
     e.preventDefault();
@@ -413,6 +429,28 @@ export default function App() {
         >
           <Download size={15} /> อัปเดต &amp; ตัวติดตั้ง Windows
         </button>
+        <button
+          type="button"
+          className={`tab ${effectiveTab === 'alerts' ? 'active' : ''}`}
+          onClick={() => setTab('alerts')}
+        >
+          <Bell size={15} /> แจ้งเตือน &amp; Log
+          {openIncidentCount > 0 && (
+            <span
+              style={{
+                marginLeft: 6,
+                padding: '1px 7px',
+                borderRadius: 999,
+                background: '#dc2626',
+                color: '#fff',
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              {openIncidentCount}
+            </span>
+          )}
+        </button>
         {isSuperAdmin && (
           <>
             <button
@@ -439,6 +477,7 @@ export default function App() {
         {effectiveTab === 'frames' && <FramesTab role={session.role} />}
         {effectiveTab === 'vouchers' && <VouchersTicketsTab />}
         {effectiveTab === 'releases' && <ReleasesTab role={session.role} />}
+        {effectiveTab === 'alerts' && <AlertsLogsTab onOpenCountChange={setOpenIncidentCount} />}
         {effectiveTab === 'owners' && isSuperAdmin && <OwnersTab />}
         {effectiveTab === 'storage' && isSuperAdmin && <StorageBackupsTab />}
       </main>

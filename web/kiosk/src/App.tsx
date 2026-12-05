@@ -33,6 +33,7 @@ import { TicketQrScanner } from './components/TicketQrScanner';
 import { LocalSetupModal } from './components/LocalSetupModal';
 import { FILTER_PRESETS, getFilterCss } from './utils/filters';
 import { createAnimatedGifDataUrl, renderCompositeDataUrl } from './utils/composer';
+import { reportKioskEvent, reportUxStep } from './utils/telemetry';
 
 type Screen = 'welcome' | 'tutorial' | 'select-frame' | 'payment' | 'capture' | 'review' | 'result';
 
@@ -209,6 +210,8 @@ export default function App() {
   const startCaptureForOrder = useCallback(
     async (orderId: string) => {
       stopPolling();
+      reportUxStep('payment_paid', {}, orderId);
+      reportUxStep('capture_started', {}, orderId);
       await bridgeApi(`/api/orders/${encodeURIComponent(orderId)}/status`, {
         method: 'POST',
         body: JSON.stringify({ status: 'capturing' }),
@@ -232,6 +235,11 @@ export default function App() {
             await startCaptureForOrder(orderId);
           } else if (['failed', 'expired', 'refunded'].includes(st.payment_status)) {
             stopPolling();
+            reportUxStep(
+              st.payment_status === 'expired' ? 'payment_expired' : 'payment_canceled',
+              {},
+              orderId,
+            );
             setActiveOrder(null);
             setPayError(
               st.payment_status === 'expired'
@@ -313,6 +321,7 @@ export default function App() {
       setQrSecondsLeft((s) => {
         if (s <= 1) {
           clearInterval(t);
+          reportUxStep('payment_expired', {}, activeOrder.orderId);
           bridgeApi(`/api/orders/${encodeURIComponent(activeOrder.orderId)}`, { method: 'DELETE' }).catch(
             () => {},
           );
@@ -411,6 +420,7 @@ export default function App() {
   // Finalize: render composite + GIF, auto silent print, upload media
   async function finalizeSession() {
     if (!selectedFrame || !activeOrder || !bootstrap) return;
+    reportUxStep('review_confirmed', { filter: selectedFilter }, activeOrder.orderId);
     setScreen('result');
     setResultError(null);
     setSessionResult(null);
@@ -439,6 +449,7 @@ export default function App() {
           const printRes = await bridgeApi<{ status: 'printed' | 'skipped' | 'failed' }>('/api/print', {
             method: 'POST',
             body: JSON.stringify({
+              orderId: activeOrder.orderId,
               dataUrl: compositeDataUrl,
               copies: 1 + (activeOrder.pricing.extraPrints || extraPrints),
               paperProfile: bootstrap.config.printer.paperProfile,
@@ -447,9 +458,11 @@ export default function App() {
           });
           computedPrintStatus = printRes.status;
           setPrintStatus(printRes.status);
+          reportUxStep(printRes.status === 'failed' ? 'print_failed' : 'print_ok', {}, activeOrder.orderId);
         } catch {
           computedPrintStatus = 'failed';
           setPrintStatus('failed');
+          reportUxStep('print_failed', {}, activeOrder.orderId);
         }
       } else {
         setPrintStatus('skipped');
@@ -468,9 +481,18 @@ export default function App() {
         }),
       });
       setSessionResult(upload);
+      reportUxStep('session_completed', { printStatus: computedPrintStatus }, activeOrder.orderId);
       setIdleCountdown(bootstrap.config.studio.idleResetSeconds || 90);
     } catch (err) {
-      setResultError(err instanceof Error ? err.message : 'ประมวลผลรูปไม่สำเร็จ');
+      const msg = err instanceof Error ? err.message : 'ประมวลผลรูปไม่สำเร็จ';
+      setResultError(msg);
+      reportKioskEvent({
+        category: 'kiosk_ui',
+        severity: 'error',
+        code: 'finalize_failed',
+        message: msg,
+        orderId: activeOrder.orderId,
+      });
       setIdleCountdown(60);
     }
   }
@@ -638,14 +660,33 @@ export default function App() {
                     className="btn lg"
                     style={{ background: cfg.welcome.startButtonColor || cfg.branding.primaryColor }}
                     disabled={bootstrap.categories.length === 0 || bootstrap.frames.length === 0}
-                    onClick={() =>
+                    onClick={() => {
+                      reportUxStep('session_start');
                       setScreen(
                         cfg.tutorial.enabled && cfg.tutorial.steps.length > 0 ? 'tutorial' : 'select-frame',
-                      )
-                    }
+                      );
+                    }}
                   >
                     <Camera size={26} /> {cfg.welcome.startButtonText || 'เริ่มถ่ายรูป'}
                   </button>
+                  {readiness?.hardwareWarnings && readiness.hardwareWarnings.length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 14,
+                        padding: '10px 16px',
+                        borderRadius: 12,
+                        background: 'rgba(245, 158, 11, 0.16)',
+                        border: '1px solid rgba(245, 158, 11, 0.45)',
+                        color: '#fde68a',
+                        fontSize: 14,
+                        maxWidth: 520,
+                        marginInline: 'auto',
+                      }}
+                    >
+                      แจ้งเตือน: เครื่องพิมพ์อยู่ระหว่างตรวจสอบ ({readiness.hardwareWarnings[0].message}) —
+                      ยังสามารถถ่ายรูปและรับไฟล์ดิจิทัลผ่าน QR ได้ตามปกติ
+                    </div>
+                  )}
                   {(bootstrap.categories.length === 0 || bootstrap.frames.length === 0) && (
                     <div className="err-text">ยังไม่ได้ตั้งค่าหมวดหมู่หรือกรอบรูปใน Admin Dashboard</div>
                   )}
@@ -814,6 +855,8 @@ export default function App() {
                     className="btn lg"
                     disabled={!selectedFrame}
                     onClick={() => {
+                      reportUxStep('frame_selected', { frameId: selectedFrame?.id || '', extraPrints });
+                      reportUxStep('payment_opened', { frameId: selectedFrame?.id || '', extraPrints });
                       setScreen('payment');
                       setPayTab('promptpay');
                       createPromptPayOrder();
@@ -1032,6 +1075,7 @@ export default function App() {
                             key={idx}
                             className="shot-tile"
                             onClick={() => {
+                              reportUxStep('photo_retake', { slotIndex: idx }, activeOrder?.orderId);
                               setRetakeIndex(idx);
                               setScreen('capture');
                             }}

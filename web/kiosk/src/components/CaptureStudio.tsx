@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, SwitchCamera } from 'lucide-react';
 import { bridgeApi } from '../api';
+import { reportKioskEvent } from '../utils/telemetry';
 import type { BoothConfig } from '../../../shared/types';
 
 interface CaptureStudioProps {
@@ -67,8 +68,15 @@ export function CaptureStudio({
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
-      } catch {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'getUserMedia_failed';
         setError('ไม่พบกล้อง WebRTC หรือไม่ได้รับอนุญาตเข้าถึงกล้อง');
+        reportKioskEvent({
+          category: 'camera',
+          severity: 'critical',
+          code: 'camera_lost',
+          message: `ไม่สามารถเปิดกล้อง WebRTC ได้: ${msg}`,
+        });
       }
     }
 

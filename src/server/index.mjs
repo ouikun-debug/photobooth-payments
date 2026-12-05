@@ -5,6 +5,7 @@ import { createMediaStore } from './storage.mjs';
 import { createBackupManager } from './backup.mjs';
 import { createMailer } from './mailer.mjs';
 import { createCleanupWorker } from './cleanup.mjs';
+import { createAlertEngine } from './alerts.mjs';
 import { createApp } from './app.mjs';
 
 const nodeEnv = process.env.NODE_ENV || 'development';
@@ -39,6 +40,15 @@ if (isProd) {
 const db = openDatabase(databasePath);
 const mediaStore = createMediaStore(mediaDir);
 const backupManager = createBackupManager({ db, backupsDir, retentionCount: backupRetentionCount });
+const alertEngine = createAlertEngine({
+  db,
+  config: {
+    publicBaseUrl,
+    vapidPublicKey: process.env.VAPID_PUBLIC_KEY,
+    vapidPrivateKey: process.env.VAPID_PRIVATE_KEY,
+    vapidSubject: process.env.VAPID_SUBJECT,
+  },
+});
 const stripe = new Stripe(stripeKey);
 const mailer = createMailer({
   smtpUrl: process.env.SMTP_URL,
@@ -52,6 +62,7 @@ const app = createApp({
   mediaStore,
   mailer,
   backupManager,
+  alertEngine,
   config: {
     nodeEnv,
     publicBaseUrl,
@@ -71,6 +82,7 @@ const cleanup = createCleanupWorker({
   stripe,
   mediaStore,
   backupManager,
+  alertEngine,
   maxMediaBytes: Math.round(maxMediaGb * 1024 * 1024 * 1024),
   backupIntervalHours,
 });

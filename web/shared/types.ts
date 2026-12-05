@@ -130,12 +130,43 @@ export interface KioskBootstrap {
   emailConfigured: boolean;
 }
 
+export interface PrinterPaperState {
+  rollCapacity: number;
+  lowThreshold: number;
+  remaining: number;
+  totalPrinted: number;
+  lastResetAt: string | null;
+  isLow: boolean;
+  isEmpty: boolean;
+}
+
+export interface PrinterHealth {
+  ok: boolean;
+  dryRun?: boolean;
+  printerName?: string;
+  severity: 'info' | 'warn' | 'error' | 'critical';
+  code: string;
+  message: string;
+  spoolerJobs: number;
+  paper?: PrinterPaperState;
+  checkedAt?: string;
+}
+
+export interface HardwareWarning {
+  category: string;
+  code: string;
+  severity: 'info' | 'warn' | 'error' | 'critical';
+  message: string;
+}
+
 export interface BridgeReadiness {
   ready: boolean;
   setupRequired?: boolean;
   centralReachable: boolean;
   dslrReachable: boolean;
   printerConfigured: boolean;
+  printerHealth?: PrinterHealth;
+  hardwareWarnings?: HardwareWarning[];
   activeOrderId: string | null;
   cameraMode: 'webrtc' | 'dslr' | 'hybrid';
   queuedUploads: number;
@@ -145,6 +176,78 @@ export interface BridgeReadiness {
   updateAvailable?: boolean;
   latestReleaseVersion?: string | null;
   reason: string | null;
+}
+
+export interface BoothIncident {
+  id: string;
+  boothId: string;
+  boothName: string;
+  boothLocation: string;
+  ownerId: string | null;
+  category: string;
+  severity: 'info' | 'warn' | 'error' | 'critical';
+  code: string;
+  title: string;
+  message: string;
+  status: 'open' | 'acknowledged' | 'resolved';
+  occurrenceCount: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  lastAlertedAt: string | null;
+  resolvedAt: string | null;
+  resolvedBy: string | null;
+  resolutionNote: string;
+}
+
+export interface BoothEventRecord {
+  id: string;
+  boothId: string;
+  boothName: string;
+  category: string;
+  severity: 'info' | 'warn' | 'error' | 'critical';
+  code: string;
+  message: string;
+  orderId: string | null;
+  metadata: Record<string, unknown>;
+  occurredAt: string;
+  receivedAt: string;
+}
+
+export interface FunnelSummary {
+  range: { from: string; to: string };
+  steps: Array<{ key: string; label: string; count: number; ratePct: number }>;
+  extraMetrics: {
+    paymentCanceled: number;
+    paymentExpired: number;
+    photoRetakes: number;
+    printFailed: number;
+    idleResets: number;
+  };
+  topErrors: Array<{
+    category: string;
+    code: string;
+    severity: string;
+    count: number;
+    lastOccurredAt: string;
+  }>;
+}
+
+export interface AlertConfigResponse {
+  scopeKey: string;
+  lineConfigured: boolean;
+  lineChannelTokenMasked: string;
+  lineTargetId: string;
+  pushoverConfigured: boolean;
+  pushoverAppTokenMasked: string;
+  pushoverUserKey: string;
+  ntfyUrl: string;
+  notifyHardware: boolean;
+  notifyOffline: boolean;
+  notifyPayment: boolean;
+  notifyPaperLow: boolean;
+  cooldownMinutes: number;
+  pushSubscriptionCount: number;
+  updatedAt: string | null;
 }
 
 export interface CreateOrderResponse {

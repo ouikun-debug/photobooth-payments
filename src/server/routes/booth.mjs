@@ -51,6 +51,7 @@ export function createBoothRouter({
   mediaStore,
   mailer,
   orderLimiter,
+  alertEngine = null,
   publicBaseUrl,
   defaultPromptPayEmail = 'kiosk@photobooth.local',
 }) {
@@ -61,13 +62,44 @@ export function createBoothRouter({
   // --- Heartbeat ---
   router.post('/heartbeat', (req, res) => {
     const status = req.body && typeof req.body === 'object' ? req.body : {};
+    const hardwareHealth =
+      status.hardwareHealth && typeof status.hardwareHealth === 'object'
+        ? {
+            printerCode: String(status.hardwareHealth.printerCode || 'ok').slice(0, 64),
+            printerMessage: String(status.hardwareHealth.printerMessage || '').slice(0, 240),
+            spoolerJobs: Number(status.hardwareHealth.spoolerJobs || 0) || 0,
+            paperRemaining:
+              status.hardwareHealth.paperRemaining !== undefined &&
+              status.hardwareHealth.paperRemaining !== null
+                ? Number(status.hardwareHealth.paperRemaining)
+                : null,
+            paperCapacity:
+              status.hardwareHealth.paperCapacity !== undefined &&
+              status.hardwareHealth.paperCapacity !== null
+                ? Number(status.hardwareHealth.paperCapacity)
+                : null,
+            queuedUploads: Number(status.hardwareHealth.queuedUploads || 0) || 0,
+            diskFreeMb:
+              status.hardwareHealth.diskFreeMb !== undefined && status.hardwareHealth.diskFreeMb !== null
+                ? Number(status.hardwareHealth.diskFreeMb)
+                : null,
+          }
+        : undefined;
+
     boothAuth.touchLastSeen(req.booth.id, {
       cameraReady: Boolean(status.cameraReady),
       printerReady: Boolean(status.printerReady),
       activeOrderId: typeof status.activeOrderId === 'string' ? status.activeOrderId : null,
       bridgeVersion: typeof status.bridgeVersion === 'string' ? status.bridgeVersion.slice(0, 48) : '1.0.0',
+      ...(hardwareHealth ? { hardwareHealth } : {}),
       updatedAt: nowIso(),
     });
+
+    // Auto-resolve any open booth_offline incident when heartbeat arrives
+    if (alertEngine) {
+      alertEngine.resolveMatchingIncidents(req.booth.id, ['booth_offline'], 'auto_recovery');
+    }
+
     const pendingUpdate = Boolean(req.booth.target_release_id);
     return res.json({
       ok: true,
@@ -76,6 +108,36 @@ export function createBoothRouter({
       pendingUpdate,
       targetReleaseId: req.booth.target_release_id || null,
     });
+  });
+
+  // --- Telemetry & Field Incident Event Ingestion (Batched) ---
+  router.post('/telemetry', (req, res) => {
+    if (!alertEngine) return res.status(503).json({ error: 'telemetry_unavailable' });
+    const rawEvents = Array.isArray(req.body?.events) ? req.body.events : req.body ? [req.body] : [];
+    if (rawEvents.length === 0) {
+      return res.status(400).json({ error: 'events_required' });
+    }
+    const batch = rawEvents.slice(0, 50);
+    let accepted = 0;
+    let incidentsTouched = 0;
+    for (const item of batch) {
+      if (!item || typeof item !== 'object') continue;
+      const outcome = alertEngine.recordBoothEvent({
+        boothId: req.booth.id,
+        ownerId: req.booth.owner_id || null,
+        boothName: req.booth.name,
+        category: item.category,
+        severity: item.severity,
+        code: item.code,
+        message: item.message,
+        orderId: item.orderId || null,
+        metadata: item.metadata || {},
+        occurredAt: item.occurredAt || null,
+      });
+      accepted += 1;
+      if (outcome.incidentId) incidentsTouched += 1;
+    }
+    return res.status(202).json({ ok: true, accepted, incidentsTouched });
   });
 
   // --- Remote Booth Config + Categories + Frames ---

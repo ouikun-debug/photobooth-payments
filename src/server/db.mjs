@@ -303,6 +303,89 @@ export function migrateDatabase(db) {
     });
 
     runMigrationV3();
+    currentVersion = 3;
+  }
+
+  if (currentVersion < 4) {
+    const runMigrationV4 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS booth_events (
+          id TEXT PRIMARY KEY,
+          booth_id TEXT NOT NULL REFERENCES booths(id) ON DELETE CASCADE,
+          owner_id TEXT REFERENCES owners(id) ON DELETE SET NULL,
+          category TEXT NOT NULL CHECK(category IN ('printer', 'camera', 'payment', 'network', 'kiosk_ui', 'ota', 'ux_funnel', 'system')),
+          severity TEXT NOT NULL CHECK(severity IN ('info', 'warn', 'error', 'critical')),
+          code TEXT NOT NULL,
+          message TEXT NOT NULL DEFAULT '',
+          order_id TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          occurred_at TEXT NOT NULL,
+          received_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS booth_events_booth_time ON booth_events(booth_id, occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS booth_events_owner_time ON booth_events(owner_id, occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS booth_events_cat_sev_time ON booth_events(category, severity, occurred_at DESC);
+
+        CREATE TABLE IF NOT EXISTS booth_incidents (
+          id TEXT PRIMARY KEY,
+          booth_id TEXT NOT NULL REFERENCES booths(id) ON DELETE CASCADE,
+          owner_id TEXT REFERENCES owners(id) ON DELETE SET NULL,
+          category TEXT NOT NULL CHECK(category IN ('printer', 'camera', 'payment', 'network', 'kiosk_ui', 'ota', 'ux_funnel', 'system')),
+          severity TEXT NOT NULL CHECK(severity IN ('info', 'warn', 'error', 'critical')),
+          code TEXT NOT NULL,
+          title TEXT NOT NULL,
+          message TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'acknowledged', 'resolved')),
+          occurrence_count INTEGER NOT NULL DEFAULT 1 CHECK(occurrence_count >= 1),
+          first_seen_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          last_alerted_at TEXT,
+          resolved_at TEXT,
+          resolved_by TEXT,
+          resolution_note TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS booth_incidents_status_time ON booth_incidents(status, last_seen_at DESC);
+        CREATE INDEX IF NOT EXISTS booth_incidents_booth_code ON booth_incidents(booth_id, code, status);
+        CREATE INDEX IF NOT EXISTS booth_incidents_owner_status ON booth_incidents(owner_id, status, last_seen_at DESC);
+
+        CREATE TABLE IF NOT EXISTS alert_settings (
+          scope_key TEXT PRIMARY KEY,
+          owner_id TEXT REFERENCES owners(id) ON DELETE CASCADE,
+          line_channel_token TEXT NOT NULL DEFAULT '',
+          line_target_id TEXT NOT NULL DEFAULT '',
+          pushover_app_token TEXT NOT NULL DEFAULT '',
+          pushover_user_key TEXT NOT NULL DEFAULT '',
+          ntfy_url TEXT NOT NULL DEFAULT '',
+          notify_hardware INTEGER NOT NULL DEFAULT 1 CHECK(notify_hardware IN (0, 1)),
+          notify_offline INTEGER NOT NULL DEFAULT 1 CHECK(notify_offline IN (0, 1)),
+          notify_payment INTEGER NOT NULL DEFAULT 1 CHECK(notify_payment IN (0, 1)),
+          notify_paper_low INTEGER NOT NULL DEFAULT 1 CHECK(notify_paper_low IN (0, 1)),
+          cooldown_minutes INTEGER NOT NULL DEFAULT 15 CHECK(cooldown_minutes >= 1 AND cooldown_minutes <= 1440),
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+          id TEXT PRIMARY KEY,
+          scope_key TEXT NOT NULL,
+          role TEXT NOT NULL CHECK(role IN ('superadmin', 'owner')),
+          owner_id TEXT REFERENCES owners(id) ON DELETE CASCADE,
+          endpoint TEXT NOT NULL UNIQUE,
+          p256dh TEXT NOT NULL,
+          auth TEXT NOT NULL,
+          user_agent TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          last_used_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS push_subscriptions_scope ON push_subscriptions(scope_key);
+      `);
+
+      db.pragma('user_version = 4');
+    });
+
+    runMigrationV4();
   }
 }
 
