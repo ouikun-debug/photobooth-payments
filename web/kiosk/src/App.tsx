@@ -10,6 +10,7 @@ import {
   Printer,
   QrCode,
   RefreshCw,
+  Settings,
   Sparkles,
   Tag,
   Ticket,
@@ -29,6 +30,7 @@ import type {
 } from '../../shared/types';
 import { CaptureStudio } from './components/CaptureStudio';
 import { TicketQrScanner } from './components/TicketQrScanner';
+import { LocalSetupModal } from './components/LocalSetupModal';
 import { FILTER_PRESETS, getFilterCss } from './utils/filters';
 import { createAnimatedGifDataUrl, renderCompositeDataUrl } from './utils/composer';
 
@@ -43,6 +45,10 @@ export default function App() {
 
   const [screen, setScreen] = useState<Screen>('welcome');
   const [showPromo, setShowPromo] = useState(false);
+  const [showLocalSetup, setShowLocalSetup] = useState(
+    () => typeof window !== 'undefined' && window.location.pathname === '/setup',
+  );
+  const secretTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
 
   // Selection state
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('');
@@ -107,6 +113,9 @@ export default function App() {
     try {
       const r = await bridgeApi<BridgeReadiness>('/api/readiness');
       setReadiness(r);
+      if (r.setupRequired) {
+        setShowLocalSetup(true);
+      }
     } catch {
       setReadiness({
         ready: false,
@@ -512,10 +521,50 @@ export default function App() {
       } as React.CSSProperties)
     : undefined;
 
-  const isOffline = readiness && !readiness.ready && screen === 'welcome';
+  // Keyboard shortcut Ctrl+Shift+S to open Technician Local Setup Menu
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        setShowLocalSetup(true);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  function handleSecretCornerTap() {
+    const now = Date.now();
+    const prev = secretTapRef.current;
+    const count = now - prev.lastAt < 2500 ? prev.count + 1 : 1;
+    secretTapRef.current = { count, lastAt: now };
+    if (count >= 5) {
+      secretTapRef.current = { count: 0, lastAt: 0 };
+      setShowLocalSetup(true);
+    }
+  }
+
+  const isOffline = readiness && !readiness.ready && screen === 'welcome' && !showLocalSetup;
 
   return (
     <div className="kiosk-root" style={rootStyle}>
+      {/* Hidden 5-tap hotspot on top-left corner for Technician / Owner Local Setup Menu */}
+      {screen === 'welcome' && (
+        <div
+          onClick={handleSecretCornerTap}
+          title="แตะ 5 ครั้งเพื่อเปิดตั้งค่าเครื่องตู้"
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            width: 84,
+            height: 84,
+            zIndex: 50,
+            cursor: 'default',
+          }}
+        />
+      )}
+
       {cfg?.branding.backgroundUrl && <div className="kiosk-overlay-dim" />}
 
       {isOffline && (
@@ -524,17 +573,26 @@ export default function App() {
             <WifiOff size={64} style={{ marginBottom: 16 }} />
             <h1>เครื่องบูธไม่พร้อมรับชำระเงินชั่วคราว</h1>
             <p style={{ opacity: 0.85, fontSize: 18 }}>{readiness.reason || 'กรุณาติดต่อเจ้าหน้าที่'}</p>
-            <button
-              type="button"
-              className="btn secondary"
-              onClick={checkReadiness}
-              style={{ marginTop: 16 }}
-            >
-              <RefreshCw size={18} /> ตรวจสอบอีกครั้ง
-            </button>
+            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', marginTop: 16 }}>
+              <button type="button" className="btn secondary" onClick={checkReadiness}>
+                <RefreshCw size={18} /> ตรวจสอบอีกครั้ง
+              </button>
+              <button type="button" className="btn" onClick={() => setShowLocalSetup(true)}>
+                <Settings size={18} /> ตั้งค่าเครื่องตู้
+              </button>
+            </div>
           </div>
         </div>
       )}
+
+      <LocalSetupModal
+        open={showLocalSetup}
+        onClose={() => setShowLocalSetup(false)}
+        onSaved={() => {
+          checkReadiness();
+          loadBootstrap();
+        }}
+      />
 
       <div className="kiosk-screen">
         {!bootstrap ? (

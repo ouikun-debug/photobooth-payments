@@ -1,14 +1,21 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { assertSafeCentralUrl, createCentralClient } from './central-client.mjs';
 import { createDslrAdapter } from './camera-dslr.mjs';
 import { createPrinter } from './printer.mjs';
 import { createAssetCache } from './asset-cache.mjs';
+import { createEnvStore } from './env-store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
+
+// 1x1 clean white PNG for quick printer test card
+const TEST_PRINT_PNG =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==';
 
 function readBuildInfo() {
   for (const candidate of [path.join(repoRoot, 'version.json'), path.join(__dirname, 'package.json')]) {
@@ -29,27 +36,57 @@ function readBuildInfo() {
 }
 
 const buildInfo = readBuildInfo();
+const envFilePath = path.resolve(process.env.ENV_AGENT_PATH || path.join(repoRoot, '.env.agent'));
+const envStore = createEnvStore(envFilePath, process.env);
+const initialEnv = envStore.readMerged();
 
-const centralUrl = assertSafeCentralUrl(process.env.CENTRAL_API_URL);
-const boothId = process.env.BOOTH_ID;
-const boothToken = process.env.BOOTH_TOKEN;
-const port = Number(process.env.LOCAL_PORT || 8181);
-const dataDir = path.resolve(process.env.BRIDGE_DATA_DIR || path.join(repoRoot, 'data/bridge'));
+const port = Number(process.env.LOCAL_PORT || initialEnv.LOCAL_PORT || 8181);
+const dataDir = path.resolve(
+  process.env.BRIDGE_DATA_DIR || initialEnv.BRIDGE_DATA_DIR || path.join(repoRoot, 'data/bridge'),
+);
 const kioskDistDir = path.resolve(process.env.KIOSK_DIST_DIR || path.join(repoRoot, 'dist/kiosk'));
+const assetCache = createAssetCache(path.join(dataDir, 'cache'));
 
-if (!boothId || !boothToken) {
-  throw new Error('Set CENTRAL_API_URL, BOOTH_ID, and BOOTH_TOKEN.');
+let runtimeEnv = initialEnv;
+let centralClient = null;
+let dslrAdapter = null;
+let printer = null;
+
+function isConfiguredEnv(envObj) {
+  return Boolean(envObj.CENTRAL_API_URL && envObj.BOOTH_ID && envObj.BOOTH_TOKEN);
 }
 
-const centralClient = createCentralClient({
-  centralUrl,
-  boothId,
-  boothToken,
-  queueDir: path.join(dataDir, 'queue'),
-});
-const assetCache = createAssetCache(path.join(dataDir, 'cache'));
-const dslrAdapter = createDslrAdapter();
-const printer = createPrinter();
+function reloadRuntimeAdapters(envObj) {
+  runtimeEnv = envObj;
+  printer = createPrinter({
+    defaultPrinterName: envObj.PRINTER_NAME || '',
+    dryRun: envObj.PRINT_DRY_RUN === 'true',
+  });
+  try {
+    dslrAdapter = createDslrAdapter({
+      dslrApiUrl: envObj.DSLR_API_URL || 'http://127.0.0.1:5513',
+      dslrCaptureDir: envObj.DSLR_CAPTURE_DIR || '',
+      dslrCaptureCmd: envObj.DSLR_CAPTURE_CMD || '',
+    });
+  } catch (err) {
+    console.error('DSLR adapter config warning:', err.message);
+    dslrAdapter = createDslrAdapter({ dslrApiUrl: 'http://127.0.0.1:5513' });
+  }
+
+  if (isConfiguredEnv(envObj)) {
+    const safeUrl = assertSafeCentralUrl(envObj.CENTRAL_API_URL);
+    centralClient = createCentralClient({
+      centralUrl: safeUrl,
+      boothId: envObj.BOOTH_ID,
+      boothToken: envObj.BOOTH_TOKEN,
+      queueDir: path.join(dataDir, 'queue'),
+    });
+  } else {
+    centralClient = null;
+  }
+}
+
+reloadRuntimeAdapters(initialEnv);
 
 let centralReachable = false;
 let latestBootstrap = assetCache.readCachedBootstrap();
@@ -57,13 +94,122 @@ let activeOrderId = null;
 let activeOrderStartedAt = 0;
 let pendingUpdate = false;
 let targetReleaseId = null;
+let latestReleaseInfo = null;
+let lastOtaCheckAt = null;
+let otaUpdateInFlight = false;
+
+// Short-lived loopback Setup UI unlock tokens (30 min TTL)
+const setupTokens = new Map();
+const SETUP_TOKEN_TTL_MS = 30 * 60 * 1000;
+
+function getEffectiveSetupPin() {
+  return runtimeEnv.SETUP_PIN || '0000';
+}
+
+function issueSetupToken() {
+  const token = crypto.randomBytes(20).toString('base64url');
+  const exp = Date.now() + SETUP_TOKEN_TTL_MS;
+  setupTokens.set(token, exp);
+  for (const [k, v] of setupTokens.entries()) {
+    if (v < Date.now()) setupTokens.delete(k);
+  }
+  return token;
+}
+
+function verifySetupAuth(req) {
+  if (!isConfiguredEnv(runtimeEnv)) return true;
+  const candidate = String(req.get('x-setup-token') || '').trim();
+  if (!candidate) return false;
+  const exp = setupTokens.get(candidate);
+  if (!exp || exp < Date.now()) {
+    setupTokens.delete(candidate);
+    return false;
+  }
+  return true;
+}
+
+function requireSetupUnlock(req, res, next) {
+  if (!verifySetupAuth(req)) {
+    return res.status(401).json({ error: 'setup_pin_required' });
+  }
+  return next();
+}
 
 function clearStaleActiveOrder() {
-  // Auto-release active lock if a session somehow abandoned for > 15 minutes
   if (activeOrderId && Date.now() - activeOrderStartedAt > 15 * 60 * 1000) {
     activeOrderId = null;
     activeOrderStartedAt = 0;
   }
+}
+
+function computeUpdateAvailable(rel) {
+  if (!rel) return false;
+  if (rel.version && rel.version !== buildInfo.version) return true;
+  if (rel.commitSha && buildInfo.commit && rel.commitSha !== buildInfo.commit) return true;
+  return false;
+}
+
+async function checkOtaManifest() {
+  if (!centralClient) return null;
+  try {
+    const manifest = await centralClient.request(centralClient.boothPath('/releases/latest'), {
+      timeoutMs: 10_000,
+    });
+    lastOtaCheckAt = new Date().toISOString();
+    latestReleaseInfo = manifest?.hasRelease ? manifest.release : null;
+    if (typeof manifest?.forceUpdate === 'boolean') {
+      pendingUpdate = manifest.forceUpdate;
+    }
+    return {
+      hasRelease: Boolean(manifest?.hasRelease),
+      channel: manifest?.channel || 'stable',
+      currentVersion: buildInfo.version,
+      currentCommit: buildInfo.commit,
+      release: latestReleaseInfo,
+      updateAvailable: computeUpdateAvailable(latestReleaseInfo),
+      forceUpdate: Boolean(manifest?.forceUpdate),
+      lastCheckedAt: lastOtaCheckAt,
+    };
+  } catch (err) {
+    return {
+      hasRelease: false,
+      currentVersion: buildInfo.version,
+      currentCommit: buildInfo.commit,
+      release: latestReleaseInfo,
+      updateAvailable: computeUpdateAvailable(latestReleaseInfo),
+      forceUpdate: pendingUpdate,
+      lastCheckedAt: lastOtaCheckAt,
+      error: err.message,
+    };
+  }
+}
+
+function spawnWindowsOtaUpdater() {
+  if (process.platform !== 'win32') {
+    return { ok: false, error: 'ota_auto_apply_supported_on_windows_only' };
+  }
+  const scriptPath = path.join(repoRoot, 'scripts', 'windows-bootstrap.ps1');
+  if (!fs.existsSync(scriptPath)) {
+    return { ok: false, error: 'bootstrap_script_missing' };
+  }
+  if (otaUpdateInFlight) {
+    return { ok: false, error: 'ota_already_in_progress' };
+  }
+  otaUpdateInFlight = true;
+  const child = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-Action', 'Update', '-NonInteractive'],
+    {
+      cwd: repoRoot,
+      detached: true,
+      stdio: 'ignore',
+    },
+  );
+  child.unref();
+  setTimeout(() => {
+    otaUpdateInFlight = false;
+  }, 120_000).unref();
+  return { ok: true, started: true };
 }
 
 let listenPort = port;
@@ -80,6 +226,7 @@ app.use((req, res, next) => {
   }
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Cache-Control', 'no-store');
   return next();
 });
 
@@ -95,56 +242,186 @@ app.get('/cached-assets/:subDir/:fileName', (req, res) => {
   return res.sendFile(fullPath);
 });
 
+// --- Local Setup, Hardware Settings (.env.agent UI) & OTA Control ---
+app.get('/api/local/status', (_req, res) => {
+  const configured = isConfiguredEnv(runtimeEnv);
+  return res.json({
+    configured,
+    pinRequired: configured,
+    boothId: runtimeEnv.BOOTH_ID || '',
+    bridgeVersion: buildInfo.version,
+    commit: buildInfo.commit,
+    platform: process.platform,
+    centralReachable,
+    pendingUpdate,
+    targetReleaseId,
+    latestRelease: latestReleaseInfo,
+    updateAvailable: computeUpdateAvailable(latestReleaseInfo),
+    lastOtaCheckAt,
+    autoOtaUpdate: runtimeEnv.AUTO_OTA_UPDATE === 'true',
+  });
+});
+
+app.post('/api/local/unlock', (req, res) => {
+  if (!isConfiguredEnv(runtimeEnv)) {
+    return res.json({ ok: true, setupToken: issueSetupToken() });
+  }
+  const pin = String(req.body?.pin || '').trim();
+  const expected = getEffectiveSetupPin();
+  const left = crypto.createHash('sha256').update(pin).digest();
+  const right = crypto.createHash('sha256').update(expected).digest();
+  if (!crypto.timingSafeEqual(left, right)) {
+    return res.status(401).json({ error: 'invalid_setup_pin' });
+  }
+  return res.json({ ok: true, setupToken: issueSetupToken() });
+});
+
+app.get('/api/local/config', requireSetupUnlock, async (_req, res) => {
+  const printers = await printer.listPrinters();
+  return res.json({
+    config: envStore.toPublicConfig(runtimeEnv),
+    printers,
+    platform: process.platform,
+    bridgeVersion: buildInfo.version,
+    commit: buildInfo.commit,
+    centralReachable,
+    ota: {
+      currentVersion: buildInfo.version,
+      currentCommit: buildInfo.commit,
+      latestRelease: latestReleaseInfo,
+      updateAvailable: computeUpdateAvailable(latestReleaseInfo),
+      forceUpdate: pendingUpdate,
+      lastCheckedAt: lastOtaCheckAt,
+    },
+  });
+});
+
+app.put('/api/local/config', requireSetupUnlock, async (req, res) => {
+  try {
+    const { env: nextEnv, requiresKioskRestart } = envStore.validateAndSave(req.body || {});
+    reloadRuntimeAdapters(nextEnv);
+    if (isConfiguredEnv(nextEnv)) {
+      await syncHeartbeat();
+      await checkOtaManifest();
+    } else {
+      centralReachable = false;
+    }
+    return res.json({
+      ok: true,
+      config: envStore.toPublicConfig(nextEnv),
+      centralReachable,
+      requiresKioskRestart,
+    });
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
+app.post('/api/local/test-printer', requireSetupUnlock, async (req, res) => {
+  try {
+    const printerName = typeof req.body?.printerName === 'string' ? req.body.printerName : '';
+    const result = await printer.printComposite({
+      dataUrl: TEST_PRINT_PNG,
+      copies: 1,
+      printerName,
+      paperProfile: '4x6',
+    });
+    return res.json({ ok: true, result });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/local/test-dslr', requireSetupUnlock, async (_req, res) => {
+  try {
+    const status = await dslrAdapter.checkReady();
+    return res.json({ ok: status.ready, ...status });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/local/ota/check', requireSetupUnlock, async (_req, res) => {
+  if (!centralClient) {
+    return res.status(400).json({ error: 'booth_not_configured' });
+  }
+  const info = await checkOtaManifest();
+  return res.json(info);
+});
+
+app.post('/api/local/ota/apply', requireSetupUnlock, (_req, res) => {
+  clearStaleActiveOrder();
+  if (activeOrderId) {
+    return res.status(409).json({ error: 'session_in_progress' });
+  }
+  const result = spawnWindowsOtaUpdater();
+  if (!result.ok) {
+    return res.status(400).json(result);
+  }
+  return res.status(202).json(result);
+});
+
 // Preflight readiness check before Kiosk accepts payment
 app.get('/api/readiness', async (_req, res) => {
   clearStaleActiveOrder();
+  const configured = isConfiguredEnv(runtimeEnv);
   const cameraMode = latestBootstrap?.config?.studio?.cameraMode || 'webrtc';
   const dslrStatus = cameraMode === 'webrtc' ? { ready: true } : await dslrAdapter.checkReady();
   const printerEnabled = latestBootstrap?.config?.printer?.enabled !== false;
   const printerConfigured = !printerEnabled || printer.isConfigured();
 
   let reason = null;
-  if (!centralReachable) reason = 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์กลางได้ กรุณาตรวจสอบอินเทอร์เน็ต';
+  if (!configured) reason = 'ยังไม่ได้ตั้งค่าการเชื่อมต่อเครื่องตู้ (BOOTH_ID / BOOTH_TOKEN)';
+  else if (!centralReachable) reason = 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์กลางได้ กรุณาตรวจสอบอินเทอร์เน็ต';
   else if (cameraMode === 'dslr' && !dslrStatus.ready) reason = 'กล้อง DSLR ไม่พร้อมใช้งาน';
 
   return res.json({
-    ready: Boolean(centralReachable && (cameraMode !== 'dslr' || dslrStatus.ready)),
+    ready: configured && centralReachable && (cameraMode !== 'dslr' || dslrStatus.ready),
+    setupRequired: !configured,
     centralReachable,
-    dslrReachable: Boolean(dslrStatus.ready),
+    dslrReachable: dslrStatus.ready,
     printerConfigured,
     activeOrderId,
     cameraMode,
-    queuedUploads: centralClient.queuedCount(),
+    queuedUploads: centralClient ? centralClient.queuedCount() : 0,
     bridgeVersion: buildInfo.version,
     commit: buildInfo.commit,
     pendingUpdate,
     targetReleaseId,
+    updateAvailable: computeUpdateAvailable(latestReleaseInfo),
+    latestReleaseVersion: latestReleaseInfo?.version || null,
     reason,
   });
 });
 
-// Remote booth config + categories + frames (localized to cache)
+// Fetch remote booth config + frames and cache assets locally
 app.get('/api/bootstrap', async (_req, res) => {
+  if (!centralClient) {
+    return res.status(503).json({ error: 'booth_not_configured' });
+  }
   try {
-    const fresh = await centralClient.request(centralClient.boothPath('/config'), { timeoutMs: 8000 });
+    const remote = await centralClient.request(centralClient.boothPath('/config'), { timeoutMs: 10_000 });
     centralReachable = true;
-    const localized = await assetCache.localizeBootstrap(fresh, centralClient);
-    latestBootstrap = localized;
-    return res.json(localized);
+    const cached = await assetCache.localizeBootstrap(remote, centralClient);
+    latestBootstrap = cached;
+    return res.json(cached);
   } catch (err) {
     centralReachable = false;
     if (latestBootstrap) {
       return res.json({ ...latestBootstrap, stale: true });
     }
-    return res.status(err.status || 502).json({ error: err.message });
+    return res.status(502).json({ error: err.message });
   }
 });
 
+// Proxy Voucher Preview
 app.post('/api/vouchers/preview', async (req, res) => {
+  if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   try {
     const data = await centralClient.request(centralClient.boothPath('/vouchers/preview'), {
       method: 'POST',
       body: req.body,
+      timeoutMs: 10_000,
     });
     return res.json(data);
   } catch (err) {
@@ -152,11 +429,14 @@ app.post('/api/vouchers/preview', async (req, res) => {
   }
 });
 
+// Proxy Ticket Validation
 app.post('/api/tickets/validate', async (req, res) => {
+  if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   try {
     const data = await centralClient.request(centralClient.boothPath('/tickets/validate'), {
       method: 'POST',
       body: req.body,
+      timeoutMs: 10_000,
     });
     return res.json(data);
   } catch (err) {
@@ -164,10 +444,12 @@ app.post('/api/tickets/validate', async (req, res) => {
   }
 });
 
+// Create Order (PromptPay Inline QR / Voucher / Ticket)
 app.post('/api/orders', async (req, res) => {
+  if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   clearStaleActiveOrder();
-  if (!centralReachable) {
-    return res.status(503).json({ error: 'booth_offline' });
+  if (activeOrderId) {
+    return res.status(409).json({ error: 'booth_session_already_active', activeOrderId });
   }
   try {
     const data = await centralClient.request(centralClient.boothPath('/orders'), {
@@ -184,11 +466,31 @@ app.post('/api/orders', async (req, res) => {
 });
 
 app.get('/api/orders/:orderId', async (req, res) => {
+  if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   try {
     const data = await centralClient.request(
       centralClient.boothPath(`/orders/${encodeURIComponent(req.params.orderId)}`),
       { timeoutMs: 8000 },
     );
+    if (['failed', 'expired', 'refunded'].includes(data.payment_status) && activeOrderId === data.id) {
+      activeOrderId = null;
+      activeOrderStartedAt = 0;
+    }
+    return res.json(data);
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders/:orderId/start', async (req, res) => {
+  if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
+  try {
+    const data = await centralClient.request(
+      centralClient.boothPath(`/orders/${encodeURIComponent(req.params.orderId)}/start`),
+      { method: 'POST', timeoutMs: 8000 },
+    );
+    activeOrderId = req.params.orderId;
+    activeOrderStartedAt = Date.now();
     return res.json(data);
   } catch (err) {
     return res.status(err.status || 502).json({ error: err.message });
@@ -196,6 +498,7 @@ app.get('/api/orders/:orderId', async (req, res) => {
 });
 
 app.delete('/api/orders/:orderId', async (req, res) => {
+  if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   try {
     const data = await centralClient.request(
       centralClient.boothPath(`/orders/${encodeURIComponent(req.params.orderId)}`),
@@ -212,6 +515,7 @@ app.delete('/api/orders/:orderId', async (req, res) => {
 });
 
 app.post('/api/orders/:orderId/status', async (req, res) => {
+  if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   const apiPath = centralClient.boothPath(`/orders/${encodeURIComponent(req.params.orderId)}/status`);
   if (['completed', 'failed'].includes(req.body?.status) && activeOrderId === req.params.orderId) {
     activeOrderId = null;
@@ -261,6 +565,7 @@ app.post('/api/print', async (req, res) => {
 
 // Upload final composite/GIF/photos to Central Server (with local disk retry fallback)
 app.post('/api/sessions', async (req, res) => {
+  if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   const apiPath = centralClient.boothPath('/sessions');
   if (req.body?.orderId && activeOrderId === req.body.orderId) {
     activeOrderId = null;
@@ -287,6 +592,7 @@ app.post('/api/sessions', async (req, res) => {
 });
 
 app.post('/api/sessions/:sessionId/email', async (req, res) => {
+  if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   try {
     const data = await centralClient.request(
       centralClient.boothPath(`/sessions/${encodeURIComponent(req.params.sessionId)}/email`),
@@ -298,12 +604,12 @@ app.post('/api/sessions/:sessionId/email', async (req, res) => {
   }
 });
 
-// Serve built React Kiosk SPA
+// Serve built React Kiosk SPA (supports both / and /setup)
 if (fs.existsSync(kioskDistDir)) {
   app.use(express.static(kioskDistDir, { index: false }));
-  app.get('/', (_req, res) => res.sendFile(path.join(kioskDistDir, 'index.html')));
+  app.get(['/', '/setup'], (_req, res) => res.sendFile(path.join(kioskDistDir, 'index.html')));
 } else {
-  app.get('/', (_req, res) =>
+  app.get(['/', '/setup'], (_req, res) =>
     res
       .status(503)
       .type('html')
@@ -314,6 +620,10 @@ if (fs.existsSync(kioskDistDir)) {
 let stopped = false;
 
 async function syncHeartbeat() {
+  if (!centralClient) {
+    centralReachable = false;
+    return;
+  }
   try {
     const cameraMode = latestBootstrap?.config?.studio?.cameraMode || 'webrtc';
     const dslrStatus = cameraMode === 'webrtc' ? { ready: true } : await dslrAdapter.checkReady();
@@ -331,6 +641,19 @@ async function syncHeartbeat() {
     targetReleaseId = hb?.targetReleaseId || null;
     centralReachable = true;
     await centralClient.flushQueue();
+
+    // Auto-apply OTA cleanly when enabled, triggered by admin/owner, and booth is completely idle
+    clearStaleActiveOrder();
+    if (
+      runtimeEnv.AUTO_OTA_UPDATE === 'true' &&
+      pendingUpdate &&
+      !activeOrderId &&
+      !otaUpdateInFlight &&
+      process.platform === 'win32'
+    ) {
+      console.log(JSON.stringify({ event: 'auto_ota_triggered', targetReleaseId }));
+      spawnWindowsOtaUpdater();
+    }
   } catch (err) {
     centralReachable = false;
     console.error('Bridge heartbeat failed:', err.message);
@@ -342,19 +665,39 @@ const heartbeatTimer = setInterval(() => {
 }, 25_000);
 heartbeatTimer.unref();
 
+// Periodic OTA manifest check every 30 minutes
+const otaCheckTimer = setInterval(
+  () => {
+    if (!stopped && centralClient) checkOtaManifest();
+  },
+  30 * 60 * 1000,
+);
+otaCheckTimer.unref();
+
 const server = app.listen(port, '127.0.0.1', () => {
   const addr = server.address();
   if (addr && typeof addr === 'object') {
     listenPort = addr.port;
   }
-  console.log(JSON.stringify({ event: 'bridge_started', boothId, url: `http://127.0.0.1:${listenPort}` }));
+  console.log(
+    JSON.stringify({
+      event: 'bridge_started',
+      configured: isConfiguredEnv(runtimeEnv),
+      boothId: runtimeEnv.BOOTH_ID || null,
+      url: `http://127.0.0.1:${listenPort}`,
+    }),
+  );
   syncHeartbeat();
+  setTimeout(() => {
+    if (!stopped && centralClient) checkOtaManifest();
+  }, 5000).unref();
 });
 
 function shutdown(signal) {
   if (stopped) return;
   stopped = true;
   clearInterval(heartbeatTimer);
+  clearInterval(otaCheckTimer);
   activeOrderId = null;
   console.log(JSON.stringify({ event: 'bridge_shutdown', signal }));
   server.close(() => process.exit(0));

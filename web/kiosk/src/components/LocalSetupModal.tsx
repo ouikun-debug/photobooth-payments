@@ -1,0 +1,724 @@
+import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { Camera, CheckCircle2, Download, Lock, Printer, RefreshCw, Save, Settings, X } from 'lucide-react';
+
+interface LocalStatus {
+  configured: boolean;
+  pinRequired: boolean;
+  boothId: string;
+  bridgeVersion: string;
+  commit: string | null;
+  platform: string;
+  centralReachable: boolean;
+  pendingUpdate: boolean;
+  updateAvailable: boolean;
+  lastOtaCheckAt: string | null;
+  autoOtaUpdate: boolean;
+}
+
+interface LocalConfigResponse {
+  config: {
+    centralApiUrl: string;
+    boothId: string;
+    hasBoothToken: boolean;
+    boothTokenMasked: string;
+    localPort: number;
+    printerName: string;
+    printDryRun: boolean;
+    dslrApiUrl: string;
+    dslrCaptureDir: string;
+    dslrCaptureCmd: string;
+    browserPath: string;
+    kioskScaleFactor: string;
+    boothBundleUrl: string;
+    hasCustomPin: boolean;
+    autoOtaUpdate: boolean;
+    envFilePath: string;
+  };
+  printers: string[];
+  platform: string;
+  bridgeVersion: string;
+  commit: string | null;
+  centralReachable: boolean;
+  ota: {
+    currentVersion: string;
+    currentCommit: string | null;
+    latestRelease: {
+      id: string;
+      version: string;
+      channel: string;
+      commitSha: string | null;
+      releaseNotes: string;
+    } | null;
+    updateAvailable: boolean;
+    forceUpdate: boolean;
+    lastCheckedAt: string | null;
+  };
+}
+
+interface Props {
+  open: boolean;
+  onClose: () => void;
+  onSaved: () => void;
+}
+
+async function localApi<T>(url: string, setupToken: string | null, options: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(setupToken ? { 'X-Setup-Token': setupToken } : {}),
+  };
+  const res = await fetch(url, {
+    ...options,
+    headers: { ...headers, ...(options.headers as Record<string, string>) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export function LocalSetupModal({ open, onClose, onSaved }: Props) {
+  const [status, setStatus] = useState<LocalStatus | null>(null);
+  const [setupToken, setSetupToken] = useState<string | null>(null);
+  const [pinInput, setPinInput] = useState('');
+  const [cfgData, setCfgData] = useState<LocalConfigResponse | null>(null);
+
+  // Form fields mirroring .env.agent
+  const [quickPaste, setQuickPaste] = useState('');
+  const [centralApiUrl, setCentralApiUrl] = useState('https://photobooth.betweensunandmoon.coffee');
+  const [boothId, setBoothId] = useState('');
+  const [boothToken, setBoothToken] = useState('');
+  const [printerName, setPrinterName] = useState('');
+  const [printDryRun, setPrintDryRun] = useState(false);
+  const [dslrApiUrl, setDslrApiUrl] = useState('http://127.0.0.1:5513');
+  const [dslrCaptureDir, setDslrCaptureDir] = useState('');
+  const [dslrCaptureCmd, setDslrCaptureCmd] = useState('');
+  const [browserPath, setBrowserPath] = useState('');
+  const [kioskScaleFactor, setKioskScaleFactor] = useState('');
+  const [setupPin, setSetupPin] = useState('');
+  const [autoOtaUpdate, setAutoOtaUpdate] = useState(false);
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const hydrateForm = useCallback((res: LocalConfigResponse) => {
+    setCfgData(res);
+    setCentralApiUrl(res.config.centralApiUrl || 'https://photobooth.betweensunandmoon.coffee');
+    setBoothId(res.config.boothId || '');
+    setBoothToken('');
+    setPrinterName(res.config.printerName || '');
+    setPrintDryRun(res.config.printDryRun);
+    setDslrApiUrl(res.config.dslrApiUrl || 'http://127.0.0.1:5513');
+    setDslrCaptureDir(res.config.dslrCaptureDir || '');
+    setDslrCaptureCmd(res.config.dslrCaptureCmd || '');
+    setBrowserPath(res.config.browserPath || '');
+    setKioskScaleFactor(res.config.kioskScaleFactor || '');
+    setSetupPin('');
+    setAutoOtaUpdate(res.config.autoOtaUpdate);
+  }, []);
+
+  const loadConfig = useCallback(
+    async (tok: string | null) => {
+      const res = await localApi<LocalConfigResponse>('/api/local/config', tok);
+      hydrateForm(res);
+    },
+    [hydrateForm],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setNotice(null);
+    localApi<LocalStatus>('/api/local/status', null)
+      .then(async (st) => {
+        setStatus(st);
+        if (!st.pinRequired) {
+          const unlocked = await localApi<{ setupToken: string }>('/api/local/unlock', null, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          setSetupToken(unlocked.setupToken);
+          await loadConfig(unlocked.setupToken);
+        } else if (setupToken) {
+          await loadConfig(setupToken).catch(() => setSetupToken(null));
+        }
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : 'ไม่สามารถติดต่อ Booth Bridge ได้'));
+  }, [open, loadConfig, setupToken]);
+
+  if (!open) return null;
+
+  async function handleUnlock(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await localApi<{ setupToken: string }>('/api/local/unlock', null, {
+        method: 'POST',
+        body: JSON.stringify({ pin: pinInput.trim() }),
+      });
+      setPinInput('');
+      setSetupToken(res.setupToken);
+      await loadConfig(res.setupToken);
+    } catch {
+      setError('รหัส PIN ช่างไม่ถูกต้อง (ค่าเริ่มต้นคือ 0000)');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function applyQuickPaste(raw: string) {
+    setQuickPaste(raw);
+    const idMatch = /PB_BOOTH_ID=['"]?([a-z0-9-]+)['"]?/i.exec(raw);
+    const tokMatch = /PB_BOOTH_TOKEN=['"]?([^\s'";]+)['"]?/i.exec(raw);
+    const urlMatch = /(https:\/\/[^\s/'"]+)\/install\.ps1/i.exec(raw);
+    if (idMatch) setBoothId(idMatch[1].toLowerCase());
+    if (tokMatch) setBoothToken(tokMatch[1]);
+    if (urlMatch) setCentralApiUrl(urlMatch[1]);
+  }
+
+  async function handleSave(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await localApi<{
+        ok: boolean;
+        centralReachable: boolean;
+        requiresKioskRestart: boolean;
+      }>('/api/local/config', setupToken, {
+        method: 'PUT',
+        body: JSON.stringify({
+          centralApiUrl: centralApiUrl.trim(),
+          boothId: boothId.trim(),
+          boothToken: boothToken.trim() || undefined,
+          printerName: printerName.trim(),
+          printDryRun,
+          dslrApiUrl: dslrApiUrl.trim(),
+          dslrCaptureDir: dslrCaptureDir.trim(),
+          dslrCaptureCmd: dslrCaptureCmd.trim(),
+          browserPath: browserPath.trim(),
+          kioskScaleFactor: kioskScaleFactor.trim(),
+          setupPin: setupPin.trim() || undefined,
+          autoOtaUpdate,
+        }),
+      });
+      await loadConfig(setupToken);
+      onSaved();
+      setNotice(
+        `บันทึก .env.agent เรียบร้อย! ${
+          res.centralReachable
+            ? 'เชื่อมต่อเซิร์ฟเวอร์กลางสำเร็จ'
+            : 'บันทึกแล้ว แต่ยังติดต่อเซิร์ฟเวอร์กลางไม่ได้ (เช็กเน็ตหรือ BOOTH_TOKEN)'
+        }${res.requiresKioskRestart ? ' — กรุณาปิดและเปิด Kiosk ใหม่เพื่อให้ขนาดจอ/เบราว์เซอร์มีผล' : ''}`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'บันทึกการตั้งค่าไม่สำเร็จ');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTestPrinter() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await localApi<{ result: { status: string; dryRun?: boolean } }>(
+        '/api/local/test-printer',
+        setupToken,
+        { method: 'POST', body: JSON.stringify({ printerName: printerName.trim() }) },
+      );
+      setNotice(
+        res.result.dryRun
+          ? 'ทดสอบพิมพ์สำเร็จ (โหมด Dry-Run — ไม่ใช้กระดาษจริง)'
+          : `ส่งคำสั่งทดสอบพิมพ์สำเร็จ (${res.result.status})`,
+      );
+    } catch (err) {
+      setError(`ทดสอบพิมพ์ไม่สำเร็จ: ${err instanceof Error ? err.message : 'error'}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTestDslr() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await localApi<{ ok: boolean; mode: string }>('/api/local/test-dslr', setupToken, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        setNotice(`เชื่อมต่อกล้อง DSLR พร้อมใช้งาน (โหมด: ${res.mode})`);
+      } else {
+        setError(`ไม่พบกล้อง DSLR (โหมด: ${res.mode}) — ตรวจสอบว่าเปิด digiCamControl Webserver แล้ว`);
+      }
+    } catch (err) {
+      setError(`ทดสอบ DSLR ไม่สำเร็จ: ${err instanceof Error ? err.message : 'error'}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCheckOta() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const info = await localApi<{
+        hasRelease: boolean;
+        updateAvailable: boolean;
+        release?: { version: string; channel: string } | null;
+      }>('/api/local/ota/check', setupToken);
+      await loadConfig(setupToken);
+      if (!info.hasRelease) {
+        setNotice('ยังไม่มีไฟล์อัปเดตบนเซิร์ฟเวอร์กลาง');
+      } else if (info.updateAvailable && info.release) {
+        setNotice(`พบเวอร์ชันใหม่ v${info.release.version} (${info.release.channel}) พร้อมอัปเดต!`);
+      } else {
+        setNotice('เครื่องตู้เป็นเวอร์ชันล่าสุดแล้ว');
+      }
+    } catch (err) {
+      setError(`เช็กอัปเดตไม่สำเร็จ: ${err instanceof Error ? err.message : 'error'}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleApplyOta() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await localApi('/api/local/ota/apply', setupToken, { method: 'POST', body: JSON.stringify({}) });
+      setNotice('เริ่มกระบวนการอัปเดต OTA (ตรวจ SHA-256 + Auto-Rollback) แล้ว หน้าจอจะรีสตาร์ตเองในไม่กี่วินาที...');
+    } catch (err) {
+      setError(`เริ่มอัปเดตไม่ได้: ${err instanceof Error ? err.message : 'error'}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const inputStyle: React.CSSProperties = {
+    width: '100%',
+    padding: '10px 12px',
+    borderRadius: 10,
+    border: '1px solid rgba(255,255,255,0.2)',
+    background: 'rgba(15,23,42,0.85)',
+    color: '#f8fafc',
+    fontSize: 14,
+  };
+
+  const labelStyle: React.CSSProperties = {
+    display: 'block',
+    fontSize: 12,
+    opacity: 0.85,
+    marginBottom: 4,
+    fontWeight: 600,
+  };
+
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 9999,
+        background: 'rgba(2,6,23,0.88)',
+        backdropFilter: 'blur(8px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 20,
+        overflowY: 'auto',
+      }}
+    >
+      <div
+        style={{
+          width: '100%',
+          maxWidth: 780,
+          maxHeight: '92vh',
+          overflowY: 'auto',
+          background: '#0f172a',
+          color: '#f8fafc',
+          border: '1px solid rgba(148,163,184,0.3)',
+          borderRadius: 18,
+          padding: 24,
+          boxShadow: '0 24px 60px rgba(0,0,0,0.6)',
+        }}
+      >
+        <div
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Settings size={22} color="#38bdf8" />
+            <div>
+              <h2 style={{ margin: 0, fontSize: 20 }}>ตั้งค่าเครื่องตู้ (.env.agent) &amp; ฮาร์ดแวร์ในเครื่อง</h2>
+              <div style={{ fontSize: 12, opacity: 0.7 }}>
+                Bridge v{status?.bridgeVersion || '1.0.0'}
+                {status?.commit ? ` (${status.commit})` : ''} · เชื่อมต่อเฉพาะ 127.0.0.1 ในเครื่องนี้เท่านั้น
+              </div>
+            </div>
+          </div>
+          {status?.configured && (
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={onClose}
+              style={{ padding: '8px 12px', minHeight: 'auto' }}
+            >
+              <X size={18} /> ปิด
+            </button>
+          )}
+        </div>
+
+        {error && (
+          <div
+            style={{
+              background: 'rgba(239,68,68,0.2)',
+              border: '1px solid #ef4444',
+              color: '#fecaca',
+              padding: '10px 14px',
+              borderRadius: 10,
+              marginBottom: 14,
+              fontSize: 14,
+            }}
+          >
+            {error}
+          </div>
+        )}
+        {notice && (
+          <div
+            style={{
+              background: 'rgba(16,185,129,0.2)',
+              border: '1px solid #10b981',
+              color: '#a7f3d0',
+              padding: '10px 14px',
+              borderRadius: 10,
+              marginBottom: 14,
+              fontSize: 14,
+            }}
+          >
+            {notice}
+          </div>
+        )}
+
+        {status?.pinRequired && !cfgData ? (
+          <form
+            onSubmit={handleUnlock}
+            style={{ display: 'grid', gap: 14, maxWidth: 360, margin: '24px auto' }}
+          >
+            <div style={{ textAlign: 'center' }}>
+              <Lock size={36} color="#38bdf8" style={{ marginBottom: 8 }} />
+              <h3 style={{ margin: '0 0 6px' }}>กรอกรหัส PIN ช่าง / เจ้าของตู้</h3>
+              <p style={{ margin: 0, fontSize: 13, opacity: 0.75 }}>
+                ค่าเริ่มต้นคือ <code>0000</code> (เปลี่ยนได้หลังปลดล็อก)
+              </p>
+            </div>
+            <input
+              type="password"
+              inputMode="numeric"
+              value={pinInput}
+              onChange={(e) => setPinInput(e.target.value)}
+              placeholder="รหัส PIN 4-8 หลัก"
+              style={{ ...inputStyle, textAlign: 'center', fontSize: 22, letterSpacing: 6 }}
+              autoFocus
+              required
+            />
+            <button type="submit" className="btn" disabled={busy || !pinInput.trim()}>
+              {busy ? 'กำลังตรวจสอบ...' : 'ปลดล็อกหน้าตั้งค่า'}
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleSave} style={{ display: 'grid', gap: 18 }}>
+            {/* Quick-Paste Helper */}
+            {!cfgData?.config.hasBoothToken && (
+              <div
+                style={{
+                  background: 'rgba(56,189,248,0.12)',
+                  border: '1px solid rgba(56,189,248,0.35)',
+                  borderRadius: 12,
+                  padding: 14,
+                }}
+              >
+                <label style={labelStyle}>วางคำสั่งติดตั้งจากหน้า Owner Dashboard เพื่อกรอกอัตโนมัติ (ไม่บังคับ)</label>
+                <input
+                  value={quickPaste}
+                  onChange={(e) => applyQuickPaste(e.target.value)}
+                  placeholder="$env:PB_BOOTH_ID='...'; $env:PB_BOOTH_TOKEN='...'; irm https://.../install.ps1 | iex"
+                  style={inputStyle}
+                />
+              </div>
+            )}
+
+            {/* Section 1: Central Connection */}
+            <div style={{ border: '1px solid rgba(148,163,184,0.2)', borderRadius: 12, padding: 14 }}>
+              <h3 style={{ margin: '0 0 12px', fontSize: 15, color: '#38bdf8' }}>
+                1. การเชื่อมต่อเซิร์ฟเวอร์กลางและรหัสเครื่อง
+              </h3>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <label style={labelStyle}>CENTRAL_API_URL (HTTPS)</label>
+                  <input
+                    value={centralApiUrl}
+                    onChange={(e) => setCentralApiUrl(e.target.value)}
+                    style={inputStyle}
+                    required
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>BOOTH_ID</label>
+                  <input
+                    value={boothId}
+                    onChange={(e) => setBoothId(e.target.value.toLowerCase())}
+                    placeholder="เช่น cafe-ari-01"
+                    style={inputStyle}
+                    required
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>
+                    BOOTH_TOKEN{' '}
+                    {cfgData?.config.hasBoothToken
+                      ? `(ตั้งไว้แล้ว: ${cfgData.config.boothTokenMasked} — เว้นว่างถ้าไม่เปลี่ยน)`
+                      : '(จำเป็นต้องกรอก)'}
+                  </label>
+                  <input
+                    type="password"
+                    value={boothToken}
+                    onChange={(e) => setBoothToken(e.target.value)}
+                    placeholder={cfgData?.config.hasBoothToken ? 'เว้นว่างเพื่อใช้ Token เดิม' : 'วาง BOOTH_TOKEN'}
+                    style={inputStyle}
+                    required={!cfgData?.config.hasBoothToken}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>เปลี่ยนรหัส PIN ช่าง (4-8 หลัก, เว้นว่าง = ใช้ค่าเดิม)</label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    value={setupPin}
+                    onChange={(e) => setSetupPin(e.target.value.replace(/[^0-9]/g, '').slice(0, 8))}
+                    placeholder="เช่น 1234"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Section 2: Printer & DSLR */}
+            <div style={{ border: '1px solid rgba(148,163,184,0.2)', borderRadius: 12, padding: 14 }}>
+              <h3 style={{ margin: '0 0 12px', fontSize: 15, color: '#38bdf8' }}>
+                2. เครื่องพิมพ์และกล้อง USB DSLR
+              </h3>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                <div>
+                  <label style={labelStyle}>PRINTER_NAME (เลือกจากเครื่องพิมพ์ใน Windows)</label>
+                  <select
+                    value={printerName}
+                    onChange={(e) => setPrinterName(e.target.value)}
+                    style={inputStyle}
+                  >
+                    <option value="">ใช้เครื่องพิมพ์เริ่มต้นของ Windows (Default)</option>
+                    {(cfgData?.printers || []).map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                    {printerName && !(cfgData?.printers || []).includes(printerName) && (
+                      <option value={printerName}>{printerName} (กำหนดเอง)</option>
+                    )}
+                  </select>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={handleTestPrinter}
+                    disabled={busy}
+                    style={{ padding: '10px 14px', minHeight: 'auto', fontSize: 13 }}
+                  >
+                    <Printer size={15} /> ทดสอบพิมพ์
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={handleTestDslr}
+                    disabled={busy}
+                    style={{ padding: '10px 14px', minHeight: 'auto', fontSize: 13 }}
+                  >
+                    <Camera size={15} /> ทดสอบ DSLR
+                  </button>
+                </div>
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <label
+                    style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 14 }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={printDryRun}
+                      onChange={(e) => setPrintDryRun(e.target.checked)}
+                    />
+                    <span>เปิดโหมดทดสอบพิมพ์ (PRINT_DRY_RUN — จำลองการพิมพ์โดยไม่ใช้กระดาษจริง)</span>
+                  </label>
+                </div>
+                <div>
+                  <label style={labelStyle}>DSLR_API_URL (Loopback เท่านั้น)</label>
+                  <input
+                    value={dslrApiUrl}
+                    onChange={(e) => setDslrApiUrl(e.target.value)}
+                    placeholder="http://127.0.0.1:5513"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>DSLR_CAPTURE_DIR (โฟลเดอร์ภาพจาก digiCamControl)</label>
+                  <input
+                    value={dslrCaptureDir}
+                    onChange={(e) => setDslrCaptureDir(e.target.value)}
+                    placeholder="เว้นว่างหากใช้ HTTP preview"
+                    style={inputStyle}
+                  />
+                </div>
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <label style={labelStyle}>
+                    DSLR_CAPTURE_CMD (คำสั่ง CLI เสริม — ใช้ {'{output}'} แทนพาธไฟล์)
+                  </label>
+                  <input
+                    value={dslrCaptureCmd}
+                    onChange={(e) => setDslrCaptureCmd(e.target.value)}
+                    placeholder="เว้นว่างหากใช้ Webcam หรือ digiCamControl HTTP"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Section 3: Kiosk Display & Domain OTA */}
+            <div style={{ border: '1px solid rgba(148,163,184,0.2)', borderRadius: 12, padding: 14 }}>
+              <h3 style={{ margin: '0 0 12px', fontSize: 15, color: '#38bdf8' }}>
+                3. หน้าจอ Kiosk และการอัปเดตซอฟต์แวร์ (Domain OTA)
+              </h3>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                <div>
+                  <label style={labelStyle}>KIOSK_SCALE_FACTOR (เช่น 0.9, 1.0, 1.25)</label>
+                  <input
+                    value={kioskScaleFactor}
+                    onChange={(e) => setKioskScaleFactor(e.target.value)}
+                    placeholder="เว้นว่าง = 1.0 อัตโนมัติ"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>BROWSER_PATH (เว้นว่าง = ค้นหา Chrome/Edge อัตโนมัติ)</label>
+                  <input
+                    value={browserPath}
+                    onChange={(e) => setBrowserPath(e.target.value)}
+                    placeholder="C:\Program Files\Google\Chrome\Application\chrome.exe"
+                    style={inputStyle}
+                  />
+                </div>
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <label
+                    style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 14 }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={autoOtaUpdate}
+                      onChange={(e) => setAutoOtaUpdate(e.target.checked)}
+                    />
+                    <span>
+                      อัปเดต OTA อัตโนมัติเมื่อแอดมินสั่งและไม่มีลูกค้ากำลังถ่าย (AUTO_OTA_UPDATE — ตรวจ SHA-256 + Rollback
+                      อัตโนมัติ)
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: 12,
+                  borderRadius: 10,
+                  background: 'rgba(30,41,59,0.75)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontSize: 13 }}>
+                  <div>
+                    เวอร์ชันปัจจุบัน: <strong>v{cfgData?.ota.currentVersion || '1.0.0'}</strong>
+                    {cfgData?.ota.currentCommit ? ` (${cfgData.ota.currentCommit})` : ''}
+                    {cfgData?.ota.latestRelease && (
+                      <>
+                        {' '}
+                        · ล่าสุดบนโดเมน: <strong>v{cfgData.ota.latestRelease.version}</strong>
+                      </>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, opacity: 0.75 }}>
+                    {cfgData?.ota.updateAvailable || cfgData?.ota.forceUpdate ? (
+                      <span style={{ color: '#fbbf24' }}>มีเวอร์ชันใหม่พร้อมติดตั้ง</span>
+                    ) : (
+                      <span style={{ color: '#34d399' }}>
+                        <CheckCircle2 size={12} style={{ verticalAlign: 'middle' }} /> เวอร์ชันล่าสุดแล้ว
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={handleCheckOta}
+                    disabled={busy || !cfgData?.config.hasBoothToken}
+                    style={{ padding: '8px 12px', minHeight: 'auto', fontSize: 13 }}
+                  >
+                    <RefreshCw size={14} /> เช็กอัปเดต
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={handleApplyOta}
+                    disabled={busy || cfgData?.platform !== 'win32'}
+                    title={cfgData?.platform !== 'win32' ? 'รองรับเฉพาะเครื่องตู้ Windows' : ''}
+                    style={{ padding: '8px 12px', minHeight: 'auto', fontSize: 13 }}
+                  >
+                    <Download size={14} /> อัปเดตเดี๋ยวนี้
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              {status?.configured && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={onClose}
+                  style={{ padding: '12px 18px', minHeight: 'auto' }}
+                >
+                  ยกเลิก
+                </button>
+              )}
+              <button
+                type="submit"
+                className="btn"
+                disabled={busy}
+                style={{ padding: '12px 22px', minHeight: 'auto' }}
+              >
+                <Save size={16} /> {busy ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่า (.env.agent)'}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}

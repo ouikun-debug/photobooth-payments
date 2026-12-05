@@ -12,6 +12,7 @@ import {
 } from '../src/server/pricing.mjs';
 import { assertSafeCentralUrl, createCentralClient } from '../src/bridge/central-client.mjs';
 import { createDslrAdapter } from '../src/bridge/camera-dslr.mjs';
+import { createEnvStore } from '../src/bridge/env-store.mjs';
 import { openDatabase } from '../src/server/db.mjs';
 import { createMediaStore } from '../src/server/storage.mjs';
 import { createApp } from '../src/server/app.mjs';
@@ -195,6 +196,8 @@ test('live Booth Bridge process enforces DNS-rebinding Host guard, caches assets
       BOOTH_TOKEN: deviceToken,
       LOCAL_PORT: '0',
       BRIDGE_DATA_DIR: tmpBridgeDir,
+      ENV_AGENT_PATH: path.join(tmpBridgeDir, '.env.agent'),
+      SETUP_PIN: '2468',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -287,4 +290,75 @@ test('live Booth Bridge process enforces DNS-rebinding Host guard, caches assets
   const sess = await sessRes.json();
   assert.ok(sess.downloadToken);
   assert.match(sess.qrDataUrl, /^data:image\/png;base64,/);
+
+  // 5. Local Setup UI (.env.agent) endpoints enforce PIN, mask BOOTH_TOKEN, and save cleanly
+  const unauthCfg = await fetch(`${bridgeUrl}/api/local/config`);
+  assert.equal(unauthCfg.status, 401);
+
+  const badPin = await fetch(`${bridgeUrl}/api/local/unlock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: '9999' }),
+  });
+  assert.equal(badPin.status, 401);
+
+  const unlockRes = await fetch(`${bridgeUrl}/api/local/unlock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: '2468' }),
+  });
+  assert.equal(unlockRes.status, 200);
+  const { setupToken } = await unlockRes.json();
+
+  const cfgRes = await fetch(`${bridgeUrl}/api/local/config`, {
+    headers: { 'X-Setup-Token': setupToken },
+  });
+  assert.equal(cfgRes.status, 200);
+  const cfg = await cfgRes.json();
+  assert.equal(cfg.config.boothId, 'booth-int');
+  assert.equal(cfg.config.hasBoothToken, true);
+  assert.ok(!JSON.stringify(cfg).includes(deviceToken), 'plaintext BOOTH_TOKEN must never be returned');
+
+  const saveRes = await fetch(`${bridgeUrl}/api/local/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'X-Setup-Token': setupToken },
+    body: JSON.stringify({
+      printerName: 'Canon SELPHY CP1500',
+      printDryRun: true,
+      autoOtaUpdate: true,
+    }),
+  });
+  assert.equal(saveRes.status, 200);
+  const savedEnvText = fs.readFileSync(path.join(tmpBridgeDir, '.env.agent'), 'utf8');
+  assert.ok(!savedEnvText.startsWith('\uFEFF'), '.env.agent must be UTF-8 without BOM');
+  assert.match(savedEnvText, /PRINTER_NAME="Canon SELPHY CP1500"/);
+  assert.match(savedEnvText, /AUTO_OTA_UPDATE=true/);
+});
+
+test('bridge env-store validates URLs, rejects non-loopback DSLR, and preserves token', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-env-store-'));
+  try {
+    const store = createEnvStore(path.join(tmpDir, '.env.agent'), {});
+    assert.throws(
+      () => store.validateAndSave({ centralApiUrl: 'http://insecure.example.com' }),
+      /invalid_central_api_url/,
+    );
+    assert.throws(
+      () => store.validateAndSave({ dslrApiUrl: 'http://192.168.1.50:5513' }),
+      /dslr_api_url_must_be_loopback/,
+    );
+    const saved = store.validateAndSave({
+      centralApiUrl: 'https://photobooth.betweensunandmoon.coffee',
+      boothId: 'booth-clean',
+      boothToken: 'super_secret_booth_token_123456',
+      kioskScaleFactor: '1.1',
+    });
+    assert.equal(saved.env.BOOTH_ID, 'booth-clean');
+    // Second save without boothToken preserves existing secret
+    const saved2 = store.validateAndSave({ printerName: 'DNP DS620' });
+    assert.equal(saved2.env.BOOTH_TOKEN, 'super_secret_booth_token_123456');
+    assert.equal(saved2.env.PRINTER_NAME, 'DNP DS620');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

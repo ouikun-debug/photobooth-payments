@@ -132,12 +132,18 @@ export interface KioskBootstrap {
 
 export interface BridgeReadiness {
   ready: boolean;
+  setupRequired?: boolean;
   centralReachable: boolean;
   dslrReachable: boolean;
   printerConfigured: boolean;
   activeOrderId: string | null;
   cameraMode: 'webrtc' | 'dslr' | 'hybrid';
   queuedUploads: number;
+  bridgeVersion?: string;
+  commit?: string | null;
+  pendingUpdate?: boolean;
+  updateAvailable?: boolean;
+  latestReleaseVersion?: string | null;
   reason: string | null;
 }
 

@@ -9,7 +9,8 @@
 #>
 param(
   [ValidateSet("Start", "Update", "Doctor", "InstallAutoStart", "SetupCustomerCF", "Stop")]
-  [string]$Action = "Start"
+  [string]$Action = "Start",
+  [switch]$NonInteractive
 )
 
 $ErrorActionPreference = "Stop"
@@ -749,6 +750,9 @@ function Invoke-Update {
         } catch {}
 
         Write-Ok "อัปเดตผ่าน Domain OTA เป็น v$($rel.version) สำเร็จพร้อมใช้งาน!"
+        if ($NonInteractive) {
+          Invoke-Start
+        }
       } finally {
         Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
         Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
@@ -786,6 +790,10 @@ function Invoke-Update {
   # Mode 3 (Fallback): Local USB ZIP or BOOTH_BUNDLE_URL
   $zipSource = $envMap["BOOTH_BUNDLE_URL"]
   if (-not $zipSource) {
+    if ($NonInteractive) {
+      Write-Info "โหมดอัตโนมัติ: ไม่มีไฟล์อัปเดตใหม่จากโดเมน"
+      return
+    }
     Write-Host ""
     Write-Host "  วาง URL หรือพาธไฟล์ photobooth-windows-booth.zip จาก USB (เว้นว่างเพื่อยกเลิก)" -ForegroundColor Yellow
     $zipSource = (Read-Host "  URL หรือ Path ไฟล์ .zip").Trim().Trim('"')

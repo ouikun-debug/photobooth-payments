@@ -24,6 +24,31 @@ export function createPrinter({
     return dryRun || process.platform === 'win32' || Boolean(defaultPrinterName);
   }
 
+  async function listPrinters() {
+    try {
+      if (process.platform === 'win32') {
+        const ps =
+          'Add-Type -AssemblyName System.Drawing; [System.Drawing.Printing.PrinterSettings]::InstalledPrinters | ForEach-Object { $_ }';
+        const { stdout } = await execFileAsync(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', ps],
+          { timeout: 6000 },
+        );
+        return stdout
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      const { stdout } = await execFileAsync('lpstat', ['-a'], { timeout: 4000 });
+      return stdout
+        .split(/\r?\n/)
+        .map((line) => line.split(/\s+/)[0]?.trim())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
   async function printComposite({ dataUrl, copies = 1, printerName = '', paperProfile = '4x6' }) {
     const safeCopies = Math.max(1, Math.min(20, Number(copies) || 1));
     const targetPrinter = (printerName || defaultPrinterName || '').replace(/[`$"'\\]/g, '').trim();
@@ -92,5 +117,5 @@ export function createPrinter({
     }
   }
 
-  return { isConfigured, printComposite };
+  return { isConfigured, listPrinters, printComposite };
 }
