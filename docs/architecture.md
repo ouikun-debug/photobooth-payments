@@ -1,72 +1,98 @@
-# System architecture
+# System Architecture
 
-## Goals
+## Overview
 
-- Let a guest pay by Thai PromptPay QR and start one LumaBooth session without an attendant.
-- Attribute every order, payment, fee, and session to a booth ID, without a four-booth limit.
-- Keep Stripe secret keys on the server and the LumaBooth API password on its Windows machine.
-- Make webhook retries, bridge reconnects, and duplicate requests safe.
+`photobooth-payments` is a multi-booth, self-service photobooth platform replacing third-party booth software (such as LumaBooth) with an integrated **Paywall + Kiosk Capture Studio + Silent Printing + Branded Download Portal + Remote Admin Dashboard**.
 
-## Components
+The platform is split into two deployment tiers:
 
-### Central service
+1. **Central Service (VPS + Docker Compose + Caddy behind Cloudflare HTTPS)**
+   - Express 5 API + SQLite (`better-sqlite3`, WAL mode) + Stripe PromptPay PaymentIntents & signed Webhooks
+   - Multi-booth Admin Dashboard (`web/admin/`, React + Vite + TypeScript -> `dist/admin/`)
+   - Self-hosted media store (`/app/data/media`) + Branded Guest Download Portal (`/d/:downloadToken`)
+   - Email delivery service (SMTP / Resend) and scheduled media retention & pending-order cleanup
+2. **Windows Booth PC (`src/bridge/` + `Chromium --kiosk`)**
+   - Lightweight local Node.js bridge (`127.0.0.1:8181`, zero SQLite/native C++ dependencies)
+   - Full-screen touch Kiosk SPA (`web/kiosk/`, React + Vite + TypeScript -> `dist/kiosk/`)
+   - Hybrid camera engine (WebRTC/UVC/HDMI Capture Card primary + optional USB DSLR adapter via `digiCamControl` / CLI)
+   - Silent Windows photo printer dispatcher + local asset cache & persistent upload retry queue
 
-- Admin dashboard and authenticated admin API.
-- Booth registry: stable ID, display name, active/disabled state, last heartbeat, software/config status.
-- Offer catalog with server-controlled amount, currency, and LumaBooth mode. The kiosk never supplies an arbitrary amount or mode.
-- Orders and payment ledger. Stripe Checkout Session ID and PaymentIntent ID are unique; order records include booth ID and offer ID.
-- Stripe webhook endpoint on public HTTPS. Verify the signature against the unmodified request body. Process event IDs idempotently. A payment is eligible for fulfillment only after Stripe reports it paid/succeeded and the amount, currency, account, and metadata match the stored order.
-- Durable command queue/outbox. A paid order creates at most one `start_session` command for its assigned booth.
+---
 
-### Windows booth bridge
+## Deployment Topology
 
-- Runs as a background service on each booth PC and holds that booth's credential locally.
-- Serves the kiosk UI on loopback, creates orders through the authenticated central API, and polls/claims only commands addressed to its booth.
-- Calls LumaBooth on `localhost`; never exposes the LumaBooth API password to the browser or central service.
-- Sends authenticated heartbeat and session lifecycle events to the central service.
-- Reports a clear recoverable error if LumaBooth is offline, not on the start screen, or does not accept the requested mode. A paid order remains visible for safe retry/reconciliation and is never silently marked as a successful session.
+```
+Guest Phone ──(PromptPay QR)──► Stripe ──(Signed Webhook HTTPS)──┐
+Guest Phone ──(Download QR)───► Cloudflare Proxy (Full Strict) ◄─┤
+                                       │                         │
+                                       ▼                         │
+                          VPS: Caddy (Origin CA TLS)             │
+                                       │                         │
+                                       ▼                         │
+                     Central Service (Docker :8080) ◄────────────┘
+                     ├── SQLite WAL (/app/data/photobooth.sqlite)
+                     ├── Media Volume (/app/data/media)
+                     ├── Admin SPA (dist/admin)
+                     └── Download Portal (/d/:downloadToken)
+                                       ▲
+                    Outbound HTTPS + Bearer BOOTH_TOKEN
+                                       │
+                     Windows Booth PC (1..N booths)
+                     ├── Local Bridge (127.0.0.1:8181)
+                     │   ├── Asset & Retry Cache
+                     │   ├── DSLR USB Adapter (127.0.0.1:5513)
+                     │   └── Silent Windows Printer
+                     └── Chromium --kiosk (dist/kiosk + WebRTC Cameras)
+```
 
-### LumaBooth integration
+- **Cloudflare HTTPS (`Full (Strict)`)**: Cloudflare terminates public TLS and connects over HTTPS to Caddy using a mounted Cloudflare Origin CA certificate (`certs/origin.pem`, `certs/origin.key`). Express trusts the Caddy proxy hop and keys rate limiting on `CF-Connecting-IP`.
+- **No venue port forwarding**: Booth PCs connect outbound to the Central Service over HTTPS; no inbound ports are opened at venues.
 
-- Enable the API in **Settings → General → API** and configure an unpredictable API password.
-- Configure URL triggers for `session_start` and `session_end` to the local bridge. Triggers are for lifecycle reporting; only the verified Stripe payment flow may issue the start command.
-- Keep LumaBooth on its start screen underneath the kiosk. Do not rely on a customer return URL or a button press as payment proof.
+---
 
-## Initial data model
+## Data Model (SQLite `PRAGMA user_version` Migrations)
 
-- `booths`: ID, name, status, token hash, software version, heartbeat timestamps.
-- `offers`: ID, label, amount in satang, currency (THB), LumaBooth mode, enabled state.
-- `orders`: ID, booth ID, offer ID, fixed amount/currency, Stripe IDs, payment state, fulfillment state, timestamps.
-- `stripe_events`: unique event ID, type, processed timestamp, result.
-- `sessions`: order ID, booth ID, LumaBooth mode, start/end events, outcome and error details.
-- `balance_transactions`: optional Stripe fee/net fields, fetched separately from gross revenue.
+All monetary amounts are stored as integer THB **satang** (`100 THB = 10000`). All timestamps are UTC ISO-8601 strings.
 
-All money is stored as integer satang. Gross paid sales and Stripe fees/net are separate dashboard measures; session counts are not used as a proxy for revenue.
+- `booths`: `id`, `name`, `token_hash` (SHA-256), `enabled`, `config_json` (per-booth theme/welcome/promo/guide/camera/print overrides), `last_seen_at`, `created_at`
+- `global_settings`: key-value defaults for global branding, extra print defaults, retention days, email settings
+- `frame_categories`: `id`, `name`, `description`, `price_satang`, `extra_print_enabled`, `extra_print_price_satang`, `max_extra_prints`, `sort_order`, `enabled`, `created_at`
+- `frames`: `id`, `category_id`, `name`, `overlay_path`, `thumbnail_path`, `canvas_width`, `canvas_height`, `slots_json`, `booth_ids_json`, `enabled`, `sort_order`, `created_at`
+- `vouchers`: `id`, `code` (UNIQUE uppercase), `discount_type` (`free` | `fixed` | `percent`), `discount_value`, `max_uses`, `used_count`, `valid_from`, `valid_until`, `enabled`, `created_at`
+- `tickets`: `id`, `code` (UNIQUE), `category_id` (nullable = any), `extra_prints`, `note`, `status` (`unused` | `redeemed` | `revoked`), `redeemed_order_id`, `redeemed_at`, `expires_at`, `created_at`
+- `orders`: `id`, `booth_id`, `category_id`, `frame_id`, `base_amount`, `extra_prints`, `extra_print_amount`, `discount_amount`, `amount`, `currency` (`thb`), `payment_method` (`promptpay` | `voucher_free` | `ticket`), `voucher_id`, `ticket_id`, `payment_intent_id` (UNIQUE), `payment_status` (`pending` | `paid` | `failed` | `expired` | `refunded` | `paid_after_cancel`), `fulfillment_status` (`waiting_payment` | `ready` | `capturing` | `completed` | `failed` | `not_started`), `created_at`, `paid_at`, `started_at`, `completed_at`, `error`
+- `sessions`: `id`, `order_id` (UNIQUE), `booth_id`, `frame_id`, `download_token` (UNIQUE 128-bit base64url), `composite_path`, `gif_path`, `photos_json`, `print_copies`, `print_status`, `filter_used`, `created_at`, `completed_at`, `expires_at`
+- `email_deliveries`: `id`, `session_id`, `recipient_email`, `status`, `error`, `sent_at`
+- `stripe_events`: `id` (UNIQUE), `type`, `outcome`, `received_at`
 
-## Dashboard scope
+---
 
-- Summary cards: gross paid revenue, transaction count, paid sessions, payment failures/expiry, and online booths.
-- Booth comparison: each registered booth, including newly added ones, with gross revenue, fees/net when available, order count, session count, and last heartbeat.
-- Orders table: timestamp, booth, offer, amount, payment state, session state, and Stripe reference.
-- Filters: date range, booth, and status. Exportable CSV can follow after core reconciliation is stable.
-- Admin access is separate from kiosk and device access. Kiosk tokens cannot call admin endpoints.
+## Payment & Fulfillment State Machine
 
-## Delivery sequence
+### 3 Payment Methods
+1. **PromptPay QR (Inline)**:
+   - Booth calls `POST /api/booths/:boothId/orders` with `{ frameId, extraPrints, voucherCode? }`.
+   - Server computes final `amount` (`>= 1000` satang) and creates a server-confirmed Stripe `PaymentIntent` (`payment_method_types: ['promptpay']`, `confirm: true`) returning `next_action.promptpay_display_qr_code` (`image_url_png`, `image_url_svg`, `data`, `hosted_instructions_url`).
+   - Guest scans QR directly on the kiosk screen.
+   - Stripe sends signed webhook `payment_intent.succeeded` -> server verifies signature, event idempotency, amount, currency, and metadata -> transitions order `pending -> paid` and `waiting_payment -> ready`.
+   - If the order was already `expired`/`failed` when `payment_intent.succeeded` arrives (`changes === 0`), server marks `payment_status = 'paid_after_cancel'` for operator reconciliation instead of dropping the event.
+   - Cancellation (`DELETE /api/booths/:boothId/orders/:orderId`) calls `stripe.paymentIntents.cancel(...)` and checks Stripe state to avoid canceling an already-paid intent.
+2. **100% Free Voucher**:
+   - Atomically increments `vouchers.used_count` (verifying `enabled = 1`, date window, and `used_count < max_uses`) and creates an order directly in `payment_status = 'paid'`, `fulfillment_status = 'ready'`, `payment_method = 'voucher_free'`.
+3. **Cashier Ticket QR**:
+   - Atomically transitions `tickets.status` from `unused` to `redeemed` (verifying expiry and optional `category_id`) and creates an order directly in `payment_status = 'paid'`, `fulfillment_status = 'ready'`, `payment_method = 'ticket'`.
 
-1. Build the central service, schema/migrations, booth/offer administration, and dashboard using test data.
-2. Add Stripe test-mode Checkout and signature-verified, idempotent webhook processing.
-3. Build the Windows bridge and local kiosk, then verify one booth end to end in Stripe test mode.
-4. Test retries, QR expiry, duplicate webhook delivery, bridge/network outage, LumaBooth unavailable, and session completion before enabling live payments.
-5. Register the other three booths and confirm per-booth reporting. Adding future booths is a registry operation, not a code change.
-6. Enable live mode only after test-mode reconciliation and an operator-reviewed rollout.
+### Fulfillment Transitions (Enforced in SQL)
+- `waiting_payment` -> `ready` (on verified payment/redemption) or `not_started` (on expired/failed)
+- `ready` -> `capturing` -> `completed` | `failed`
+- `failed` -> `ready` (only via Admin manual retry)
+- `completed` is terminal and can never be overwritten.
 
-## Deployment boundary
+---
 
-Stripe must reach a stable public HTTPS webhook. The central service belongs on a hosted server; booth PCs connect outbound over HTTPS, so venue router port forwarding is unnecessary. The bridge and kiosk run locally so a payment confirmation can trigger LumaBooth even if the browser closes. If the internet is unavailable, the kiosk must pause new payments rather than accept an unverified offline QR.
+## Security Model
 
-## Open implementation inputs
-
-- Confirm the exact LumaBooth for Windows version on the booth PCs and that API access is present.
-- Decide the initial offers/prices and which mode each offer starts.
-- Choose the hosted server/domain for the HTTPS central service.
-- Stripe test keys and webhook signing secret will be configured as deployment secrets, never committed.
+- **Admin Auth**: `POST /api/admin/login` verifies `ADMIN_TOKEN` via `timingSafeEqual(sha256(input), sha256(ADMIN_TOKEN))` and issues an `HttpOnly; Secure; SameSite=Strict` session cookie (with optional Bearer support for automated scripts).
+- **Booth Auth**: `Authorization: Bearer <BOOTH_TOKEN>` checked against `booths.token_hash` (SHA-256) with `enabled = 1`. Tokens are shown once at creation or rotation and never stored in plaintext.
+- **HTTP Hardening**: `CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on `/api/*`, rate limiting per `CF-Connecting-IP` / IP, and strict JSON error handling.
+- **Local Bridge Isolation**: Listens only on `127.0.0.1:8181`, validates `Host` header against DNS rebinding, enforces loopback-only DSLR URLs, and never exposes `BOOTH_TOKEN` to the browser.

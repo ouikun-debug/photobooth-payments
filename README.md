@@ -1,42 +1,29 @@
-# Photo Booth Payments
+# Photo Booth Payments & Self-Service Studio
 
-Payment and session orchestration for LumaBooth for Windows. The system is designed for multiple booths: each booth has a stable ID, its own device credential, and independently attributed payments and sessions.
+All-in-one, multi-booth self-service photobooth platform (inspired by Boothlab v3.0) with inline Thai PromptPay QR payments, vouchers, cashier tickets, remote branding & frame management, hybrid camera capture with per-photo retake and filters, silent Windows printing, and a self-hosted branded QR/email download portal.
 
-## Planned flow
+## Architecture Overview
 
-1. The local kiosk shows the selected booth's offers and creates a Stripe Checkout Session in THB with PromptPay enabled.
-2. Stripe's signed webhook marks the order paid. Browser return URLs never grant a session.
-3. The Windows bridge claims the one-time paid order and calls the local LumaBooth API.
-4. LumaBooth triggers report session start/end to the bridge, which updates the central record.
-5. The admin dashboard reports gross paid revenue, sessions, payment outcomes, and booth connectivity, with date and booth filters.
+- **Central Service (`src/server/`)**: Node.js 22 (ESM), Express 5, SQLite (`better-sqlite3` WAL), Stripe PromptPay PaymentIntents + signed webhooks, self-hosted media storage (`/app/data/media`), Branded Download Portal (`/d/:token`), and SMTP/Resend email delivery.
+- **Admin Dashboard (`web/admin/`)**: React + Vite (TypeScript) SPA for multi-booth revenue analytics, remote kiosk branding (background, logo, colors, start button, promo popup, tutorial), frame category/overlay slot management, vouchers, and printable cashier tickets.
+- **Windows Booth Bridge (`src/bridge/`)**: Lightweight Node.js loopback service (`127.0.0.1:8181`) with zero native SQLite dependencies, local asset caching, readiness preflight, optional USB DSLR adapter (`digiCamControl` / CLI), silent Windows printing, and persistent media upload retry queue.
+- **Kiosk Studio (`web/kiosk/`)**: React + Vite (TypeScript) full-screen touch SPA for `Chromium --kiosk` covering Welcome -> Tutorial -> Frame & Extra Print Picker -> 3-Way Paywall (Inline PromptPay QR / Voucher / Ticket Scan) -> Multi-Camera Capture -> Per-Photo Retake & Filters -> Auto-Print & Branded QR/Email Sharing.
 
-## Current status
+See [`AGENTS.md`](AGENTS.md) for repository rules and engineering invariants, [`docs/architecture.md`](docs/architecture.md) for system design and data model, and [`docs/kiosk-and-hardware.md`](docs/kiosk-and-hardware.md) for kiosk UX, camera, and printer details.
 
-This repository was empty at project start. The architecture and implementation sequence are documented in [`docs/architecture.md`](docs/architecture.md). Live payments require Stripe test credentials and a public HTTPS deployment; do not put live credentials in source control.
+## Requirements
 
-## Run the central service
+- **Node.js `>= 22.5`** (for native `--env-file`, `node:test`, and `AbortSignal.timeout`)
+- **Central Server**: Docker + Docker Compose on a VPS behind **Cloudflare HTTPS (`Full (Strict)`)** with Caddy reverse proxy
+- **Stripe**: Test/Live secret key and webhook signing secret registered for `payment_intent.succeeded`, `payment_intent.payment_failed`, `payment_intent.canceled`, and `charge.refunded`
+- **Windows Booth PC**: Windows 10/11, Node.js `>= 22.5`, Chromium/Chrome (`--kiosk`), Webcam or HDMI Capture Card (and optionally `digiCamControl` for USB DSLR) + Windows photo printer
 
-Requires Node.js 22.5 or later. Copy `.env.example` to `.env`, set the secrets and public HTTPS base URL, install dependencies with `npm install`, then run `npm start`. The dashboard is served at `/` and asks for the `ADMIN_TOKEN` configured in the environment. Persist the `DATABASE_PATH` volume when hosting the service.
+## Quick Start (Current Baseline)
 
-In Stripe test mode, enable PromptPay and register `https://YOUR_DOMAIN/webhooks/stripe` for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, and `checkout.session.expired`. Store the generated signing secret as `STRIPE_WEBHOOK_SECRET`.
-
-### Run the central service with Docker Compose on Windows
-
-The central service can run in Docker Desktop with its SQLite database stored in a named Docker volume. The host port is bound to `127.0.0.1` so it is not directly exposed to the venue network; a local HTTPS tunnel or reverse proxy can forward to `http://127.0.0.1:8080`.
-
-1. Copy `.env.example` to `.env` and set the Stripe secrets, a strong `ADMIN_TOKEN`, and the public HTTPS `PUBLIC_BASE_URL`.
-2. From the repository folder, run `docker compose up -d --build`.
-3. Check `docker compose ps` and open `http://127.0.0.1:8080/health` on the Windows machine.
-4. View logs with `docker compose logs -f payments` and stop the service with `docker compose down`.
-
-The LumaBooth bridge should run as a native Windows process on each booth PC, not in the central-service container, so its `127.0.0.1` LumaBooth API URL reaches the LumaBooth application on that same PC. Keep `.env` on the server machine only and never commit it.
-
-The dashboard can register booths and offers. It displays a newly created booth token once; store it in that machine's local bridge configuration. Do not send the token to the kiosk page.
-
-## Run a Windows booth bridge
-
-Copy `.env.agent.example` to `.env.agent` on each Windows booth and fill in that booth's ID, one-time provisioned token, and LumaBooth API password. Install the dependencies and run `npm run start:agent`. Open `http://127.0.0.1:8181` as the booth kiosk. In LumaBooth, enable API under **Settings → General → API**, then configure a URL trigger to `http://127.0.0.1:8181/luma-trigger`. The central service must be publicly reachable using HTTPS; each bridge connects outbound. Keep Stripe keys off the booth PCs.
-
-## Compatibility
-
-The Windows bridge requires LumaBooth for Windows v8 or later with its API enabled under **Settings → General → API**. Session start commands require LumaBooth to be on its start screen and the requested booth mode to be enabled.
+1. Copy `.env.example` to `.env` and fill in `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, a strong `ADMIN_TOKEN` (>= 32 chars), and your HTTPS `PUBLIC_BASE_URL`.
+2. Start the central service with Docker Compose:
+   ```bash
+   docker compose up -d --build
+   ```
+3. On each Windows booth PC, copy `.env.agent.example` to `.env.agent`, enter the booth's ID and one-time provisioned `BOOTH_TOKEN`, and start the local bridge.
+4. Keep `.env`, `.env.agent`, `*.sqlite*`, and TLS private keys out of source control.

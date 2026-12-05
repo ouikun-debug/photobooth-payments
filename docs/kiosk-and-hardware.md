@@ -1,0 +1,63 @@
+# Kiosk Flow & Windows Booth Hardware Guide
+
+## 7-Screen Kiosk Studio Flow (`web/kiosk/`)
+
+The Kiosk runs in full-screen `Chromium --kiosk` pointing to `http://127.0.0.1:8181` (served by the local Booth Bridge). All visual branding, colors, logo, background, promo banner, tutorial steps, frames, and prices are pulled from the Central Service and cached locally.
+
+1. **Welcome Screen**
+   - Displays remote-configured background image/color, logo, brand colors, and customizable Start button (label, color, position).
+   - Optional auto-showing Promotional Pop-up Banner.
+   - Polls `GET /api/readiness`; if internet/Central Server is down, camera is unavailable, or printer is faulted (when printing is enabled), shows a clear maintenance overlay and pauses new payments.
+2. **User Guide / Tutorial (Optional)**
+   - Shown only when enabled in booth config; displays configurable step cards with a Skip / Next button.
+3. **Frame Category, Frame & Extra Print Selection**
+   - Category tabs with per-category base pricing (THB).
+   - Frame thumbnail grid showing slot layout; optional Extra Print stepper (`0` to `max_extra_prints`) dynamically updating total price.
+4. **3-Way Paywall**
+   - **PromptPay QR**: Renders Stripe PromptPay QR directly inside the screen with countdown timer, cancel button, and double-tap protection. Polls order status continuously until `paid` (never freezes or opens popup tabs).
+   - **Voucher Code**: Touch keypad / input calling `/api/vouchers/preview` for live discount preview. 100% free vouchers start immediately; partial vouchers update the PromptPay QR amount.
+   - **Ticket QR Scan**: Uses kiosk camera (`BarcodeDetector` / `jsQR`) or USB keyboard-wedge barcode scanner to redeem a single-use cashier ticket.
+5. **Photo Capture Studio**
+   - Live camera preview with configurable countdown (e.g., 3s / 5s) and screen flash effect.
+   - Multi-camera support: guests can switch camera angles or enable automatic camera rotation per shot.
+   - Captures high-res photo for each frame slot plus short burst frames for animated GIF / Live clip generation.
+6. **Review, Per-Photo Retake & Filters**
+   - Previews all captured photos inside the chosen frame.
+   - Tapping any individual slot re-shoots **only that slot** without restarting the session.
+   - Filter presets (Normal, B&W, Warm Film, Soft Pastel, Cool Tone, High Contrast) preview live and bake into final render.
+7. **Result, Auto-Print & Branded QR / Email Sharing**
+   - Composites final high-resolution framed PNG and animated GIF.
+   - Dispatches silent print (`POST /api/print` with `copies = 1 + extraPrints`) automatically when printing is enabled.
+   - Uploads media via bridge (`POST /api/sessions`) with local retry queue.
+   - Displays the **Branded Download QR Code** (`https://PUBLIC_BASE_URL/d/:downloadToken`) + optional Email input + idle countdown reset back to Welcome Screen.
+
+---
+
+## Hybrid Camera Architecture
+
+The Booth Bridge + Kiosk support three configurable camera modes (`cameraMode` in booth config):
+
+- `webrtc` **(Default / Recommended)**:
+  - Uses browser `navigator.mediaDevices.enumerateDevices()` and `getUserMedia()` for USB webcams, Sony/Canon/Nikon via HDMI Capture Cards, or virtual webcam utilities.
+  - Supports instant multi-camera switching, smooth 60fps live preview, and burst capture for GIFs with zero vendor SDK issues.
+- `dslr`:
+  - Triggers a USB-tethered Canon/Nikon DSLR through the local bridge (`src/bridge/camera-dslr.mjs`) using `digiCamControl` Webserver (`http://127.0.0.1:5513`) or a configurable local CLI command (`DSLR_CAPTURE_CMD`).
+  - Bridge returns the captured JPEG to the Kiosk via `POST /api/camera/capture`.
+- `hybrid`:
+  - Uses WebRTC webcam/HDMI feed for smooth live view + countdown, and fires the DSLR shutter via `POST /api/camera/capture` for high-resolution still frames.
+
+---
+
+## Silent Windows Printing (`src/bridge/printer.mjs`)
+
+- Configured per booth via `printEnabled`, `printerName`, and `paperProfile` (`2x6` / `4x6`).
+- Receives the rendered composite PNG and `copies` count (`1 + extraPrints`), formats to target print dimensions/DPI, and sends directly to the Windows Print Spooler without OS print dialogs.
+- Reports print outcome (`printed` / `skipped` / `failed`) back to the Central Service so failures are visible in the Admin Dashboard.
+
+---
+
+## Resilience & Local Caching
+
+- **Asset Cache**: Booth config, branding images, categories, and frame PNG overlays are cached on local disk (`BRIDGE_DATA_DIR/cache`) so the Kiosk remains responsive even on slow venue Wi-Fi.
+- **Upload & Status Retry Queue**: If the venue internet drops right after capture, the bridge persists the session payload and media files locally (`BRIDGE_DATA_DIR/queue`) and retries with exponential backoff until the Central Service confirms receipt.
+- **No Native C++ Build on Booth PCs**: `src/bridge/` has its own `package.json` without `better-sqlite3` or `stripe`, requiring only Node.js `>= 22.5` on Windows.
