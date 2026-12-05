@@ -1,0 +1,22 @@
+# VPS Reverse Proxy for Cloudflare HTTPS (Full Strict)
+# 1. In Cloudflare Dashboard -> SSL/TLS -> Origin Server -> Create Certificate (15 years).
+# 2. Save certificate to ./certs/origin.pem and private key to ./certs/origin.key on the VPS.
+# 3. Set Cloudflare SSL/TLS encryption mode to "Full (strict)".
+# 4. Set PUBLIC_DOMAIN in .env (e.g. booth.example.com) and run:
+#      docker compose --profile vps up -d --build
+
+{$PUBLIC_DOMAIN:localhost} {
+  tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+
+  encode zstd gzip
+
+  request_body {
+    max_size 50MB
+  }
+
+  reverse_proxy payments:8080 {
+    header_up Host {host}
+    header_up X-Real-IP {remote_host}
+    header_up X-Forwarded-Proto https
+  }
+}

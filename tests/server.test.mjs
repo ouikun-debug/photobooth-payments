@@ -1,0 +1,787 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { openDatabase } from '../src/server/db.mjs';
+import { createMediaStore } from '../src/server/storage.mjs';
+import { createApp } from '../src/server/app.mjs';
+import { createCleanupWorker } from '../src/server/cleanup.mjs';
+
+// Valid 1x1 transparent PNG
+const TINY_PNG_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+const ADMIN_TOKEN = 'test-admin-secret-token-with-more-than-32-chars-001';
+const WEBHOOK_SECRET = 'whsec_test_secret';
+
+function createMockStripe() {
+  let seq = 0;
+  const intents = new Map();
+
+  return {
+    intents,
+    paymentIntents: {
+      async create(params) {
+        seq += 1;
+        const id = `pi_test_${seq}`;
+        const pi = {
+          id,
+          amount: params.amount,
+          currency: params.currency,
+          status: 'requires_action',
+          metadata: params.metadata,
+          next_action: {
+            promptpay_display_qr_code: {
+              image_url_png: `https://stripe.test/qr/${id}.png`,
+              image_url_svg: `https://stripe.test/qr/${id}.svg`,
+              data: `000201010212${id}`,
+              hosted_instructions_url: `https://stripe.test/pay/${id}`,
+            },
+          },
+        };
+        intents.set(id, pi);
+        return pi;
+      },
+      async cancel(id) {
+        const pi = intents.get(id);
+        if (!pi) throw new Error('no_such_intent');
+        if (pi.status === 'succeeded') throw new Error('already_succeeded');
+        pi.status = 'canceled';
+        return pi;
+      },
+      async retrieve(id) {
+        const pi = intents.get(id);
+        if (!pi) throw new Error('no_such_intent');
+        return pi;
+      },
+    },
+    webhooks: {
+      constructEvent(rawBody, signature, secret) {
+        if (signature !== `valid:${secret}`) {
+          throw new Error('bad_signature');
+        }
+        return JSON.parse(rawBody.toString('utf8'));
+      },
+    },
+  };
+}
+
+async function startTestServer(extraConfig = {}) {
+  const tmpMediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-media-test-'));
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(tmpMediaDir);
+  const stripe = createMockStripe();
+  const sentEmails = [];
+  const mailer = {
+    isConfigured: true,
+    async sendDownloadEmail(payload) {
+      sentEmails.push(payload);
+      return { provider: 'mock' };
+    },
+    close() {},
+  };
+
+  const app = createApp({
+    db,
+    stripe,
+    mediaStore,
+    mailer,
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://booth.example.com/',
+      webhookSecret: WEBHOOK_SECRET,
+      adminToken: ADMIN_TOKEN,
+      trustCloudflare: true,
+      enableRateLimit: false,
+      secureCookie: false,
+      ...extraConfig,
+    },
+  });
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function close() {
+    app.closeRateLimiters();
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+    fs.rmSync(tmpMediaDir, { recursive: true, force: true });
+  }
+
+  return { baseUrl, db, stripe, mediaStore, sentEmails, close };
+}
+
+test('full end-to-end photobooth platform lifecycle, security, webhooks, vouchers, tickets, and download portal', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // 1. Health check & Security headers
+  const healthRes = await fetch(`${env.baseUrl}/health`);
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers.get('x-powered-by'), null);
+  assert.equal(healthRes.headers.get('x-frame-options'), 'DENY');
+  assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
+  const health = await healthRes.json();
+  assert.equal(health.ok, true);
+  assert.equal(health.db, 'ok');
+
+  // 2. Malformed JSON returns 400 JSON (not 500 HTML)
+  const badJsonRes = await fetch(`${env.baseUrl}/api/admin/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{bad json',
+  });
+  assert.equal(badJsonRes.status, 400);
+  assert.equal((await badJsonRes.json()).error, 'invalid_json');
+
+  // 3. Admin Cookie Login & invalid date guard
+  const loginRes = await fetch(`${env.baseUrl}/api/admin/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: ADMIN_TOKEN }),
+  });
+  assert.equal(loginRes.status, 200);
+  const setCookie = loginRes.headers.get('set-cookie') || '';
+  assert.match(setCookie, /pb_admin_session=/);
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Strict/);
+  const cookieHeader = setCookie.split(';')[0];
+
+  const badDateRes = await fetch(`${env.baseUrl}/api/admin/overview?from=not-a-date`, {
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(badDateRes.status, 400);
+  assert.equal((await badDateRes.json()).error, 'invalid_date_range');
+
+  // 4. Register Booth & Rotate Token
+  const boothCreateRes = await fetch(`${env.baseUrl}/api/admin/booths`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ id: 'booth-01', name: 'Siam Booth 1' }),
+  });
+  assert.equal(boothCreateRes.status, 201);
+  assert.equal(boothCreateRes.headers.get('cache-control'), 'no-store');
+  const boothCreated = await boothCreateRes.json();
+  const oldToken = boothCreated.deviceToken;
+
+  const rotateRes = await fetch(`${env.baseUrl}/api/admin/booths/booth-01/rotate-token`, {
+    method: 'POST',
+    headers: adminHeaders,
+  });
+  assert.equal(rotateRes.status, 200);
+  const { deviceToken: boothToken } = await rotateRes.json();
+  assert.notEqual(boothToken, oldToken);
+
+  // Old token must fail
+  const oldTokenCheck = await fetch(`${env.baseUrl}/api/booths/booth-01/config`, {
+    headers: { Authorization: `Bearer ${oldToken}` },
+  });
+  assert.equal(oldTokenCheck.status, 401);
+
+  const boothHeaders = {
+    Authorization: `Bearer ${boothToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  // 5. Create Category & Frame with PNG overlay
+  const catRes = await fetch(`${env.baseUrl}/api/admin/categories`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      id: 'classic-4cut',
+      name: 'Classic 4-Cut',
+      priceSatang: 10000,
+      extraPrintEnabled: true,
+      extraPrintPriceSatang: 5000,
+      maxExtraPrints: 5,
+    }),
+  });
+  assert.equal(catRes.status, 201);
+
+  const frameRes = await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      id: 'pink-strip',
+      categoryId: 'classic-4cut',
+      name: 'Pink Strip',
+      overlayDataUrl: TINY_PNG_DATA_URL,
+      canvasWidth: 600,
+      canvasHeight: 1800,
+      slots: [
+        { x: 40, y: 60, width: 520, height: 370, rotation: 0 },
+        { x: 40, y: 455, width: 520, height: 370, rotation: 0 },
+      ],
+    }),
+  });
+  assert.equal(frameRes.status, 201);
+
+  // Booth pulls remote config & frames
+  const cfgRes = await fetch(`${env.baseUrl}/api/booths/booth-01/config`, { headers: boothHeaders });
+  assert.equal(cfgRes.status, 200);
+  const cfg = await cfgRes.json();
+  assert.equal(cfg.categories.length, 1);
+  assert.equal(cfg.frames.length, 1);
+  assert.match(cfg.frames[0].overlayUrl, /^\/assets\/frames\//);
+
+  // 6. PromptPay Inline QR Order + Signed Stripe Webhook + Idempotency + Session Upload + Download Portal
+  const orderRes = await fetch(`${env.baseUrl}/api/booths/booth-01/orders`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ frameId: 'pink-strip', extraPrints: 1 }),
+  });
+  assert.equal(orderRes.status, 201);
+  const order = await orderRes.json();
+  assert.equal(order.pricing.finalAmount, 15000);
+  assert.equal(order.paymentStatus, 'pending');
+  assert.ok(order.qr.imageUrlPng);
+
+  // Deliver signed webhook payment_intent.succeeded
+  const webhookPayload = JSON.stringify({
+    id: 'evt_pi_paid_1',
+    type: 'payment_intent.succeeded',
+    data: {
+      object: {
+        id: order.paymentIntentId,
+        amount: 15000,
+        currency: 'thb',
+        metadata: { order_id: order.orderId, booth_id: 'booth-01' },
+      },
+    },
+  });
+
+  // Invalid signature rejected
+  const badWh = await fetch(`${env.baseUrl}/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'stripe-signature': 'wrong' },
+    body: webhookPayload,
+  });
+  assert.equal(badWh.status, 400);
+
+  // Valid signature succeeds & duplicate replay is idempotent
+  const okWh1 = await fetch(`${env.baseUrl}/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'stripe-signature': `valid:${WEBHOOK_SECRET}` },
+    body: webhookPayload,
+  });
+  assert.equal(okWh1.status, 200);
+  assert.equal((await okWh1.json()).duplicate, false);
+
+  const okWh2 = await fetch(`${env.baseUrl}/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'stripe-signature': `valid:${WEBHOOK_SECRET}` },
+    body: webhookPayload,
+  });
+  assert.equal(okWh2.status, 200);
+  assert.equal((await okWh2.json()).duplicate, true);
+
+  // Transition ready -> capturing
+  const capRes = await fetch(`${env.baseUrl}/api/booths/booth-01/orders/${order.orderId}/status`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ status: 'capturing' }),
+  });
+  assert.equal(capRes.status, 200);
+
+  // Upload session media -> completes order & creates download token
+  const sessRes = await fetch(`${env.baseUrl}/api/booths/booth-01/sessions`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({
+      orderId: order.orderId,
+      compositeDataUrl: TINY_PNG_DATA_URL,
+      photoDataUrls: [TINY_PNG_DATA_URL, TINY_PNG_DATA_URL],
+      printStatus: 'printed',
+      filterUsed: 'warm',
+    }),
+  });
+  assert.equal(sessRes.status, 201);
+  const sess = await sessRes.json();
+  assert.ok(sess.downloadToken);
+  assert.equal(sess.downloadUrl, `https://booth.example.com/d/${sess.downloadToken}`);
+  assert.match(sess.qrDataUrl, /^data:image\/png;base64,/);
+
+  // State machine guard: completed order must never regress to failed/capturing
+  const regressRes = await fetch(`${env.baseUrl}/api/booths/booth-01/orders/${order.orderId}/status`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ status: 'failed', error: 'late trigger' }),
+  });
+  assert.equal(regressRes.status, 200);
+  assert.equal((await regressRes.json()).fulfillment_status, 'completed');
+
+  // Public Branded Download Portal & File Download & Email
+  const portalRes = await fetch(`${env.baseUrl}/d/${sess.downloadToken}`);
+  assert.equal(portalRes.status, 200);
+  const portalHtml = await portalRes.text();
+  assert.match(portalHtml, /Photo Booth Studio/);
+  assert.match(portalHtml, /photobooth-framed\.png/);
+
+  const fileRes = await fetch(`${env.baseUrl}/api/public/download/${sess.downloadToken}/file/composite`);
+  assert.equal(fileRes.status, 200);
+  assert.equal(fileRes.headers.get('content-type'), 'image/png');
+
+  const emailRes = await fetch(`${env.baseUrl}/api/public/download/${sess.downloadToken}/email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'guest@example.com' }),
+  });
+  assert.equal(emailRes.status, 200);
+  assert.equal(env.sentEmails.length, 1);
+  assert.equal(env.sentEmails[0].to, 'guest@example.com');
+
+  // 7. Paid-After-Cancel Safeguard & Admin Retry
+  const order2Res = await fetch(`${env.baseUrl}/api/booths/booth-01/orders`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ frameId: 'pink-strip', extraPrints: 0 }),
+  });
+  const order2 = await order2Res.json();
+
+  // Guest cancels order (marks expired)
+  const delRes = await fetch(`${env.baseUrl}/api/booths/booth-01/orders/${order2.orderId}`, {
+    method: 'DELETE',
+    headers: boothHeaders,
+  });
+  assert.equal(delRes.status, 200);
+
+  // Late Stripe payment_intent.succeeded arrives -> must flag paid_after_cancel (NOT silently swallowed!)
+  const lateWh = await fetch(`${env.baseUrl}/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'stripe-signature': `valid:${WEBHOOK_SECRET}` },
+    body: JSON.stringify({
+      id: 'evt_pi_late_paid',
+      type: 'payment_intent.succeeded',
+      data: {
+        object: {
+          id: order2.paymentIntentId,
+          amount: 10000,
+          currency: 'thb',
+          metadata: { order_id: order2.orderId, booth_id: 'booth-01' },
+        },
+      },
+    }),
+  });
+  assert.equal(lateWh.status, 200);
+  const lateStatus = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-01/orders/${order2.orderId}`, { headers: boothHeaders })
+  ).json();
+  assert.equal(lateStatus.payment_status, 'paid_after_cancel');
+
+  // Admin retries order -> becomes paid + ready
+  const retryRes = await fetch(`${env.baseUrl}/api/admin/orders/${order2.orderId}/retry`, {
+    method: 'POST',
+    headers: adminHeaders,
+  });
+  assert.equal(retryRes.status, 200);
+
+  // Refund webhook marks order2 refunded
+  const refundWh = await fetch(`${env.baseUrl}/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'stripe-signature': `valid:${WEBHOOK_SECRET}` },
+    body: JSON.stringify({
+      id: 'evt_charge_refunded_1',
+      type: 'charge.refunded',
+      data: { object: { payment_intent: order2.paymentIntentId } },
+    }),
+  });
+  assert.equal(refundWh.status, 200);
+  const refundedStatus = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-01/orders/${order2.orderId}`, { headers: boothHeaders })
+  ).json();
+  assert.equal(refundedStatus.payment_status, 'refunded');
+
+  // 8. 100% Free Voucher (atomic single use)
+  const vRes = await fetch(`${env.baseUrl}/api/admin/vouchers`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ code: 'FREEONE', discountType: 'free', discountValue: 100, maxUses: 1 }),
+  });
+  assert.equal(vRes.status, 201);
+
+  const freeOrder1 = await fetch(`${env.baseUrl}/api/booths/booth-01/orders`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ frameId: 'pink-strip', voucherCode: 'FREEONE' }),
+  });
+  assert.equal(freeOrder1.status, 201);
+  const fo1 = await freeOrder1.json();
+  assert.equal(fo1.paymentStatus, 'paid');
+  assert.equal(fo1.paymentMethod, 'voucher_free');
+
+  // Second use must fail (maxUses = 1)
+  const freeOrder2 = await fetch(`${env.baseUrl}/api/booths/booth-01/orders`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ frameId: 'pink-strip', voucherCode: 'FREEONE' }),
+  });
+  assert.equal(freeOrder2.status, 400);
+
+  // 9. Cashier Ticket QR (single-use atomic redemption)
+  const tktGenRes = await fetch(`${env.baseUrl}/api/admin/tickets`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ quantity: 1, categoryId: 'classic-4cut', extraPrints: 1, note: 'VIP' }),
+  });
+  assert.equal(tktGenRes.status, 201);
+  const { tickets } = await tktGenRes.json();
+  assert.equal(tickets.length, 1);
+  assert.match(tickets[0].qrDataUrl, /^data:image\/png;base64,/);
+
+  const tktOrder1 = await fetch(`${env.baseUrl}/api/booths/booth-01/orders`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ frameId: 'pink-strip', ticketCode: tickets[0].code }),
+  });
+  assert.equal(tktOrder1.status, 201);
+  const to1 = await tktOrder1.json();
+  assert.equal(to1.paymentStatus, 'paid');
+  assert.equal(to1.paymentMethod, 'ticket');
+  assert.equal(to1.pricing.extraPrints, 1);
+
+  // Re-scanning same ticket must be rejected
+  const tktOrder2 = await fetch(`${env.baseUrl}/api/booths/booth-01/orders`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ frameId: 'pink-strip', ticketCode: tickets[0].code }),
+  });
+  assert.equal(tktOrder2.status, 400);
+
+  // 10. CSV Export works and contains orders
+  const csvRes = await fetch(`${env.baseUrl}/api/admin/orders.csv`, { headers: adminHeaders });
+  assert.equal(csvRes.status, 200);
+  const csvText = await csvRes.text();
+  assert.match(csvText, /Order ID,Created At/);
+  assert.match(csvText, /booth-01/);
+
+  // 11. /admin redirect & logout clears cookie
+  const redirectRes = await fetch(`${env.baseUrl}/admin`, { redirect: 'manual' });
+  assert.equal(redirectRes.status, 302);
+  assert.equal(redirectRes.headers.get('location'), '/');
+
+  const logoutRes = await fetch(`${env.baseUrl}/api/admin/logout`, {
+    method: 'POST',
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(logoutRes.status, 200);
+  assert.match(logoutRes.headers.get('set-cookie') || '', /Max-Age=0/);
+});
+
+test('webhook tamper guards, cross-booth isolation, and admin CRUD controls', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Create two booths
+  const b1 = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-a', name: 'Booth A' }),
+    })
+  ).json();
+  const b2 = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-b', name: 'Booth B' }),
+    })
+  ).json();
+
+  // Cross-booth token rejection (401 without leaking other booth existence)
+  const crossCheck = await fetch(`${env.baseUrl}/api/booths/booth-a/config`, {
+    headers: { Authorization: `Bearer ${b2.deviceToken}` },
+  });
+  assert.equal(crossCheck.status, 401);
+
+  // Create category & booth-restricted frame (only for booth-a)
+  await fetch(`${env.baseUrl}/api/admin/categories`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ id: 'cat-1', name: 'Strip', priceSatang: 10000 }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      id: 'only-a',
+      categoryId: 'cat-1',
+      name: 'Only Booth A',
+      boothIds: ['booth-a'],
+      slots: [{ x: 20, y: 20, width: 200, height: 200 }],
+    }),
+  });
+
+  // Booth B must not see or order 'only-a'
+  const b2Cfg = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-b/config`, {
+      headers: { Authorization: `Bearer ${b2.deviceToken}` },
+    })
+  ).json();
+  assert.equal(b2Cfg.frames.length, 0);
+
+  const b2Order = await fetch(`${env.baseUrl}/api/booths/booth-b/orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${b2.deviceToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: 'only-a' }),
+  });
+  assert.equal(b2Order.status, 400);
+
+  // Booth A creates PromptPay order
+  const orderA = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-a/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${b1.deviceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frameId: 'only-a' }),
+    })
+  ).json();
+
+  // Webhook with tampered amount must fail (500) and leave order pending
+  const wrongAmtWh = await fetch(`${env.baseUrl}/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'stripe-signature': `valid:${WEBHOOK_SECRET}` },
+    body: JSON.stringify({
+      id: 'evt_tamper_amount',
+      type: 'payment_intent.succeeded',
+      data: {
+        object: {
+          id: orderA.paymentIntentId,
+          amount: 100, // tampered!
+          currency: 'thb',
+          metadata: { order_id: orderA.orderId, booth_id: 'booth-a' },
+        },
+      },
+    }),
+  });
+  assert.equal(wrongAmtWh.status, 500);
+
+  // Webhook with wrong currency must fail (500)
+  const wrongCurWh = await fetch(`${env.baseUrl}/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'stripe-signature': `valid:${WEBHOOK_SECRET}` },
+    body: JSON.stringify({
+      id: 'evt_tamper_currency',
+      type: 'payment_intent.succeeded',
+      data: {
+        object: {
+          id: orderA.paymentIntentId,
+          amount: 10000,
+          currency: 'usd',
+          metadata: { order_id: orderA.orderId, booth_id: 'booth-a' },
+        },
+      },
+    }),
+  });
+  assert.equal(wrongCurWh.status, 500);
+
+  // Order must still be pending after tampered webhooks
+  const statusStillPending = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-a/orders/${orderA.orderId}`, {
+      headers: { Authorization: `Bearer ${b1.deviceToken}` },
+    })
+  ).json();
+  assert.equal(statusStillPending.payment_status, 'pending');
+
+  // payment_intent.payment_failed marks order failed
+  const failedWh = await fetch(`${env.baseUrl}/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'stripe-signature': `valid:${WEBHOOK_SECRET}` },
+    body: JSON.stringify({
+      id: 'evt_pi_failed',
+      type: 'payment_intent.payment_failed',
+      data: {
+        object: {
+          id: orderA.paymentIntentId,
+          metadata: { order_id: orderA.orderId, booth_id: 'booth-a' },
+          last_payment_error: { message: 'insufficient_funds' },
+        },
+      },
+    }),
+  });
+  assert.equal(failedWh.status, 200);
+  const statusFailed = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-a/orders/${orderA.orderId}`, {
+      headers: { Authorization: `Bearer ${b1.deviceToken}` },
+    })
+  ).json();
+  assert.equal(statusFailed.payment_status, 'failed');
+
+  // Admin ticket revoke & branding asset upload & settings update
+  const assetRes = await fetch(`${env.baseUrl}/api/admin/assets`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ dataUrl: TINY_PNG_DATA_URL, kind: 'logo' }),
+  });
+  assert.equal(assetRes.status, 201);
+  const asset = await assetRes.json();
+  assert.match(asset.url, /^\/assets\/branding\//);
+
+  const settingsRes = await fetch(`${env.baseUrl}/api/admin/settings`, {
+    method: 'PUT',
+    headers: adminHeaders,
+    body: JSON.stringify({ branding: { brandName: 'Siam Glam Booth', logoUrl: asset.url } }),
+  });
+  assert.equal(settingsRes.status, 200);
+
+  const ticketGen = await (
+    await fetch(`${env.baseUrl}/api/admin/tickets`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ quantity: 1 }),
+    })
+  ).json();
+  const revokeRes = await fetch(`${env.baseUrl}/api/admin/tickets/${ticketGen.tickets[0].id}/revoke`, {
+    method: 'POST',
+    headers: adminHeaders,
+  });
+  assert.equal(revokeRes.status, 200);
+
+  // Revoked ticket cannot be redeemed
+  const revokedTry = await fetch(`${env.baseUrl}/api/booths/booth-a/orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${b1.deviceToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: 'only-a', ticketCode: ticketGen.tickets[0].code }),
+  });
+  assert.equal(revokedTry.status, 400);
+});
+
+test('CF-Connecting-IP rate limiting isolates clients and blocks brute force', async (t) => {
+  const env = await startTestServer({ enableRateLimit: true, trustCloudflare: true });
+  t.after(() => env.close());
+
+  for (let i = 0; i < 15; i += 1) {
+    const r = await fetch(`${env.baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
+      body: JSON.stringify({ token: 'wrong-token' }),
+    });
+    assert.equal(r.status, 401);
+  }
+
+  // 16th attempt from same CF IP is rate-limited
+  const blocked = await fetch(`${env.baseUrl}/api/admin/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
+    body: JSON.stringify({ token: 'wrong-token' }),
+  });
+  assert.equal(blocked.status, 429);
+
+  // Different CF IP is still allowed to log in
+  const otherIp = await fetch(`${env.baseUrl}/api/admin/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.20' },
+    body: JSON.stringify({ token: ADMIN_TOKEN }),
+  });
+  assert.equal(otherIp.status, 200);
+});
+
+test('cleanup worker deletes expired session media files and reconciles stale pending orders', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  const b = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-clean', name: 'Clean Booth' }),
+    })
+  ).json();
+  const boothHeaders = { Authorization: `Bearer ${b.deviceToken}`, 'Content-Type': 'application/json' };
+
+  await fetch(`${env.baseUrl}/api/admin/categories`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ id: 'cat-clean', name: 'Clean Cat', priceSatang: 10000 }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      id: 'frm-clean',
+      categoryId: 'cat-clean',
+      name: 'Clean Frame',
+      slots: [{ x: 10, y: 10, width: 100, height: 100 }],
+    }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/vouchers`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ code: 'CLEANFREE', discountType: 'free', discountValue: 100 }),
+  });
+
+  // Create completed session and artificially backdate its expires_at
+  const paidOrder = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-clean/orders`, {
+      method: 'POST',
+      headers: boothHeaders,
+      body: JSON.stringify({ frameId: 'frm-clean', voucherCode: 'CLEANFREE' }),
+    })
+  ).json();
+
+  const sess = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-clean/sessions`, {
+      method: 'POST',
+      headers: boothHeaders,
+      body: JSON.stringify({
+        orderId: paidOrder.orderId,
+        compositeDataUrl: TINY_PNG_DATA_URL,
+        photoDataUrls: [TINY_PNG_DATA_URL],
+      }),
+    })
+  ).json();
+
+  const rowBefore = env.db.prepare(`SELECT composite_path FROM sessions WHERE id = ?`).get(sess.sessionId);
+  const absPath = env.mediaStore.resolveSafePath(rowBefore.composite_path);
+  assert.equal(fs.existsSync(absPath), true);
+
+  env.db
+    .prepare(`UPDATE sessions SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`)
+    .run(sess.sessionId);
+
+  // Create a stale pending PromptPay order and backdate created_at
+  const staleOrder = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-clean/orders`, {
+      method: 'POST',
+      headers: boothHeaders,
+      body: JSON.stringify({ frameId: 'frm-clean' }),
+    })
+  ).json();
+  env.db
+    .prepare(`UPDATE orders SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`)
+    .run(staleOrder.orderId);
+
+  const worker = createCleanupWorker({
+    db: env.db,
+    stripe: env.stripe,
+    mediaStore: env.mediaStore,
+    pendingMaxAgeMs: 60_000,
+  });
+  await worker.runOnce();
+
+  // Expired media file removed from disk & download portal returns 410 Gone
+  assert.equal(fs.existsSync(absPath), false);
+  const goneRes = await fetch(`${env.baseUrl}/d/${sess.downloadToken}`);
+  assert.equal(goneRes.status, 410);
+
+  // Stale pending PromptPay order reconciled to expired
+  const reconciled = env.db.prepare(`SELECT payment_status FROM orders WHERE id = ?`).get(staleOrder.orderId);
+  assert.equal(reconciled.payment_status, 'expired');
+});

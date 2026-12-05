@@ -1,14 +1,16 @@
 services:
   payments:
     build: .
+    init: true
     restart: unless-stopped
     env_file:
       - .env
     environment:
-      PORT: "8080"
+      PORT: '8080'
       DATABASE_PATH: /app/data/photobooth.sqlite
+      MEDIA_DIR: /app/data/media
     ports:
-      - "127.0.0.1:${PORT:-8080}:8080"
+      - '127.0.0.1:${PORT:-8080}:8080'
     volumes:
       - photobooth-data:/app/data
     healthcheck:
@@ -22,5 +24,27 @@ services:
       retries: 3
       start_period: 10s
 
+  # Enable on VPS behind Cloudflare Proxy (Full Strict):
+  #   docker compose --profile vps up -d --build
+  caddy:
+    image: caddy:2.9-alpine
+    profiles: ['vps']
+    restart: unless-stopped
+    depends_on:
+      payments:
+        condition: service_healthy
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:-localhost}
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/etc/caddy/certs:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
 volumes:
   photobooth-data:
+  caddy-data:
+  caddy-config:

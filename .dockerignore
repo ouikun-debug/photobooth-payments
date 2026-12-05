@@ -2,10 +2,12 @@
 .github
 .env
 .env.*
-!.env.example
 node_modules
+src/bridge/node_modules
 npm-debug.log*
 data
+certs
+dist
 *.sqlite
 *.sqlite-*
 photobooth-deploy.zip

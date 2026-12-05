@@ -1,0 +1,595 @@
+import crypto from 'node:crypto';
+import express from 'express';
+import QRCode from 'qrcode';
+import { mergeBoothConfig } from '../defaults.mjs';
+import { getGlobalBoothConfig, nowIso } from '../db.mjs';
+import { calculateOrderPricing, validateTicketUsability, validateVoucherUsability } from '../pricing.mjs';
+import { sha256 } from '../auth.mjs';
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function parseJsonSafe(str, fallback) {
+  try {
+    return JSON.parse(str);
+  } catch {
+    return fallback;
+  }
+}
+
+function isFrameAllowedForBooth(frameRow, boothId) {
+  if (!frameRow.booth_ids_json) return true;
+  const ids = parseJsonSafe(frameRow.booth_ids_json, null);
+  return !Array.isArray(ids) || ids.length === 0 || ids.includes(boothId);
+}
+
+export function createBoothRouter({
+  db,
+  stripe,
+  boothAuth,
+  mediaStore,
+  mailer,
+  orderLimiter,
+  publicBaseUrl,
+  defaultPromptPayEmail = 'kiosk@photobooth.local',
+}) {
+  const router = express.Router({ mergeParams: true });
+
+  router.use(boothAuth.requireBooth);
+
+  // --- Heartbeat ---
+  router.post('/heartbeat', (req, res) => {
+    const status = req.body && typeof req.body === 'object' ? req.body : {};
+    boothAuth.touchLastSeen(req.booth.id, {
+      cameraReady: Boolean(status.cameraReady),
+      printerReady: Boolean(status.printerReady),
+      activeOrderId: typeof status.activeOrderId === 'string' ? status.activeOrderId : null,
+      bridgeVersion: typeof status.bridgeVersion === 'string' ? status.bridgeVersion.slice(0, 32) : '1.0.0',
+      updatedAt: nowIso(),
+    });
+    return res.json({ ok: true, serverTime: nowIso() });
+  });
+
+  // --- Remote Booth Config + Categories + Frames ---
+  router.get('/config', (req, res) => {
+    const globalCfg = getGlobalBoothConfig(db);
+    const boothOverride = parseJsonSafe(req.booth.config_json, {});
+    const config = mergeBoothConfig(globalCfg, boothOverride);
+
+    const categories = db
+      .prepare(`SELECT * FROM frame_categories WHERE enabled = 1 ORDER BY sort_order ASC, created_at ASC`)
+      .all()
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        description: c.description,
+        priceSatang: c.price_satang,
+        extraPrintEnabled: Boolean(c.extra_print_enabled),
+        extraPrintPriceSatang: c.extra_print_price_satang,
+        maxExtraPrints: c.max_extra_prints,
+      }));
+
+    const frames = db
+      .prepare(
+        `SELECT f.* FROM frames f
+         JOIN frame_categories c ON c.id = f.category_id
+         WHERE f.enabled = 1 AND c.enabled = 1
+         ORDER BY c.sort_order ASC, f.sort_order ASC, f.created_at ASC`,
+      )
+      .all()
+      .filter((f) => isFrameAllowedForBooth(f, req.booth.id))
+      .map((f) => ({
+        id: f.id,
+        categoryId: f.category_id,
+        name: f.name,
+        overlayUrl: f.overlay_path ? `/assets/${f.overlay_path}` : '',
+        thumbnailUrl: f.thumbnail_path
+          ? `/assets/${f.thumbnail_path}`
+          : f.overlay_path
+            ? `/assets/${f.overlay_path}`
+            : '',
+        canvasWidth: f.canvas_width,
+        canvasHeight: f.canvas_height,
+        slots: parseJsonSafe(f.slots_json, []),
+      }));
+
+    const payload = {
+      boothId: req.booth.id,
+      boothName: req.booth.name,
+      config,
+      categories,
+      frames,
+      emailConfigured: mailer.isConfigured,
+    };
+    const version = sha256(JSON.stringify(payload)).slice(0, 16);
+    return res.json({ ...payload, version });
+  });
+
+  // --- Voucher Preview ---
+  router.post('/vouchers/preview', (req, res) => {
+    const { frameId, extraPrints = 0, voucherCode } = req.body || {};
+    const code = typeof voucherCode === 'string' ? voucherCode.trim().toUpperCase() : '';
+    if (!code) return res.status(400).json({ error: 'voucher_code_required' });
+
+    const frame = db.prepare(`SELECT * FROM frames WHERE id = ? AND enabled = 1`).get(frameId);
+    if (!frame || !isFrameAllowedForBooth(frame, req.booth.id)) {
+      return res.status(400).json({ error: 'unknown_frame' });
+    }
+    const category = db
+      .prepare(`SELECT * FROM frame_categories WHERE id = ? AND enabled = 1`)
+      .get(frame.category_id);
+    const voucher = db.prepare(`SELECT * FROM vouchers WHERE code = ?`).get(code);
+    const check = validateVoucherUsability(voucher, nowIso());
+    if (!check.ok) return res.status(400).json({ error: check.error });
+
+    const pricing = calculateOrderPricing({ category, extraPrints, voucher });
+    return res.json({
+      ok: true,
+      voucher: {
+        code: voucher.code,
+        discountType: voucher.discount_type,
+        discountValue: voucher.discount_value,
+      },
+      pricing,
+    });
+  });
+
+  // --- Ticket Validate ---
+  router.post('/tickets/validate', (req, res) => {
+    const { frameId, ticketCode } = req.body || {};
+    const code = typeof ticketCode === 'string' ? ticketCode.trim().toUpperCase() : '';
+    if (!code) return res.status(400).json({ error: 'ticket_code_required' });
+
+    const frame = frameId
+      ? db.prepare(`SELECT * FROM frames WHERE id = ? AND enabled = 1`).get(frameId)
+      : null;
+    const ticket = db.prepare(`SELECT * FROM tickets WHERE code = ?`).get(code);
+    const check = validateTicketUsability(ticket, frame?.category_id || null, nowIso());
+    if (!check.ok) return res.status(400).json({ error: check.error });
+
+    return res.json({
+      ok: true,
+      ticket: {
+        code: ticket.code,
+        categoryId: ticket.category_id,
+        extraPrints: ticket.extra_prints,
+      },
+    });
+  });
+
+  // --- Create Order (3-Way Paywall: PromptPay Inline QR / Voucher / Ticket) ---
+  router.post('/orders', orderLimiter, async (req, res) => {
+    const { frameId, extraPrints = 0, voucherCode, ticketCode } = req.body || {};
+
+    const frame = db.prepare(`SELECT * FROM frames WHERE id = ? AND enabled = 1`).get(frameId);
+    if (!frame || !isFrameAllowedForBooth(frame, req.booth.id)) {
+      return res.status(400).json({ error: 'unknown_frame' });
+    }
+    const category = db
+      .prepare(`SELECT * FROM frame_categories WHERE id = ? AND enabled = 1`)
+      .get(frame.category_id);
+    if (!category) return res.status(400).json({ error: 'unknown_category' });
+
+    const normVoucher =
+      typeof voucherCode === 'string' && voucherCode.trim() ? voucherCode.trim().toUpperCase() : null;
+    const normTicket =
+      typeof ticketCode === 'string' && ticketCode.trim() ? ticketCode.trim().toUpperCase() : null;
+    if (normVoucher && normTicket) {
+      return res.status(400).json({ error: 'cannot_combine_voucher_and_ticket' });
+    }
+
+    const orderId = crypto.randomUUID();
+    const createdAt = nowIso();
+
+    // Atomic transaction for validation + reservation/redemption + order creation
+    const createOrderTx = db.transaction(() => {
+      let voucher = null;
+      let ticket = null;
+
+      if (normVoucher) {
+        voucher = db.prepare(`SELECT * FROM vouchers WHERE code = ?`).get(normVoucher);
+        const check = validateVoucherUsability(voucher, createdAt);
+        if (!check.ok) throw Object.assign(new Error(check.error), { status: 400 });
+      }
+      if (normTicket) {
+        ticket = db.prepare(`SELECT * FROM tickets WHERE code = ?`).get(normTicket);
+        const check = validateTicketUsability(ticket, category.id, createdAt);
+        if (!check.ok) throw Object.assign(new Error(check.error), { status: 400 });
+      }
+
+      const pricing = calculateOrderPricing({ category, extraPrints, voucher, ticket });
+
+      // Atomically claim voucher usage (guarded against concurrent exhaustion)
+      if (voucher) {
+        const resV = db
+          .prepare(
+            `UPDATE vouchers
+             SET used_count = used_count + 1
+             WHERE id = ? AND enabled = 1 AND (max_uses IS NULL OR used_count < max_uses)`,
+          )
+          .run(voucher.id);
+        if (resV.changes === 0) throw Object.assign(new Error('voucher_exhausted'), { status: 409 });
+      }
+
+      // Atomically redeem ticket (guarded against double scan)
+      if (ticket) {
+        const resT = db
+          .prepare(
+            `UPDATE tickets
+             SET status = 'redeemed', redeemed_order_id = ?, redeemed_at = ?
+             WHERE id = ? AND status = 'unused'`,
+          )
+          .run(orderId, createdAt, ticket.id);
+        if (resT.changes === 0) throw Object.assign(new Error('ticket_already_redeemed'), { status: 409 });
+      }
+
+      const isInstantPaid = pricing.finalAmount === 0;
+      db.prepare(
+        `INSERT INTO orders
+           (id, booth_id, category_id, frame_id, base_amount, extra_prints, extra_print_amount,
+            discount_amount, amount, currency, payment_method, voucher_id, ticket_id,
+            payment_status, fulfillment_status, created_at, paid_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'thb', ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        orderId,
+        req.booth.id,
+        category.id,
+        frame.id,
+        pricing.baseAmount,
+        pricing.extraPrints,
+        pricing.extraPrintAmount,
+        pricing.discountAmount,
+        pricing.finalAmount,
+        pricing.paymentMethod,
+        voucher ? voucher.id : null,
+        ticket ? ticket.id : null,
+        isInstantPaid ? 'paid' : 'pending',
+        isInstantPaid ? 'ready' : 'waiting_payment',
+        createdAt,
+        isInstantPaid ? createdAt : null,
+      );
+
+      return { pricing, voucherId: voucher?.id || null, isInstantPaid };
+    });
+
+    const { pricing, voucherId, isInstantPaid } = createOrderTx();
+
+    if (isInstantPaid) {
+      return res.status(201).json({
+        orderId,
+        paymentMethod: pricing.paymentMethod,
+        paymentStatus: 'paid',
+        fulfillmentStatus: 'ready',
+        pricing,
+      });
+    }
+
+    // Create & confirm Stripe PromptPay PaymentIntent for inline QR display
+    try {
+      const pi = await stripe.paymentIntents.create(
+        {
+          amount: pricing.finalAmount,
+          currency: 'thb',
+          payment_method_types: ['promptpay'],
+          confirm: true,
+          payment_method_data: {
+            type: 'promptpay',
+            billing_details: {
+              email: defaultPromptPayEmail,
+            },
+          },
+          metadata: {
+            order_id: orderId,
+            booth_id: req.booth.id,
+            category_id: category.id,
+            frame_id: frame.id,
+          },
+        },
+        { idempotencyKey: `pb-order-${orderId}` },
+      );
+
+      db.prepare(`UPDATE orders SET payment_intent_id = ? WHERE id = ?`).run(pi.id, orderId);
+
+      const qr = pi.next_action?.promptpay_display_qr_code || {};
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+      return res.status(201).json({
+        orderId,
+        paymentMethod: 'promptpay',
+        paymentStatus: 'pending',
+        fulfillmentStatus: 'waiting_payment',
+        paymentIntentId: pi.id,
+        pricing,
+        qr: {
+          imageUrlPng: qr.image_url_png || null,
+          imageUrlSvg: qr.image_url_svg || null,
+          data: qr.data || null,
+          hostedInstructionsUrl: qr.hosted_instructions_url || null,
+        },
+        expiresAt,
+      });
+    } catch (error) {
+      // Roll back order to failed and release voucher usage if Stripe creation failed
+      db.transaction(() => {
+        db.prepare(
+          `UPDATE orders SET payment_status = 'failed', fulfillment_status = 'not_started', error = ? WHERE id = ?`,
+        ).run(String(error.message || 'stripe_error').slice(0, 500), orderId);
+        if (voucherId) {
+          db.prepare(`UPDATE vouchers SET used_count = MAX(0, used_count - 1) WHERE id = ?`).run(voucherId);
+        }
+      })();
+      console.error('Stripe PaymentIntent creation failed:', { orderId, error: error.message });
+      return res.status(502).json({ error: 'payment_setup_failed' });
+    }
+  });
+
+  // --- Get Order Status ---
+  router.get('/orders/:orderId', (req, res) => {
+    const order = db
+      .prepare(
+        `SELECT o.id, o.booth_id, o.category_id, o.frame_id, o.base_amount, o.extra_prints,
+           o.extra_print_amount, o.discount_amount, o.amount, o.currency, o.payment_method,
+           o.payment_status, o.fulfillment_status, o.created_at, o.paid_at, o.started_at,
+           o.completed_at, o.error, s.id AS session_id, s.download_token
+         FROM orders o
+         LEFT JOIN sessions s ON s.order_id = o.id
+         WHERE o.id = ? AND o.booth_id = ?`,
+      )
+      .get(req.params.orderId, req.booth.id);
+
+    if (!order) return res.status(404).json({ error: 'order_not_found' });
+    return res.json({
+      ...order,
+      download_url: order.download_token ? `${publicBaseUrl}/d/${order.download_token}` : null,
+    });
+  });
+
+  // --- Cancel Pending Order ---
+  router.delete('/orders/:orderId', async (req, res) => {
+    const order = db
+      .prepare(`SELECT * FROM orders WHERE id = ? AND booth_id = ?`)
+      .get(req.params.orderId, req.booth.id);
+    if (!order) return res.status(404).json({ error: 'order_not_found' });
+    if (order.payment_status === 'paid') return res.status(409).json({ error: 'order_already_paid' });
+    if (order.payment_status !== 'pending') return res.status(409).json({ error: 'order_not_pending' });
+
+    const releaseOrder = () => {
+      db.transaction(() => {
+        const info = db
+          .prepare(
+            `UPDATE orders SET payment_status = 'expired', fulfillment_status = 'not_started'
+             WHERE id = ? AND payment_status = 'pending'`,
+          )
+          .run(order.id);
+        if (info.changes > 0 && order.voucher_id) {
+          db.prepare(`UPDATE vouchers SET used_count = MAX(0, used_count - 1) WHERE id = ?`).run(
+            order.voucher_id,
+          );
+        }
+      })();
+    };
+
+    if (!order.payment_intent_id) {
+      releaseOrder();
+      return res.json({ ok: true, payment_status: 'expired' });
+    }
+
+    try {
+      await stripe.paymentIntents.cancel(order.payment_intent_id);
+      releaseOrder();
+      return res.json({ ok: true, payment_status: 'expired' });
+    } catch {
+      try {
+        const pi = await stripe.paymentIntents.retrieve(order.payment_intent_id);
+        if (pi.status === 'succeeded') {
+          return res.status(409).json({ error: 'order_already_paid' });
+        }
+        if (pi.status === 'canceled') {
+          releaseOrder();
+          return res.json({ ok: true, payment_status: 'expired' });
+        }
+      } catch {
+        // Fall through to 502 if Stripe cannot confirm state
+      }
+      return res.status(502).json({ error: 'could_not_cancel_payment' });
+    }
+  });
+
+  // --- Strict Fulfillment Status Update ---
+  router.post('/orders/:orderId/status', (req, res) => {
+    const { status, error } = req.body || {};
+    if (!['capturing', 'completed', 'failed'].includes(status)) {
+      return res.status(400).json({ error: 'invalid_status' });
+    }
+
+    const order = db
+      .prepare(`SELECT id, payment_status, fulfillment_status FROM orders WHERE id = ? AND booth_id = ?`)
+      .get(req.params.orderId, req.booth.id);
+    if (!order) return res.status(404).json({ error: 'order_not_found' });
+    if (order.payment_status !== 'paid') return res.status(409).json({ error: 'order_not_paid' });
+    if (order.fulfillment_status === 'completed') {
+      return res.json({ ok: true, unchanged: true, fulfillment_status: 'completed' });
+    }
+
+    const allowedFrom =
+      status === 'capturing'
+        ? ['ready', 'capturing']
+        : status === 'completed'
+          ? ['ready', 'capturing']
+          : ['ready', 'capturing', 'failed'];
+
+    const placeholders = allowedFrom.map(() => '?').join(',');
+    const errText = error ? String(error).slice(0, 500) : null;
+    const timestamp = nowIso();
+
+    const info = db
+      .prepare(
+        `UPDATE orders
+         SET fulfillment_status = ?,
+             started_at = CASE WHEN ? = 'capturing' AND started_at IS NULL THEN ? ELSE started_at END,
+             completed_at = CASE WHEN ? = 'completed' THEN COALESCE(completed_at, ?) ELSE completed_at END,
+             error = CASE WHEN ? = 'failed' THEN ? ELSE error END
+         WHERE id = ? AND fulfillment_status IN (${placeholders})`,
+      )
+      .run(status, status, timestamp, status, timestamp, status, errText, order.id, ...allowedFrom);
+
+    if (info.changes === 0) {
+      return res.status(409).json({ error: 'invalid_state_transition', current: order.fulfillment_status });
+    }
+    return res.json({ ok: true, fulfillment_status: status });
+  });
+
+  // --- Upload Session Media & Complete Order ---
+  router.post('/sessions', express.json({ limit: '40mb' }), async (req, res) => {
+    const {
+      orderId,
+      compositeDataUrl,
+      gifDataUrl = null,
+      photoDataUrls = [],
+      printStatus = 'skipped',
+      filterUsed = 'normal',
+    } = req.body || {};
+
+    if (!orderId || !compositeDataUrl) {
+      return res.status(400).json({ error: 'order_and_composite_required' });
+    }
+    if (!['printed', 'skipped', 'failed'].includes(printStatus)) {
+      return res.status(400).json({ error: 'invalid_print_status' });
+    }
+
+    const order = db.prepare(`SELECT * FROM orders WHERE id = ? AND booth_id = ?`).get(orderId, req.booth.id);
+    if (!order) return res.status(404).json({ error: 'order_not_found' });
+    if (order.payment_status !== 'paid') return res.status(409).json({ error: 'order_not_paid' });
+
+    // Idempotent retry: if session already exists for this order, return it
+    const existingSession = db.prepare(`SELECT * FROM sessions WHERE order_id = ?`).get(order.id);
+    if (existingSession) {
+      const downloadUrl = `${publicBaseUrl}/d/${existingSession.download_token}`;
+      const qrDataUrl = await QRCode.toDataURL(downloadUrl, { width: 320, margin: 1 });
+      return res.json({
+        sessionId: existingSession.id,
+        downloadToken: existingSession.download_token,
+        downloadUrl,
+        qrDataUrl,
+        idempotent: true,
+      });
+    }
+
+    const sessionId = crypto.randomUUID();
+    const downloadToken = crypto.randomBytes(16).toString('base64url');
+
+    const composite = mediaStore.saveImage('sessions', compositeDataUrl, {
+      prefix: `${sessionId}-composite`,
+      maxBytes: 15 * 1024 * 1024,
+    });
+
+    let gifKey = '';
+    if (gifDataUrl) {
+      const gif = mediaStore.saveImage('sessions', gifDataUrl, {
+        prefix: `${sessionId}-gif`,
+        maxBytes: 15 * 1024 * 1024,
+      });
+      gifKey = gif.key;
+    }
+
+    const photoKeys = [];
+    if (Array.isArray(photoDataUrls)) {
+      for (let i = 0; i < Math.min(photoDataUrls.length, 12); i += 1) {
+        if (typeof photoDataUrls[i] === 'string' && photoDataUrls[i].startsWith('data:image/')) {
+          const saved = mediaStore.saveImage('sessions', photoDataUrls[i], {
+            prefix: `${sessionId}-shot-${i}`,
+            maxBytes: 10 * 1024 * 1024,
+          });
+          photoKeys.push(saved.key);
+        }
+      }
+    }
+
+    const globalCfg = getGlobalBoothConfig(db);
+    const effective = mergeBoothConfig(globalCfg, parseJsonSafe(req.booth.config_json, {}));
+    const retentionDays = Math.max(1, Math.min(365, Number(effective.download?.retentionDays || 30)));
+    const completedAt = nowIso();
+    const expiresAt = new Date(Date.now() + retentionDays * 86_400_000).toISOString();
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO sessions
+           (id, order_id, booth_id, frame_id, download_token, composite_path, gif_path, photos_json,
+            print_copies, print_status, filter_used, created_at, completed_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        sessionId,
+        order.id,
+        req.booth.id,
+        order.frame_id || null,
+        downloadToken,
+        composite.key,
+        gifKey,
+        JSON.stringify(photoKeys),
+        1 + (order.extra_prints || 0),
+        printStatus,
+        String(filterUsed || 'normal').slice(0, 40),
+        completedAt,
+        completedAt,
+        expiresAt,
+      );
+
+      db.prepare(
+        `UPDATE orders
+         SET fulfillment_status = 'completed',
+             completed_at = COALESCE(completed_at, ?),
+             error = NULL
+         WHERE id = ? AND fulfillment_status != 'completed'`,
+      ).run(completedAt, order.id);
+    })();
+
+    const downloadUrl = `${publicBaseUrl}/d/${downloadToken}`;
+    const qrDataUrl = await QRCode.toDataURL(downloadUrl, { width: 320, margin: 1 });
+
+    return res.status(201).json({
+      sessionId,
+      downloadToken,
+      downloadUrl,
+      qrDataUrl,
+      expiresAt,
+    });
+  });
+
+  // --- Send Download Email from Kiosk ---
+  router.post('/sessions/:sessionId/email', async (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    if (!EMAIL_RE.test(email) || email.length > 254) {
+      return res.status(400).json({ error: 'invalid_email' });
+    }
+    const session = db
+      .prepare(`SELECT * FROM sessions WHERE id = ? AND booth_id = ?`)
+      .get(req.params.sessionId, req.booth.id);
+    if (!session) return res.status(404).json({ error: 'session_not_found' });
+
+    const effective = mergeBoothConfig(getGlobalBoothConfig(db), parseJsonSafe(req.booth.config_json, {}));
+    const downloadUrl = `${publicBaseUrl}/d/${session.download_token}`;
+
+    try {
+      await mailer.sendDownloadEmail({
+        to: email,
+        brandName: effective.branding.brandName,
+        downloadUrl,
+        primaryColor: effective.branding.primaryColor,
+        footerText: effective.download.footerText,
+      });
+      db.prepare(
+        `INSERT INTO email_deliveries (id, session_id, recipient_email, status, sent_at) VALUES (?, ?, ?, 'sent', ?)`,
+      ).run(crypto.randomUUID(), session.id, email, nowIso());
+      return res.json({ ok: true });
+    } catch (error) {
+      db.prepare(
+        `INSERT INTO email_deliveries (id, session_id, recipient_email, status, error, sent_at) VALUES (?, ?, ?, 'failed', ?, ?)`,
+      ).run(crypto.randomUUID(), session.id, email, String(error.message).slice(0, 400), nowIso());
+      const status = error.status || 502;
+      return res
+        .status(status)
+        .json({ error: error.status === 503 ? 'email_not_configured' : 'email_send_failed' });
+    }
+  });
+
+  return router;
+}

@@ -1,0 +1,114 @@
+export const DEFAULT_BOOTH_CONFIG = {
+  branding: {
+    brandName: 'Photo Booth Studio',
+    logoUrl: '',
+    backgroundUrl: '',
+    backgroundColor: '#0f172a',
+    primaryColor: '#0ea5e9',
+    secondaryColor: '#f43f5e',
+    textColor: '#f8fafc',
+  },
+  welcome: {
+    title: 'แตะเพื่อเริ่มถ่ายรูป',
+    subtitle: 'ชำระเงินง่ายผ่าน PromptPay, คูปอง หรือบัตรคิว',
+    startButtonText: 'เริ่มถ่ายรูป',
+    startButtonColor: '#0ea5e9',
+    startButtonPosition: 'bottom', // 'bottom' | 'center' | 'left' | 'right'
+  },
+  promoPopup: {
+    enabled: false,
+    title: 'โปรโมชันพิเศษวันนี้',
+    body: 'ใช้โค้ดส่วนลดหรือเพิ่มใบปริ้นได้ทันทีบนหน้าจอ',
+    imageUrl: '',
+    ctaText: 'รับทราบ',
+  },
+  tutorial: {
+    enabled: true,
+    steps: [
+      { title: 'เลือกกรอบรูป', description: 'เลือกหมวดหมู่ กรอบที่ชอบ และจำนวนใบปริ้น' },
+      { title: 'ชำระเงิน', description: 'สแกน PromptPay QR, ใส่โค้ดคูปอง หรือสแกนบัตรจากแคชเชียร์' },
+      { title: 'ถ่าย & ตกแต่ง', description: 'ถ่ายรูปตามจังหวะ ถ่ายซ่อมรายรูปได้ เลือกฟิลเตอร์ แล้วรับรูปพร้อม QR ดาวน์โหลด' },
+    ],
+  },
+  studio: {
+    countdownSeconds: 3,
+    retakeEnabled: true,
+    filtersEnabled: true,
+    gifEnabled: true,
+    cameraMode: 'webrtc', // 'webrtc' | 'dslr' | 'hybrid'
+    multiCameraMode: 'manual', // 'single' | 'manual' | 'auto'
+    idleResetSeconds: 90,
+  },
+  printer: {
+    enabled: true,
+    paperProfile: '4x6', // '2x6' | '4x6'
+    printerName: '',
+  },
+  download: {
+    footerText: 'ขอบคุณที่ใช้บริการ Photo Booth Studio',
+    emailEnabled: true,
+    retentionDays: 30,
+  },
+};
+
+export const FRAME_PRESETS = {
+  '2x6-4cut': {
+    label: '2x6 Strip (4 ช่อง)',
+    canvasWidth: 600,
+    canvasHeight: 1800,
+    slots: [
+      { x: 40, y: 60, width: 520, height: 370, rotation: 0 },
+      { x: 40, y: 455, width: 520, height: 370, rotation: 0 },
+      { x: 40, y: 850, width: 520, height: 370, rotation: 0 },
+      { x: 40, y: 1245, width: 520, height: 370, rotation: 0 },
+    ],
+  },
+  '4x6-4grid': {
+    label: '4x6 Grid (4 ช่อง 2x2)',
+    canvasWidth: 1200,
+    canvasHeight: 1800,
+    slots: [
+      { x: 60, y: 120, width: 520, height: 700, rotation: 0 },
+      { x: 620, y: 120, width: 520, height: 700, rotation: 0 },
+      { x: 60, y: 860, width: 520, height: 700, rotation: 0 },
+      { x: 620, y: 860, width: 520, height: 700, rotation: 0 },
+    ],
+  },
+  '4x6-2grid': {
+    label: '4x6 Double (2 ช่องใหญ่)',
+    canvasWidth: 1200,
+    canvasHeight: 1800,
+    slots: [
+      { x: 75, y: 110, width: 1050, height: 740, rotation: 0 },
+      { x: 75, y: 890, width: 1050, height: 740, rotation: 0 },
+    ],
+  },
+  '4x6-single': {
+    label: '4x6 Portrait (1 ช่องเต็ม)',
+    canvasWidth: 1200,
+    canvasHeight: 1800,
+    slots: [{ x: 75, y: 120, width: 1050, height: 1460, rotation: 0 }],
+  },
+};
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function deepMerge(base, override) {
+  if (!isPlainObject(override)) return structuredClone(base);
+  const out = structuredClone(base);
+  for (const [key, val] of Object.entries(override)) {
+    if (val === undefined) continue;
+    if (isPlainObject(out[key]) && isPlainObject(val)) {
+      out[key] = deepMerge(out[key], val);
+    } else {
+      out[key] = structuredClone(val);
+    }
+  }
+  return out;
+}
+
+export function mergeBoothConfig(globalConfig, boothOverride) {
+  return deepMerge(deepMerge(DEFAULT_BOOTH_CONFIG, globalConfig || {}), boothOverride || {});
+}

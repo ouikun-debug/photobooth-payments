@@ -1,0 +1,8 @@
+node_modules/
+src/bridge/node_modules/
+dist/
+data/
+certs/
+package-lock.json
+src/bridge/package-lock.json
+*.md

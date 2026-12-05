@@ -1,0 +1,290 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import {
+  calculateOrderPricing,
+  validateTicketUsability,
+  validateVoucherUsability,
+} from '../src/server/pricing.mjs';
+import { assertSafeCentralUrl, createCentralClient } from '../src/bridge/central-client.mjs';
+import { createDslrAdapter } from '../src/bridge/camera-dslr.mjs';
+import { openDatabase } from '../src/server/db.mjs';
+import { createMediaStore } from '../src/server/storage.mjs';
+import { createApp } from '../src/server/app.mjs';
+
+test('calculateOrderPricing computes base, extra prints, fixed/percent/free vouchers, and tickets', () => {
+  const category = {
+    enabled: 1,
+    price_satang: 10000, // 100 THB
+    extra_print_enabled: 1,
+    extra_print_price_satang: 5000, // 50 THB
+    max_extra_prints: 5,
+  };
+
+  // Standard + 2 extra prints
+  const standard = calculateOrderPricing({ category, extraPrints: 2 });
+  assert.equal(standard.subtotal, 20000);
+  assert.equal(standard.finalAmount, 20000);
+  assert.equal(standard.paymentMethod, 'promptpay');
+
+  // 20% voucher
+  const pct = calculateOrderPricing({
+    category,
+    extraPrints: 0,
+    voucher: { discount_type: 'percent', discount_value: 20 },
+  });
+  assert.equal(pct.discountAmount, 2000);
+  assert.equal(pct.finalAmount, 8000);
+  assert.equal(pct.paymentMethod, 'promptpay');
+
+  // Fixed voucher making amount below 10 THB PromptPay minimum throws
+  assert.throws(
+    () =>
+      calculateOrderPricing({
+        category,
+        extraPrints: 0,
+        voucher: { discount_type: 'fixed', discount_value: 9500 },
+      }),
+    /below_minimum_promptpay_amount/,
+  );
+
+  // 100% free voucher
+  const free = calculateOrderPricing({
+    category,
+    extraPrints: 1,
+    voucher: { discount_type: 'free', discount_value: 100 },
+  });
+  assert.equal(free.finalAmount, 0);
+  assert.equal(free.paymentMethod, 'voucher_free');
+
+  // Cashier ticket
+  const ticket = calculateOrderPricing({
+    category,
+    extraPrints: 0,
+    ticket: { extra_prints: 2 },
+  });
+  assert.equal(ticket.finalAmount, 0);
+  assert.equal(ticket.extraPrints, 2);
+  assert.equal(ticket.paymentMethod, 'ticket');
+});
+
+test('voucher and ticket usability guards reject expired, disabled, or mismatched codes', () => {
+  const now = '2026-12-06T10:00:00.000Z';
+  assert.equal(
+    validateVoucherUsability({ enabled: 1, max_uses: 1, used_count: 1 }, now).error,
+    'voucher_exhausted',
+  );
+  assert.equal(
+    validateVoucherUsability({ enabled: 1, valid_until: '2026-12-05T00:00:00.000Z', used_count: 0 }, now)
+      .error,
+    'voucher_expired',
+  );
+  assert.equal(validateTicketUsability({ status: 'redeemed' }, 'cat-1', now).error, 'ticket_redeemed');
+  assert.equal(
+    validateTicketUsability({ status: 'unused', category_id: 'cat-2' }, 'cat-1', now).error,
+    'ticket_category_mismatch',
+  );
+});
+
+test('bridge assertSafeCentralUrl enforces https for non-loopback hosts', () => {
+  assert.equal(assertSafeCentralUrl('https://booth.example.com/'), 'https://booth.example.com');
+  assert.equal(assertSafeCentralUrl('http://127.0.0.1:8080/'), 'http://127.0.0.1:8080');
+  assert.throws(() => assertSafeCentralUrl('http://booth.example.com'), /must use https/);
+});
+
+test('bridge central client persists queue items to disk', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-bridge-test-'));
+  try {
+    const client = createCentralClient({
+      centralUrl: 'http://127.0.0.1:9999',
+      boothId: 'booth-01',
+      boothToken: 'secret',
+      queueDir: tmpDir,
+    });
+    assert.equal(client.queuedCount(), 0);
+    client.enqueue({ apiPath: '/api/booths/booth-01/sessions', body: { orderId: 'o1' } });
+    assert.equal(client.queuedCount(), 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DSLR adapter enforces loopback-only API endpoints', () => {
+  assert.doesNotThrow(() => createDslrAdapter({ dslrApiUrl: 'http://127.0.0.1:5513' }));
+  assert.doesNotThrow(() => createDslrAdapter({ dslrApiUrl: 'http://localhost:5513' }));
+  assert.throws(
+    () => createDslrAdapter({ dslrApiUrl: 'http://192.168.1.50:5513' }),
+    /must point to loopback/,
+  );
+  assert.throws(
+    () => createDslrAdapter({ dslrApiUrl: 'https://camera.evil.example' }),
+    /must point to loopback/,
+  );
+});
+
+test('live Booth Bridge process enforces DNS-rebinding Host guard, caches assets, and completes a session', async (t) => {
+  const TINY_PNG =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const adminToken = 'bridge-integration-admin-secret-token-32chars-xyz';
+  const tmpMediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-int-media-'));
+  const tmpBridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-int-bridge-'));
+
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(tmpMediaDir);
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://booth.example.com',
+      webhookSecret: 'whsec_int',
+      adminToken,
+      enableRateLimit: false,
+      secureCookie: false,
+    },
+  });
+
+  const centralServer = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const centralUrl = `http://127.0.0.1:${centralServer.address().port}`;
+
+  // Seed booth, category, frame (with PNG overlay), and free voucher
+  const adminHeaders = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+  const { deviceToken } = await (
+    await fetch(`${centralUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-int', name: 'Integration Booth' }),
+    })
+  ).json();
+  await fetch(`${centralUrl}/api/admin/categories`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ id: 'cat-int', name: '4-Cut', priceSatang: 10000 }),
+  });
+  await fetch(`${centralUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      id: 'frm-int',
+      categoryId: 'cat-int',
+      name: 'Test Frame',
+      overlayDataUrl: TINY_PNG,
+      slots: [{ x: 20, y: 20, width: 200, height: 200 }],
+    }),
+  });
+  await fetch(`${centralUrl}/api/admin/vouchers`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ code: 'INTFREE', discountType: 'free', discountValue: 100 }),
+  });
+
+  // Spawn real Booth Bridge child process on ephemeral port
+  const bridgeProc = spawn(process.execPath, ['src/bridge/index.mjs'], {
+    env: {
+      ...process.env,
+      CENTRAL_API_URL: centralUrl,
+      BOOTH_ID: 'booth-int',
+      BOOTH_TOKEN: deviceToken,
+      LOCAL_PORT: '0',
+      BRIDGE_DATA_DIR: tmpBridgeDir,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  t.after(async () => {
+    bridgeProc.kill('SIGTERM');
+    await new Promise((resolve) => bridgeProc.once('exit', resolve));
+    app.closeRateLimiters();
+    await new Promise((resolve) => centralServer.close(resolve));
+    db.close();
+    fs.rmSync(tmpMediaDir, { recursive: true, force: true });
+    fs.rmSync(tmpBridgeDir, { recursive: true, force: true });
+  });
+
+  // Wait for bridge_started JSON event on stdout
+  const bridgeUrl = await new Promise((resolve, reject) => {
+    let buf = '';
+    const timer = setTimeout(() => reject(new Error('bridge_start_timeout')), 8000);
+    bridgeProc.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (const line of buf.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed.event === 'bridge_started' && parsed.url) {
+            clearTimeout(timer);
+            resolve(parsed.url);
+          }
+        } catch {
+          // ignore non-json lines
+        }
+      }
+    });
+    bridgeProc.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`bridge_exited_${code}`));
+    });
+  });
+
+  const bridgePort = Number(new URL(bridgeUrl).port);
+
+  // 1. DNS-rebinding Host header guard rejects non-loopback Host
+  const evilStatus = await new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port: bridgePort, path: '/api/readiness', headers: { Host: 'evil.attacker.com' } },
+      (res) => resolve(res.statusCode),
+    );
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(evilStatus, 403);
+
+  // 2. Bootstrap fetches config & caches overlay locally
+  const bootRes = await fetch(`${bridgeUrl}/api/bootstrap`);
+  assert.equal(bootRes.status, 200);
+  const boot = await bootRes.json();
+  assert.equal(boot.frames.length, 1);
+  assert.match(boot.frames[0].overlayUrl, /^\/cached-assets\/frames\//);
+
+  const cachedAssetRes = await fetch(`${bridgeUrl}${boot.frames[0].overlayUrl}`);
+  assert.equal(cachedAssetRes.status, 200);
+
+  // 3. Readiness is green after bootstrap/heartbeat
+  const readyRes = await fetch(`${bridgeUrl}/api/readiness`);
+  const ready = await readyRes.json();
+  assert.equal(ready.ready, true);
+  assert.equal(ready.centralReachable, true);
+
+  // 4. Create free voucher order & upload session through Bridge
+  const ordRes = await fetch(`${bridgeUrl}/api/orders`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: 'frm-int', voucherCode: 'INTFREE' }),
+  });
+  assert.equal(ordRes.status, 201);
+  const ord = await ordRes.json();
+  assert.equal(ord.paymentStatus, 'paid');
+
+  const sessRes = await fetch(`${bridgeUrl}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      orderId: ord.orderId,
+      compositeDataUrl: TINY_PNG,
+      photoDataUrls: [TINY_PNG],
+      printStatus: 'skipped',
+    }),
+  });
+  assert.equal(sessRes.status, 201);
+  const sess = await sessRes.json();
+  assert.ok(sess.downloadToken);
+  assert.match(sess.qrDataUrl, /^data:image\/png;base64,/);
+});

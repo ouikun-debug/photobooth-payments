@@ -1,0 +1,235 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { DEFAULT_BOOTH_CONFIG } from './defaults.mjs';
+
+export const nowIso = () => new Date().toISOString();
+
+function hasColumn(db, table, column) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+  return cols.some((c) => c.name === column);
+}
+
+function tableExists(db, table) {
+  return Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table));
+}
+
+export function openDatabase(databasePath = './data/photobooth.sqlite') {
+  if (databasePath !== ':memory:') {
+    fs.mkdirSync(path.dirname(path.resolve(databasePath)), { recursive: true });
+  }
+  const db = new Database(databasePath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
+  db.pragma('synchronous = NORMAL');
+
+  migrateDatabase(db);
+  return db;
+}
+
+export function migrateDatabase(db) {
+  const currentVersion = db.pragma('user_version', { simple: true });
+  if (currentVersion >= 1) return;
+
+  const runMigrationV1 = db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS booths (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        status_json TEXT NOT NULL DEFAULT '{}',
+        last_seen_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS global_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS frame_categories (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        price_satang INTEGER NOT NULL CHECK(price_satang >= 0),
+        extra_print_enabled INTEGER NOT NULL DEFAULT 1,
+        extra_print_price_satang INTEGER NOT NULL DEFAULT 5000 CHECK(extra_print_price_satang >= 0),
+        max_extra_prints INTEGER NOT NULL DEFAULT 5 CHECK(max_extra_prints >= 0 AND max_extra_prints <= 20),
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS frames (
+        id TEXT PRIMARY KEY,
+        category_id TEXT NOT NULL REFERENCES frame_categories(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        overlay_path TEXT NOT NULL DEFAULT '',
+        thumbnail_path TEXT NOT NULL DEFAULT '',
+        canvas_width INTEGER NOT NULL DEFAULT 600 CHECK(canvas_width >= 200 AND canvas_width <= 6000),
+        canvas_height INTEGER NOT NULL DEFAULT 1800 CHECK(canvas_height >= 200 AND canvas_height <= 6000),
+        slots_json TEXT NOT NULL DEFAULT '[]',
+        booth_ids_json TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS vouchers (
+        id TEXT PRIMARY KEY,
+        code TEXT NOT NULL UNIQUE,
+        discount_type TEXT NOT NULL CHECK(discount_type IN ('free', 'fixed', 'percent')),
+        discount_value INTEGER NOT NULL DEFAULT 0 CHECK(discount_value >= 0),
+        max_uses INTEGER CHECK(max_uses IS NULL OR max_uses >= 1),
+        used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count >= 0),
+        valid_from TEXT,
+        valid_until TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tickets (
+        id TEXT PRIMARY KEY,
+        code TEXT NOT NULL UNIQUE,
+        category_id TEXT REFERENCES frame_categories(id) ON DELETE SET NULL,
+        extra_prints INTEGER NOT NULL DEFAULT 0 CHECK(extra_prints >= 0),
+        note TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'unused' CHECK(status IN ('unused', 'redeemed', 'revoked')),
+        redeemed_order_id TEXT,
+        redeemed_at TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS orders (
+        id TEXT PRIMARY KEY,
+        booth_id TEXT NOT NULL REFERENCES booths(id),
+        category_id TEXT REFERENCES frame_categories(id),
+        frame_id TEXT REFERENCES frames(id),
+        offer_id TEXT,
+        base_amount INTEGER NOT NULL DEFAULT 0,
+        extra_prints INTEGER NOT NULL DEFAULT 0,
+        extra_print_amount INTEGER NOT NULL DEFAULT 0,
+        discount_amount INTEGER NOT NULL DEFAULT 0,
+        amount INTEGER NOT NULL CHECK(amount >= 0),
+        currency TEXT NOT NULL DEFAULT 'thb',
+        payment_method TEXT NOT NULL DEFAULT 'promptpay' CHECK(payment_method IN ('promptpay', 'voucher_free', 'ticket')),
+        voucher_id TEXT REFERENCES vouchers(id),
+        ticket_id TEXT REFERENCES tickets(id),
+        checkout_session_id TEXT UNIQUE,
+        payment_intent_id TEXT UNIQUE,
+        payment_status TEXT NOT NULL DEFAULT 'pending' CHECK(payment_status IN ('pending', 'paid', 'failed', 'expired', 'refunded', 'paid_after_cancel')),
+        fulfillment_status TEXT NOT NULL DEFAULT 'waiting_payment' CHECK(fulfillment_status IN ('waiting_payment', 'ready', 'capturing', 'completed', 'failed', 'not_started')),
+        created_at TEXT NOT NULL,
+        paid_at TEXT,
+        started_at TEXT,
+        completed_at TEXT,
+        error TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL UNIQUE REFERENCES orders(id),
+        booth_id TEXT NOT NULL REFERENCES booths(id),
+        frame_id TEXT REFERENCES frames(id),
+        download_token TEXT NOT NULL UNIQUE,
+        composite_path TEXT NOT NULL,
+        gif_path TEXT NOT NULL DEFAULT '',
+        photos_json TEXT NOT NULL DEFAULT '[]',
+        print_copies INTEGER NOT NULL DEFAULT 1,
+        print_status TEXT NOT NULL DEFAULT 'skipped' CHECK(print_status IN ('printed', 'skipped', 'failed')),
+        filter_used TEXT NOT NULL DEFAULT 'normal',
+        created_at TEXT NOT NULL,
+        completed_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS email_deliveries (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        recipient_email TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('sent', 'failed')),
+        error TEXT,
+        sent_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stripe_events (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        outcome TEXT NOT NULL DEFAULT 'processed',
+        received_at TEXT NOT NULL
+      );
+    `);
+
+    // Upgrade legacy v0 tables if migrating an existing SQLite DB
+    if (tableExists(db, 'booths')) {
+      if (!hasColumn(db, 'booths', 'config_json')) {
+        db.exec(`ALTER TABLE booths ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'`);
+      }
+      if (!hasColumn(db, 'booths', 'status_json')) {
+        db.exec(`ALTER TABLE booths ADD COLUMN status_json TEXT NOT NULL DEFAULT '{}'`);
+      }
+    }
+    if (tableExists(db, 'stripe_events') && !hasColumn(db, 'stripe_events', 'outcome')) {
+      db.exec(`ALTER TABLE stripe_events ADD COLUMN outcome TEXT NOT NULL DEFAULT 'processed'`);
+    }
+    if (tableExists(db, 'orders')) {
+      const legacyCols = [
+        ['category_id', 'TEXT'],
+        ['frame_id', 'TEXT'],
+        ['base_amount', 'INTEGER NOT NULL DEFAULT 0'],
+        ['extra_prints', 'INTEGER NOT NULL DEFAULT 0'],
+        ['extra_print_amount', 'INTEGER NOT NULL DEFAULT 0'],
+        ['discount_amount', 'INTEGER NOT NULL DEFAULT 0'],
+        ['payment_method', `TEXT NOT NULL DEFAULT 'promptpay'`],
+        ['voucher_id', 'TEXT'],
+        ['ticket_id', 'TEXT'],
+      ];
+      for (const [col, def] of legacyCols) {
+        if (!hasColumn(db, 'orders', col)) {
+          db.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def}`);
+        }
+      }
+    }
+
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS orders_booth_created ON orders(booth_id, created_at);
+      CREATE INDEX IF NOT EXISTS orders_paid_at ON orders(paid_at);
+      CREATE INDEX IF NOT EXISTS orders_pending_created ON orders(created_at) WHERE payment_status = 'pending';
+      CREATE INDEX IF NOT EXISTS orders_ready_by_booth ON orders(booth_id, paid_at) WHERE payment_status = 'paid' AND fulfillment_status = 'ready';
+      CREATE INDEX IF NOT EXISTS frames_category_sort ON frames(category_id, sort_order);
+      CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions(expires_at);
+    `);
+
+    db.prepare(`INSERT OR IGNORE INTO global_settings (key, value_json, updated_at) VALUES (?, ?, ?)`).run(
+      'booth_config',
+      JSON.stringify(DEFAULT_BOOTH_CONFIG),
+      nowIso(),
+    );
+
+    db.pragma('user_version = 1');
+  });
+
+  runMigrationV1();
+}
+
+export function getGlobalBoothConfig(db) {
+  const row = db.prepare(`SELECT value_json FROM global_settings WHERE key = 'booth_config'`).get();
+  if (!row) return structuredClone(DEFAULT_BOOTH_CONFIG);
+  try {
+    return JSON.parse(row.value_json);
+  } catch {
+    return structuredClone(DEFAULT_BOOTH_CONFIG);
+  }
+}
+
+export function saveGlobalBoothConfig(db, config) {
+  db.prepare(
+    `INSERT INTO global_settings (key, value_json, updated_at) VALUES ('booth_config', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+  ).run(JSON.stringify(config), nowIso());
+}

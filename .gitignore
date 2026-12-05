@@ -3,8 +3,12 @@
 !.env.example
 !.env.agent.example
 node_modules/
+src/bridge/node_modules/
 data/
 logs/
+certs/
+*.pem
+*.key
 *.db
 *.sqlite*
 dist/
