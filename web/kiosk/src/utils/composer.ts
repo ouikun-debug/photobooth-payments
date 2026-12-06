@@ -1,3 +1,4 @@
+import { getSlotPhotoIndex } from '../../../shared/format';
 import type { FrameItem } from '../../../shared/types';
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -55,11 +56,18 @@ export async function renderCompositeDataUrl({
   ctx.fillStyle = backgroundColor;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
+  const imageCache = new Map<string, HTMLImageElement>();
+
   for (let i = 0; i < frame.slots.length; i += 1) {
     const slot = frame.slots[i];
-    const photoSrc = photos[i];
+    const photoIdx = getSlotPhotoIndex(slot, i);
+    const photoSrc = photos[photoIdx];
     if (!photoSrc) continue;
-    const img = await loadImage(photoSrc);
+    let img = imageCache.get(photoSrc);
+    if (!img) {
+      img = await loadImage(photoSrc);
+      imageCache.set(photoSrc, img);
+    }
 
     ctx.save();
     if (slot.rotation) {

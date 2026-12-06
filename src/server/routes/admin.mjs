@@ -32,7 +32,7 @@ function csvCell(val) {
 }
 
 function validateSlots(slots) {
-  if (!Array.isArray(slots) || slots.length < 1 || slots.length > 12) {
+  if (!Array.isArray(slots) || slots.length < 1 || slots.length > 16) {
     throw Object.assign(new Error('invalid_frame_slots'), { status: 400 });
   }
   return slots.map((s) => {
@@ -51,13 +51,21 @@ function validateSlots(slots) {
     ) {
       throw Object.assign(new Error('invalid_frame_slot_dimensions'), { status: 400 });
     }
-    return {
+    const out = {
       x: Math.round(x),
       y: Math.round(y),
       width: Math.round(width),
       height: Math.round(height),
       rotation: Number.isFinite(rotation) ? rotation : 0,
     };
+    if (s?.photoIndex !== undefined && s?.photoIndex !== null && s?.photoIndex !== '') {
+      const photoIndex = Number(s.photoIndex);
+      if (!Number.isInteger(photoIndex) || photoIndex < 0 || photoIndex > 15) {
+        throw Object.assign(new Error('invalid_frame_slot_photo_index'), { status: 400 });
+      }
+      out.photoIndex = photoIndex;
+    }
+    return out;
   });
 }
 

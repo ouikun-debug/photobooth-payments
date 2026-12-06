@@ -56,6 +56,34 @@ export const DEFAULT_BOOTH_CONFIG = {
 };
 
 export const FRAME_PRESETS = {
+  '4x6-dnp-2x6-3cut': {
+    label: '4x6 DNP ตัดกลาง 2x6 (3 รูป × 2 แถบ)',
+    canvasWidth: 1200,
+    canvasHeight: 1800,
+    slots: [
+      { x: 20, y: 615, width: 560, height: 340, rotation: 0, photoIndex: 0 },
+      { x: 20, y: 985, width: 560, height: 340, rotation: 0, photoIndex: 1 },
+      { x: 20, y: 1355, width: 560, height: 340, rotation: 0, photoIndex: 2 },
+      { x: 620, y: 615, width: 560, height: 340, rotation: 0, photoIndex: 0 },
+      { x: 620, y: 985, width: 560, height: 340, rotation: 0, photoIndex: 1 },
+      { x: 620, y: 1355, width: 560, height: 340, rotation: 0, photoIndex: 2 },
+    ],
+  },
+  '4x6-dnp-2x6-4cut': {
+    label: '4x6 DNP ตัดกลาง 2x6 (4 รูป × 2 แถบ)',
+    canvasWidth: 1200,
+    canvasHeight: 1800,
+    slots: [
+      { x: 40, y: 60, width: 520, height: 370, rotation: 0, photoIndex: 0 },
+      { x: 40, y: 455, width: 520, height: 370, rotation: 0, photoIndex: 1 },
+      { x: 40, y: 850, width: 520, height: 370, rotation: 0, photoIndex: 2 },
+      { x: 40, y: 1245, width: 520, height: 370, rotation: 0, photoIndex: 3 },
+      { x: 640, y: 60, width: 520, height: 370, rotation: 0, photoIndex: 0 },
+      { x: 640, y: 455, width: 520, height: 370, rotation: 0, photoIndex: 1 },
+      { x: 640, y: 850, width: 520, height: 370, rotation: 0, photoIndex: 2 },
+      { x: 640, y: 1245, width: 520, height: 370, rotation: 0, photoIndex: 3 },
+    ],
+  },
   '2x6-4cut': {
     label: '2x6 Strip (4 ช่อง)',
     canvasWidth: 600,

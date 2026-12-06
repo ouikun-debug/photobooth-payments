@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Copy, KeyRound, Plus, Power, Save, Trash2, Upload } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { CheckCircle2, Copy, KeyRound, Loader2, Plus, Power, Save, Trash2, Upload } from 'lucide-react';
 import { adminApi, uploadBrandAsset } from '../api';
 import { readFileAsDataUrl } from '../../../shared/format';
 import type { AuthRole, BoothConfig } from '../../../shared/types';
@@ -27,12 +27,15 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
   const [newBoothName, setNewBoothName] = useState('');
   const [activationCode, setActivationCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [busyLabel, setBusyLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [tokenModal, setTokenModal] = useState<{ boothId: string; token: string; warning: string } | null>(
     null,
   );
   const [copied, setCopied] = useState(false);
+  const selectedScopeRef = useRef(selectedScope);
+  selectedScopeRef.current = selectedScope;
 
   const loadAll = useCallback(async () => {
     setError(null);
@@ -43,12 +46,13 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
       ]);
       setBooths(boothList);
       setGlobalConfig(settingsRes.config);
-      if (isSuperAdmin && selectedScope === 'global') {
+      const currentScope = selectedScopeRef.current;
+      if (isSuperAdmin && currentScope === 'global') {
         setDraft(structuredClone(settingsRes.config));
       } else {
-        const found = boothList.find((b) => b.id === selectedScope) || boothList[0];
+        const found = boothList.find((b) => b.id === currentScope) || boothList[0];
         if (found) {
-          if (selectedScope !== found.id) setSelectedScope(found.id);
+          if (currentScope !== found.id) setSelectedScope(found.id);
           setDraft(structuredClone(found.effectiveConfig));
         } else {
           setDraft(isSuperAdmin ? structuredClone(settingsRes.config) : null);
@@ -57,11 +61,17 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'โหลดข้อมูลไม่สำเร็จ');
     }
-  }, [isSuperAdmin, selectedScope]);
+  }, [isSuperAdmin]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (!notice) return undefined;
+    const t = window.setTimeout(() => setNotice(null), 4500);
+    return () => window.clearTimeout(t);
+  }, [notice]);
 
   function switchScope(scope: string) {
     setSelectedScope(scope);
@@ -142,30 +152,40 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
   async function saveConfig() {
     if (!draft) return;
     setBusy(true);
+    setBusyLabel('กำลังบันทึกตั้งค่า...');
     setError(null);
     setNotice(null);
     try {
       if (selectedScope === 'global') {
         await adminApi('/api/admin/settings', { method: 'PUT', body: JSON.stringify(draft) });
+        setGlobalConfig(structuredClone(draft));
         setNotice('บันทึกค่าธีมและตั้งค่าหลัก (Global) แล้ว — ทุกบูธจะซิงค์อัตโนมัติ');
       } else {
         await adminApi(`/api/admin/booths/${encodeURIComponent(selectedScope)}`, {
           method: 'PATCH',
           body: JSON.stringify({ configOverride: draft }),
         });
+        setBooths((prev) =>
+          prev.map((b) =>
+            b.id === selectedScope
+              ? { ...b, configOverride: structuredClone(draft), effectiveConfig: structuredClone(draft) }
+              : b,
+          ),
+        );
         setNotice(`บันทึกตั้งค่าเฉพาะเครื่อง ${selectedScope} แล้ว`);
       }
-      await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'บันทึกตั้งค่าไม่สำเร็จ');
     } finally {
       setBusy(false);
+      setBusyLabel('');
     }
   }
 
   async function handleImageUpload(file: File | undefined, kind: string, onUrl: (url: string) => void) {
     if (!file) return;
     setBusy(true);
+    setBusyLabel(`กำลังอัปโหลดรูป (${(file.size / (1024 * 1024)).toFixed(1)} MB)...`);
     setError(null);
     try {
       const dataUrl = await readFileAsDataUrl(file);
@@ -176,6 +196,7 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
       setError(err instanceof Error ? err.message : 'อัปโหลดรูปไม่สำเร็จ');
     } finally {
       setBusy(false);
+      setBusyLabel('');
     }
   }
 
@@ -183,6 +204,23 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
     <div className="stack">
       {error && <div className="banner error">{error}</div>}
       {notice && <div className="banner ok">{notice}</div>}
+      {busy && (
+        <div className="toast-floating busy" role="status" aria-live="polite">
+          <Loader2 size={16} className="spin" />
+          <span>{busyLabel || 'กำลังบันทึกข้อมูล...'}</span>
+        </div>
+      )}
+      {!busy && notice && (
+        <div className="toast-floating ok" role="status" aria-live="polite">
+          <CheckCircle2 size={16} />
+          <span>{notice}</span>
+        </div>
+      )}
+      {!busy && error && (
+        <div className="toast-floating error" role="alert">
+          <span>{error}</span>
+        </div>
+      )}
 
       <div className="grid-split">
         <div className="stack">
@@ -299,7 +337,8 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
                   ))}
                 </select>
                 <button type="button" onClick={saveConfig} disabled={busy || !selectedScope}>
-                  <Save size={14} /> บันทึกตั้งค่า
+                  {busy ? <Loader2 size={14} className="spin" /> : <Save size={14} />}{' '}
+                  {busy ? 'กำลังบันทึก...' : 'บันทึกตั้งค่า'}
                 </button>
               </div>
             </div>

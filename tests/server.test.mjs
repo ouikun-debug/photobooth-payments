@@ -1439,3 +1439,123 @@ test('storage guard (FIFO quota, orphan sweep, manual purge) and WAL-safe online
     403,
   );
 });
+
+test('DNP 2x6x2 shared photoIndex frame validation, persistence, presets, and legacy fallback', async (t) => {
+  const env = await startTestServer();
+  t.after(async () => {
+    await env.close();
+  });
+
+  const authHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // 1. Settings expose both DNP auto-cut 2x6x2 presets
+  const settingsRes = await fetch(`${env.baseUrl}/api/admin/settings`, { headers: authHeaders });
+  assert.equal(settingsRes.status, 200);
+  const settings = await settingsRes.json();
+  assert.ok(settings.framePresets['4x6-dnp-2x6-3cut']);
+  assert.equal(settings.framePresets['4x6-dnp-2x6-3cut'].slots.length, 6);
+  assert.deepEqual(
+    settings.framePresets['4x6-dnp-2x6-3cut'].slots.map((s) => s.photoIndex),
+    [0, 1, 2, 0, 1, 2],
+  );
+  assert.ok(settings.framePresets['4x6-dnp-2x6-4cut']);
+  assert.equal(settings.framePresets['4x6-dnp-2x6-4cut'].slots.length, 8);
+
+  // 2. Create category + DNP 6-slot frame sharing 3 photoIndex values
+  const cat = await (
+    await fetch(`${env.baseUrl}/api/admin/categories`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'DNP 2x6x2', priceSatang: 10000 }),
+    })
+  ).json();
+
+  const createRes = await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      categoryId: cat.id,
+      name: 'Rainbow DNP 3-Cut Pair',
+      canvasWidth: 1200,
+      canvasHeight: 1800,
+      slots: settings.framePresets['4x6-dnp-2x6-3cut'].slots,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+  assert.ok(created.id);
+  const initialFrames = await (
+    await fetch(`${env.baseUrl}/api/admin/frames`, { headers: authHeaders })
+  ).json();
+  const initialSaved = initialFrames.find((f) => f.id === created.id);
+  assert.deepEqual(
+    initialSaved.slots.map((s) => s.photoIndex),
+    [0, 1, 2, 0, 1, 2],
+  );
+
+  // 3. PATCH updates photoIndex cleanly and GET preserves it
+  const patchRes = await fetch(`${env.baseUrl}/api/admin/frames/${encodeURIComponent(created.id)}`, {
+    method: 'PATCH',
+    headers: authHeaders,
+    body: JSON.stringify({
+      slots: initialSaved.slots.map((s, idx) => ({ ...s, photoIndex: idx % 2 })),
+    }),
+  });
+  assert.equal(patchRes.status, 200);
+  const framesList = await (await fetch(`${env.baseUrl}/api/admin/frames`, { headers: authHeaders })).json();
+  const saved = framesList.find((f) => f.id === created.id);
+  assert.deepEqual(
+    saved.slots.map((s) => s.photoIndex),
+    [0, 1, 0, 1, 0, 1],
+  );
+
+  // 4. Reject invalid negative or out-of-range photoIndex
+  const badNeg = await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      categoryId: cat.id,
+      name: 'Invalid Negative PhotoIndex',
+      canvasWidth: 1200,
+      canvasHeight: 1800,
+      slots: [{ x: 20, y: 20, width: 400, height: 300, rotation: 0, photoIndex: -1 }],
+    }),
+  });
+  assert.equal(badNeg.status, 400);
+  assert.equal((await badNeg.json()).error, 'invalid_frame_slot_photo_index');
+
+  const badHigh = await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      categoryId: cat.id,
+      name: 'Invalid High PhotoIndex',
+      canvasWidth: 1200,
+      canvasHeight: 1800,
+      slots: [{ x: 20, y: 20, width: 400, height: 300, rotation: 0, photoIndex: 20 }],
+    }),
+  });
+  assert.equal(badHigh.status, 400);
+  assert.equal((await badHigh.json()).error, 'invalid_frame_slot_photo_index');
+
+  // 5. Legacy frames omitting photoIndex still create & load cleanly
+  const legacyRes = await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      categoryId: cat.id,
+      name: 'Legacy Frame',
+      canvasWidth: 600,
+      canvasHeight: 1800,
+      slots: [{ x: 40, y: 60, width: 520, height: 370, rotation: 0 }],
+    }),
+  });
+  assert.equal(legacyRes.status, 201);
+  const legacyCreated = await legacyRes.json();
+  const afterLegacy = await (await fetch(`${env.baseUrl}/api/admin/frames`, { headers: authHeaders })).json();
+  const legacySaved = afterLegacy.find((f) => f.id === legacyCreated.id);
+  assert.equal(legacySaved.slots[0].photoIndex, undefined);
+});

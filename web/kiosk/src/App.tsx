@@ -17,7 +17,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { bridgeApi } from './api';
-import { formatBaht } from '../../shared/format';
+import { formatBaht, getRequiredShotCount, hasSharedPhotoSlots } from '../../shared/format';
 import type {
   BridgeReadiness,
   CreateOrderResponse,
@@ -807,7 +807,11 @@ export default function App() {
                           </div>
                         </div>
                         <strong>{f.name}</strong>
-                        <span style={{ opacity: 0.78, fontSize: 13 }}>{f.slots.length} รูป</span>
+                        <span style={{ opacity: 0.78, fontSize: 13 }}>
+                          {hasSharedPhotoSlots(f.slots)
+                            ? `${getRequiredShotCount(f.slots)} รูป (${f.slots.length} ช่อง)`
+                            : `${getRequiredShotCount(f.slots)} รูป`}
+                        </span>
                       </button>
                     );
                   })}
@@ -1037,7 +1041,7 @@ export default function App() {
             {/* SCREEN 5: PHOTO CAPTURE STUDIO */}
             {screen === 'capture' && selectedFrame && cfg && (
               <CaptureStudio
-                totalShots={selectedFrame.slots.length}
+                totalShots={getRequiredShotCount(selectedFrame.slots)}
                 retakeIndex={retakeIndex}
                 existingPhotos={photos}
                 studioConfig={cfg.studio}

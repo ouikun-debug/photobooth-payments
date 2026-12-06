@@ -53,3 +53,55 @@ export function readFileAsDataUrl(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+
+export function readImageDimensions(dataUrl: string): Promise<{ width: number; height: number }> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    img.onerror = () => reject(new Error('image_dimensions_failed'));
+    img.src = dataUrl;
+  });
+}
+
+/**
+ * Resolves the 0-based captured photo index for a frame slot.
+ * Legacy frames without `photoIndex` map 1:1 to their slot array index.
+ */
+export function getSlotPhotoIndex(
+  slot: { photoIndex?: number } | null | undefined,
+  fallbackIndex: number,
+): number {
+  const idx = slot?.photoIndex;
+  if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) {
+    return idx;
+  }
+  return fallbackIndex;
+}
+
+/**
+ * Computes the number of unique shots the customer must capture for a frame.
+ * Example: a 6-slot DNP 2x6x2 strip mapped to photoIndex [0,1,2, 0,1,2] requires 3 shots.
+ */
+export function getRequiredShotCount(slots: Array<{ photoIndex?: number }> | null | undefined): number {
+  if (!Array.isArray(slots) || slots.length === 0) return 0;
+  let maxIdx = 0;
+  for (let i = 0; i < slots.length; i += 1) {
+    const idx = getSlotPhotoIndex(slots[i], i);
+    if (idx > maxIdx) maxIdx = idx;
+  }
+  return maxIdx + 1;
+}
+
+/**
+ * Returns true when two or more slots reference the same captured photo (e.g. DNP 2x6x2 double strips).
+ */
+export function hasSharedPhotoSlots(slots: Array<{ photoIndex?: number }> | null | undefined): boolean {
+  if (!Array.isArray(slots) || slots.length < 2) return false;
+  const seen = new Set<number>();
+  for (let i = 0; i < slots.length; i += 1) {
+    const idx = getSlotPhotoIndex(slots[i], i);
+    if (seen.has(idx)) return true;
+    seen.add(idx);
+  }
+  return false;
+}

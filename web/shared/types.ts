@@ -78,6 +78,7 @@ export interface FrameSlot {
   width: number;
   height: number;
   rotation: number;
+  photoIndex?: number;
 }
 
 export interface FrameCategory {
