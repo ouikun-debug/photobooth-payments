@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import express from 'express';
 import { createAdminSessionManager, createBoothAuth, createRateLimiter, getClientIp } from './auth.mjs';
 import { mountStripeWebhook } from './webhooks.mjs';
@@ -35,7 +36,11 @@ export function createApp({
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (isProd) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
     }
@@ -61,7 +66,9 @@ export function createApp({
   app.use((req, res, next) => {
     if (
       (req.method === 'POST' || req.method === 'PATCH') &&
-      /^\/api\/(admin\/(assets|releases|frames(\/[^/]+)?)|booths\/[^/]+\/sessions)$/.test(req.path)
+      /^\/api\/(admin\/(assets|releases|frames(\/[^/]+)?)|booths\/[^/]+\/(sessions|security-snapshots))$/.test(
+        req.path,
+      )
     ) {
       return next();
     }
@@ -181,8 +188,77 @@ export function createApp({
   const adminDistDir = path.resolve(config.adminDistDir || 'dist/admin');
   app.get(['/admin', '/admin/'], (_req, res) => res.redirect(302, '/'));
   if (fs.existsSync(adminDistDir)) {
-    app.use(express.static(adminDistDir, { index: false }));
-    app.get('/', (_req, res) => res.sendFile(path.join(adminDistDir, 'index.html')));
+    const compressedCache = new Map();
+    const COMPRESSIBLE_EXTS = new Set(['.js', '.css', '.html', '.svg', '.json', '.webmanifest']);
+    const CONTENT_TYPES = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.html': 'text/html; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.json': 'application/json; charset=utf-8',
+      '.webmanifest': 'application/manifest+json; charset=utf-8',
+    };
+
+    const serveCompressedStatic = (filePath, req, res, cacheControl) => {
+      const ext = path.extname(filePath).toLowerCase();
+      if (!COMPRESSIBLE_EXTS.has(ext) || !fs.existsSync(filePath)) return false;
+      const ae = String(req.headers['accept-encoding'] || '');
+      const encoding = ae.includes('br') ? 'br' : ae.includes('gzip') ? 'gzip' : null;
+      if (!encoding) return false;
+
+      const stat = fs.statSync(filePath);
+      const cacheKey = `${filePath}:${stat.mtimeMs}:${encoding}`;
+      let buf = compressedCache.get(cacheKey);
+      if (!buf) {
+        const raw = fs.readFileSync(filePath);
+        buf =
+          encoding === 'br'
+            ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+            : zlib.gzipSync(raw, { level: 6 });
+        if (compressedCache.size > 80) compressedCache.clear();
+        compressedCache.set(cacheKey, buf);
+      }
+      res.setHeader('Content-Type', CONTENT_TYPES[ext] || 'application/octet-stream');
+      res.setHeader('Content-Encoding', encoding);
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Cache-Control', cacheControl);
+      res.send(buf);
+      return true;
+    };
+
+    // Hashed Vite assets: 1-year immutable cache + br/gzip compression
+    app.get('/assets/:file', (req, res, next) => {
+      const safeName = path.basename(req.params.file || '');
+      if (!safeName || safeName !== req.params.file) return res.status(404).end();
+      const assetPath = path.join(adminDistDir, 'assets', safeName);
+      if (!fs.existsSync(assetPath)) return next();
+      if (serveCompressedStatic(assetPath, req, res, 'public, max-age=31536000, immutable')) return;
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      return res.sendFile(assetPath);
+    });
+
+    app.use(
+      express.static(adminDistDir, {
+        index: false,
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (base === 'sw.js' || base === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      }),
+    );
+
+    const indexPath = path.join(adminDistDir, 'index.html');
+    app.get('/', (req, res) => {
+      if (serveCompressedStatic(indexPath, req, res, 'no-cache')) return;
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.sendFile(indexPath);
+    });
   } else {
     app.get('/', (_req, res) =>
       res

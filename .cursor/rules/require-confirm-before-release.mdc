@@ -1,0 +1,10 @@
+---
+description: Require explicit user confirmation before git commit, git push, VPS deploy, or OTA release publishing
+alwaysApply: true
+---
+
+# Explicit Confirmation Required Before Commit, Push, or Deploy
+
+- **NEVER run `git commit`, `git push`, server deployment (`rsync`, `ssh`, `docker compose up`), or OTA release publishing (`npm run release:publish`) automatically.**
+- After implementing and verifying changes locally (tests, lint, typecheck, build, browser checks), stop and summarize the changes clearly, then wait for the user to explicitly confirm before committing, pushing, deploying, or publishing a release.
+- Even if a plan mentions commit, push, or deploy as a final step, treat that step as gated on explicit user confirmation right before execution.

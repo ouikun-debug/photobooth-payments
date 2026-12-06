@@ -1,29 +1,55 @@
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, Suspense, lazy, useEffect, useState } from 'react';
 import {
   BarChart3,
   Bell,
+  ChevronRight,
   Copy,
   Download,
   HardDrive,
   Image,
   KeyRound,
   LogOut,
+  Menu,
   Monitor,
   Shield,
   Ticket,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { adminApi } from './api';
 import { OverviewTab } from './components/OverviewTab';
-import { BoothsBrandingTab } from './components/BoothsBrandingTab';
-import { FramesTab } from './components/FramesTab';
-import { VouchersTicketsTab } from './components/VouchersTicketsTab';
-import { ReleasesTab } from './components/ReleasesTab';
-import { OwnersTab } from './components/OwnersTab';
-import { StorageBackupsTab } from './components/StorageBackupsTab';
-import { AlertsLogsTab } from './components/AlertsLogsTab';
 import type { AuthRole, OwnerProfile, SessionInfo } from '../../shared/types';
+
+const loadBoothsTab = () =>
+  import('./components/BoothsBrandingTab').then((m) => ({ default: m.BoothsBrandingTab }));
+const loadFramesTab = () => import('./components/FramesTab').then((m) => ({ default: m.FramesTab }));
+const loadVouchersTab = () =>
+  import('./components/VouchersTicketsTab').then((m) => ({ default: m.VouchersTicketsTab }));
+const loadReleasesTab = () => import('./components/ReleasesTab').then((m) => ({ default: m.ReleasesTab }));
+const loadAlertsTab = () => import('./components/AlertsLogsTab').then((m) => ({ default: m.AlertsLogsTab }));
+const loadOwnersTab = () => import('./components/OwnersTab').then((m) => ({ default: m.OwnersTab }));
+const loadStorageTab = () =>
+  import('./components/StorageBackupsTab').then((m) => ({ default: m.StorageBackupsTab }));
+
+const BoothsBrandingTab = lazy(loadBoothsTab);
+const FramesTab = lazy(loadFramesTab);
+const VouchersTicketsTab = lazy(loadVouchersTab);
+const ReleasesTab = lazy(loadReleasesTab);
+const AlertsLogsTab = lazy(loadAlertsTab);
+const OwnersTab = lazy(loadOwnersTab);
+const StorageBackupsTab = lazy(loadStorageTab);
+
+function TabFallback() {
+  return (
+    <div
+      className="card"
+      style={{ minHeight: 280, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+    >
+      <span className="muted">กำลังโหลดหน้าจัดการ...</span>
+    </div>
+  );
+}
 
 type TabKey = 'overview' | 'booths' | 'frames' | 'vouchers' | 'releases' | 'alerts' | 'owners' | 'storage';
 type AuthMode = 'owner-login' | 'register' | 'superadmin';
@@ -53,6 +79,7 @@ export default function App() {
     return 'overview';
   });
   const [openIncidentCount, setOpenIncidentCount] = useState(0);
+  const [moreDrawerOpen, setMoreDrawerOpen] = useState(false);
 
   // Super Admin login state
   const [token, setToken] = useState('');
@@ -77,8 +104,8 @@ export default function App() {
   const [copiedToken, setCopiedToken] = useState(false);
 
   useEffect(() => {
-    adminApi<SessionInfo>('/api/admin/session')
-      .then((info) => setSession(info))
+    adminApi<SessionInfo>('/api/admin/session-status')
+      .then((info) => setSession(info?.authenticated ? info : null))
       .catch(() => setSession(null));
   }, []);
 
@@ -170,7 +197,26 @@ export default function App() {
   }
 
   if (session === undefined) {
-    return <div className="auth-box">กำลังตรวจสอบสิทธิ์การใช้งาน...</div>;
+    return (
+      <>
+        <header className="topbar">
+          <div>
+            <h1 className="topbar-title">Photo Booth Studio</h1>
+          </div>
+        </header>
+        <main className="container">
+          <div className="stack">
+            <div className="boot-shell-bar" />
+            <div className="kpi-grid">
+              <div className="boot-shell-card" />
+              <div className="boot-shell-card" />
+              <div className="boot-shell-card" />
+              <div className="boot-shell-card" />
+            </div>
+          </div>
+        </main>
+      </>
+    );
   }
 
   if (!session) {
@@ -377,18 +423,18 @@ export default function App() {
     <>
       <header className="topbar">
         <div>
-          <h1>
+          <h1 className="topbar-title">
             {isSuperAdmin
               ? 'Photo Booth Studio — Central Control Center'
               : `Owner Dashboard — ${session.owner?.shopName || session.owner?.displayName || 'ร้านของฉัน'}`}
           </h1>
-          <p>
+          <p className="topbar-sub">
             {isSuperAdmin
               ? 'สิทธิ์ Super Admin: จัดการทุกเครื่องบูธ เจ้าของตู้ รหัสเปิดใช้งาน ยอดขาย และอัปเดตซอฟต์แวร์'
               : `บัญชีเจ้าของตู้ (${session.owner?.email}) — ดูยอดขายและจัดการเฉพาะเครื่องบูธของคุณ (รับเงินผ่าน PromptPay ส่วนกลาง)`}
           </p>
         </div>
-        <button type="button" className="secondary sm" onClick={handleLogout}>
+        <button type="button" className="secondary sm topbar-logout-desktop" onClick={handleLogout}>
           <LogOut size={14} /> ออกจากระบบ
         </button>
       </header>
@@ -404,6 +450,7 @@ export default function App() {
         <button
           type="button"
           className={`tab ${effectiveTab === 'booths' ? 'active' : ''}`}
+          onPointerEnter={() => void loadBoothsTab()}
           onClick={() => setTab('booths')}
         >
           <Monitor size={15} /> {isSuperAdmin ? 'เครื่องบูธ & ธีม Kiosk' : 'ตู้ของฉัน & ธีม Kiosk'}
@@ -411,6 +458,7 @@ export default function App() {
         <button
           type="button"
           className={`tab ${effectiveTab === 'frames' ? 'active' : ''}`}
+          onPointerEnter={() => void loadFramesTab()}
           onClick={() => setTab('frames')}
         >
           <Image size={15} /> หมวดหมู่ &amp; กรอบรูป
@@ -418,6 +466,7 @@ export default function App() {
         <button
           type="button"
           className={`tab ${effectiveTab === 'vouchers' ? 'active' : ''}`}
+          onPointerEnter={() => void loadVouchersTab()}
           onClick={() => setTab('vouchers')}
         >
           <Ticket size={15} /> คูปอง &amp; บัตรคิว
@@ -425,6 +474,7 @@ export default function App() {
         <button
           type="button"
           className={`tab ${effectiveTab === 'releases' ? 'active' : ''}`}
+          onPointerEnter={() => void loadReleasesTab()}
           onClick={() => setTab('releases')}
         >
           <Download size={15} /> อัปเดต &amp; ตัวติดตั้ง Windows
@@ -432,6 +482,7 @@ export default function App() {
         <button
           type="button"
           className={`tab ${effectiveTab === 'alerts' ? 'active' : ''}`}
+          onPointerEnter={() => void loadAlertsTab()}
           onClick={() => setTab('alerts')}
         >
           <Bell size={15} /> แจ้งเตือน &amp; Log
@@ -472,15 +523,173 @@ export default function App() {
       </nav>
 
       <main className="container">
-        {effectiveTab === 'overview' && <OverviewTab />}
-        {effectiveTab === 'booths' && <BoothsBrandingTab role={session.role} />}
-        {effectiveTab === 'frames' && <FramesTab role={session.role} />}
-        {effectiveTab === 'vouchers' && <VouchersTicketsTab />}
-        {effectiveTab === 'releases' && <ReleasesTab role={session.role} />}
-        {effectiveTab === 'alerts' && <AlertsLogsTab onOpenCountChange={setOpenIncidentCount} />}
-        {effectiveTab === 'owners' && isSuperAdmin && <OwnersTab />}
-        {effectiveTab === 'storage' && isSuperAdmin && <StorageBackupsTab />}
+        <Suspense fallback={<TabFallback />}>
+          {effectiveTab === 'overview' && <OverviewTab />}
+          {effectiveTab === 'booths' && <BoothsBrandingTab role={session.role} />}
+          {effectiveTab === 'frames' && <FramesTab role={session.role} />}
+          {effectiveTab === 'vouchers' && <VouchersTicketsTab />}
+          {effectiveTab === 'releases' && <ReleasesTab role={session.role} />}
+          {effectiveTab === 'alerts' && <AlertsLogsTab onOpenCountChange={setOpenIncidentCount} />}
+          {effectiveTab === 'owners' && isSuperAdmin && <OwnersTab />}
+          {effectiveTab === 'storage' && isSuperAdmin && <StorageBackupsTab />}
+        </Suspense>
       </main>
+
+      {/* iOS Bottom Tab Bar (Mobile <= 960px) */}
+      <nav className="mobile-bottom-nav" aria-label="เมนูหลักมือถือ">
+        <button
+          type="button"
+          className={`mobile-nav-btn ${effectiveTab === 'overview' ? 'active' : ''}`}
+          onClick={() => {
+            setTab('overview');
+            setMoreDrawerOpen(false);
+          }}
+        >
+          <BarChart3 size={20} />
+          <span>ภาพรวม</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${effectiveTab === 'frames' ? 'active' : ''}`}
+          onClick={() => {
+            setTab('frames');
+            setMoreDrawerOpen(false);
+          }}
+        >
+          <Image size={20} />
+          <span>กรอบรูป</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${effectiveTab === 'booths' ? 'active' : ''}`}
+          onClick={() => {
+            setTab('booths');
+            setMoreDrawerOpen(false);
+          }}
+        >
+          <Monitor size={20} />
+          <span>เครื่องบูธ</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${effectiveTab === 'vouchers' ? 'active' : ''}`}
+          onClick={() => {
+            setTab('vouchers');
+            setMoreDrawerOpen(false);
+          }}
+        >
+          <Ticket size={20} />
+          <span>คูปอง</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${
+            ['releases', 'alerts', 'owners', 'storage'].includes(effectiveTab) || moreDrawerOpen
+              ? 'active'
+              : ''
+          }`}
+          onClick={() => setMoreDrawerOpen(true)}
+        >
+          <Menu size={20} />
+          <span>เพิ่มเติม</span>
+          {openIncidentCount > 0 && <span className="mobile-nav-dot">{openIncidentCount}</span>}
+        </button>
+      </nav>
+
+      {/* Mobile "More" Bottom Sheet */}
+      {moreDrawerOpen && (
+        <div className="sheet-backdrop" onClick={() => setMoreDrawerOpen(false)}>
+          <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-header">
+              <div className="sheet-header-row">
+                <h2>เมนูเพิ่มเติม</h2>
+                <button
+                  type="button"
+                  className="sheet-close"
+                  onClick={() => setMoreDrawerOpen(false)}
+                  aria-label="ปิดเมนู"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="sheet-body">
+              <div className="more-drawer-list">
+                <button
+                  type="button"
+                  className={`more-drawer-item ${effectiveTab === 'alerts' ? 'active' : ''}`}
+                  onClick={() => {
+                    setTab('alerts');
+                    setMoreDrawerOpen(false);
+                  }}
+                >
+                  <span className="row">
+                    <Bell size={18} /> แจ้งเตือน &amp; Log
+                    {openIncidentCount > 0 && <span className="badge danger">{openIncidentCount}</span>}
+                  </span>
+                  <ChevronRight size={16} />
+                </button>
+                <button
+                  type="button"
+                  className={`more-drawer-item ${effectiveTab === 'releases' ? 'active' : ''}`}
+                  onClick={() => {
+                    setTab('releases');
+                    setMoreDrawerOpen(false);
+                  }}
+                >
+                  <span className="row">
+                    <Download size={18} /> อัปเดต &amp; ตัวติดตั้ง Windows
+                  </span>
+                  <ChevronRight size={16} />
+                </button>
+                {isSuperAdmin && (
+                  <>
+                    <button
+                      type="button"
+                      className={`more-drawer-item ${effectiveTab === 'owners' ? 'active' : ''}`}
+                      onClick={() => {
+                        setTab('owners');
+                        setMoreDrawerOpen(false);
+                      }}
+                    >
+                      <span className="row">
+                        <Users size={18} /> เจ้าของตู้ &amp; รหัสเปิดใช้งาน
+                      </span>
+                      <ChevronRight size={16} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`more-drawer-item ${effectiveTab === 'storage' ? 'active' : ''}`}
+                      onClick={() => {
+                        setTab('storage');
+                        setMoreDrawerOpen(false);
+                      }}
+                    >
+                      <span className="row">
+                        <HardDrive size={18} /> พื้นที่จัดเก็บ &amp; สำรองข้อมูล
+                      </span>
+                      <ChevronRight size={16} />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="more-drawer-item danger-item"
+                  onClick={() => {
+                    setMoreDrawerOpen(false);
+                    handleLogout();
+                  }}
+                >
+                  <span className="row">
+                    <LogOut size={18} /> ออกจากระบบ
+                  </span>
+                  <ChevronRight size={16} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {welcomeBooth && (
         <div className="modal-backdrop">

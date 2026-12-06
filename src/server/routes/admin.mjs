@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import express from 'express';
 import QRCode from 'qrcode';
 import { DEFAULT_BOOTH_CONFIG, FRAME_PRESETS, mergeBoothConfig } from '../defaults.mjs';
@@ -139,6 +140,28 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     });
   });
 
+  // Non-401 session probe for SPA boot (avoids noisy 401 console errors on login screen)
+  router.get('/session-status', (req, res) => {
+    const actor = adminAuth.resolveActor(req);
+    if (!actor) {
+      return res.json({ authenticated: false, role: null, owner: null });
+    }
+    return res.json({
+      authenticated: true,
+      role: actor.role,
+      owner:
+        actor.role === 'owner'
+          ? {
+              id: actor.ownerId,
+              email: actor.email,
+              displayName: actor.displayName,
+              shopName: actor.shopName || '',
+              phone: actor.phone || '',
+            }
+          : null,
+    });
+  });
+
   // All routes below require authenticated Super Admin or active Booth Owner
   router.use(adminAuth.requireAuth);
 
@@ -187,9 +210,9 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const boothParams = ownerScopeId
       ? [from, to, from, to, from, to, ownerScopeId]
       : [from, to, from, to, from, to];
-    const booths = db
+    const boothOrderRows = db
       .prepare(
-        `SELECT b.id, b.name, b.enabled, b.last_seen_at, b.status_json,
+        `SELECT b.id, b.name, COALESCE(b.location, '') AS location, b.enabled, b.last_seen_at, b.status_json,
            COALESCE(SUM(CASE WHEN o.payment_status = 'paid' AND COALESCE(o.paid_at, o.created_at) >= ? AND COALESCE(o.paid_at, o.created_at) <= ? THEN o.amount ELSE 0 END), 0) AS gross_satang,
            COALESCE(SUM(CASE WHEN o.payment_status = 'paid' AND COALESCE(o.paid_at, o.created_at) >= ? AND COALESCE(o.paid_at, o.created_at) <= ? THEN 1 ELSE 0 END), 0) AS paid_orders,
            COALESCE(SUM(CASE WHEN o.fulfillment_status = 'completed' AND COALESCE(o.paid_at, o.created_at) >= ? AND COALESCE(o.paid_at, o.created_at) <= ? THEN 1 ELSE 0 END), 0) AS completed_sessions
@@ -197,14 +220,302 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
          LEFT JOIN orders o ON o.booth_id = b.id
          ${boothOwnerClause}
          GROUP BY b.id
-         ORDER BY b.created_at`,
+         ORDER BY gross_satang DESC, paid_orders DESC, b.created_at ASC`,
       )
-      .all(...boothParams)
-      .map((b) => ({
+      .all(...boothParams);
+
+    // Per-booth walk-in session starts and downloads within range
+    const boothWalkinMap = new Map();
+    const walkinWhere = [
+      `e.category = 'ux_funnel'`,
+      `e.code IN ('session_start', 'session_started')`,
+      `e.occurred_at >= ?`,
+      `e.occurred_at <= ?`,
+    ];
+    const walkinParams = [from, to];
+    if (ownerScopeId) {
+      walkinWhere.push('b.owner_id = ?');
+      walkinParams.push(ownerScopeId);
+    }
+    for (const r of db
+      .prepare(
+        `SELECT e.booth_id, COUNT(*) AS cnt
+         FROM booth_events e
+         JOIN booths b ON b.id = e.booth_id
+         WHERE ${walkinWhere.join(' AND ')}
+         GROUP BY e.booth_id`,
+      )
+      .all(...walkinParams)) {
+      boothWalkinMap.set(r.booth_id, r.cnt);
+    }
+
+    const boothDlMap = new Map();
+    const dlBoothWhere = ['s.created_at >= ?', 's.created_at <= ?'];
+    const dlBoothParams = [from, to];
+    if (ownerScopeId) {
+      dlBoothWhere.push('b.owner_id = ?');
+      dlBoothParams.push(ownerScopeId);
+    }
+    for (const r of db
+      .prepare(
+        `SELECT s.booth_id,
+           COALESCE(SUM(s.download_count), 0) AS downloads,
+           COALESCE(SUM(s.portal_views), 0) AS portal_views
+         FROM sessions s
+         JOIN booths b ON b.id = s.booth_id
+         WHERE ${dlBoothWhere.join(' AND ')}
+         GROUP BY s.booth_id`,
+      )
+      .all(...dlBoothParams)) {
+      boothDlMap.set(r.booth_id, r);
+    }
+
+    const booths = boothOrderRows.map((b) => {
+      const walkinSessions = boothWalkinMap.get(b.id) || 0;
+      const dlInfo = boothDlMap.get(b.id) || { downloads: 0, portal_views: 0 };
+      const avgOrderSatang = b.paid_orders > 0 ? Math.round(b.gross_satang / b.paid_orders) : 0;
+      const conversionRatePct =
+        walkinSessions > 0 ? Math.min(100, Math.round((b.paid_orders / walkinSessions) * 100)) : 0;
+      return {
         ...b,
         enabled: Boolean(b.enabled),
         hardwareStatus: parseJsonSafe(b.status_json, {}),
+        avg_order_satang: avgOrderSatang,
+        walkin_sessions: walkinSessions,
+        conversion_rate_pct: conversionRatePct,
+        total_downloads: dlInfo.downloads,
+        total_portal_views: dlInfo.portal_views,
+      };
+    });
+
+    // Download & QR scan analytics
+    const dlWhere = ['s.created_at >= ?', 's.created_at <= ?'];
+    const dlParams = [from, to];
+    if (ownerScopeId) {
+      dlWhere.push('b.owner_id = ?');
+      dlParams.push(ownerScopeId);
+    }
+    if (boothId) {
+      dlWhere.push('s.booth_id = ?');
+      dlParams.push(boothId);
+    }
+    const dlAgg = db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_sessions,
+           COALESCE(SUM(CASE WHEN s.portal_views > 0 OR s.download_count > 0 THEN 1 ELSE 0 END), 0) AS scanned_sessions,
+           COALESCE(SUM(s.portal_views), 0) AS total_portal_views,
+           COALESCE(SUM(s.download_count), 0) AS total_downloads,
+           COALESCE(SUM(s.email_sent_count), 0) AS total_emails_sent
+         FROM sessions s
+         JOIN booths b ON b.id = s.booth_id
+         WHERE ${dlWhere.join(' AND ')}`,
+      )
+      .get(...dlParams);
+    const downloads = {
+      ...dlAgg,
+      scan_rate_pct:
+        dlAgg.total_sessions > 0 ? Math.round((dlAgg.scanned_sessions / dlAgg.total_sessions) * 100) : 0,
+    };
+
+    // Walk-in & Abandonment Funnel (booth_events ux_funnel + paid/completed orders)
+    const funnelWhere = [`e.category = 'ux_funnel'`, 'e.occurred_at >= ?', 'e.occurred_at <= ?'];
+    const funnelParams = [from, to];
+    if (ownerScopeId) {
+      funnelWhere.push('b.owner_id = ?');
+      funnelParams.push(ownerScopeId);
+    }
+    if (boothId) {
+      funnelWhere.push('e.booth_id = ?');
+      funnelParams.push(boothId);
+    }
+    const funnelCounts = new Map();
+    for (const r of db
+      .prepare(
+        `SELECT e.code, COUNT(*) AS cnt
+         FROM booth_events e
+         JOIN booths b ON b.id = e.booth_id
+         WHERE ${funnelWhere.join(' AND ')}
+         GROUP BY e.code`,
+      )
+      .all(...funnelParams)) {
+      funnelCounts.set(r.code, r.cnt);
+    }
+    const sessionsStarted =
+      (funnelCounts.get('session_start') || 0) + (funnelCounts.get('session_started') || 0);
+    const framesSelected = funnelCounts.get('frame_selected') || 0;
+    const paymentStarted =
+      (funnelCounts.get('payment_opened') || 0) + (funnelCounts.get('payment_started') || 0);
+    const paymentCanceled = funnelCounts.get('payment_canceled') || 0;
+    const paymentExpired = funnelCounts.get('payment_expired') || 0;
+    const idleResets = funnelCounts.get('idle_reset') || 0;
+    const funnel = {
+      sessions_started: sessionsStarted,
+      frames_selected: framesSelected,
+      payment_started: paymentStarted,
+      payment_paid: totals.paid_orders,
+      session_completed: totals.completed_sessions,
+      payment_canceled: paymentCanceled,
+      payment_expired: paymentExpired,
+      idle_resets: idleResets,
+      abandoned_count: Math.max(0, sessionsStarted - totals.paid_orders),
+      conversion_rate_pct:
+        sessionsStarted > 0 ? Math.min(100, Math.round((totals.paid_orders / sessionsStarted) * 100)) : 0,
+    };
+
+    // Top Selling Frames & Categories
+    const topFrames = db
+      .prepare(
+        `SELECT
+           COALESCE(o.frame_id, 'unknown') AS frame_id,
+           COALESCE(fr.name, 'กรอบทั่วไป / ไม่ระบุ') AS frame_name,
+           COALESCE(fc.name, 'Legacy') AS category_name,
+           COUNT(*) AS paid_orders,
+           COALESCE(SUM(o.amount), 0) AS gross_satang,
+           COALESCE(SUM(o.extra_prints), 0) AS extra_prints
+         FROM orders o
+         JOIN booths b ON b.id = o.booth_id
+         LEFT JOIN frames fr ON fr.id = o.frame_id
+         LEFT JOIN frame_categories fc ON fc.id = o.category_id
+         WHERE ${totalsWhere.join(' AND ')} AND o.payment_status = 'paid'
+         GROUP BY COALESCE(o.frame_id, 'unknown'), COALESCE(fr.name, 'กรอบทั่วไป / ไม่ระบุ'), COALESCE(fc.name, 'Legacy')
+         ORDER BY gross_satang DESC, paid_orders DESC
+         LIMIT 12`,
+      )
+      .all(...totalsParams)
+      .map((r) => ({
+        ...r,
+        avg_order_satang: r.paid_orders > 0 ? Math.round(r.gross_satang / r.paid_orders) : 0,
       }));
+
+    const topCategories = db
+      .prepare(
+        `SELECT
+           COALESCE(o.category_id, 'legacy') AS category_id,
+           COALESCE(fc.name, 'Legacy') AS category_name,
+           COUNT(*) AS paid_orders,
+           COALESCE(SUM(o.amount), 0) AS gross_satang
+         FROM orders o
+         JOIN booths b ON b.id = o.booth_id
+         LEFT JOIN frame_categories fc ON fc.id = o.category_id
+         WHERE ${totalsWhere.join(' AND ')} AND o.payment_status = 'paid'
+         GROUP BY COALESCE(o.category_id, 'legacy'), COALESCE(fc.name, 'Legacy')
+         ORDER BY gross_satang DESC, paid_orders DESC
+         LIMIT 10`,
+      )
+      .all(...totalsParams);
+
+    // Daily & Hourly Series (Thailand Local Time UTC+7)
+    const dailyMap = new Map();
+    const ensureDay = (day) => {
+      if (!dailyMap.has(day)) {
+        dailyMap.set(day, { date: day, gross_satang: 0, paid_orders: 0, walkin_sessions: 0, downloads: 0 });
+      }
+      return dailyMap.get(day);
+    };
+    for (const r of db
+      .prepare(
+        `SELECT strftime('%Y-%m-%d', datetime(COALESCE(o.paid_at, o.created_at), '+7 hours')) AS day,
+           COALESCE(SUM(o.amount), 0) AS gross_satang,
+           COUNT(*) AS paid_orders
+         FROM orders o
+         JOIN booths b ON b.id = o.booth_id
+         WHERE ${totalsWhere.join(' AND ')} AND o.payment_status = 'paid'
+         GROUP BY day
+         ORDER BY day ASC`,
+      )
+      .all(...totalsParams)) {
+      if (!r.day) continue;
+      const entry = ensureDay(r.day);
+      entry.gross_satang = r.gross_satang;
+      entry.paid_orders = r.paid_orders;
+    }
+    for (const r of db
+      .prepare(
+        `SELECT strftime('%Y-%m-%d', datetime(e.occurred_at, '+7 hours')) AS day,
+           COUNT(*) AS cnt
+         FROM booth_events e
+         JOIN booths b ON b.id = e.booth_id
+         WHERE ${funnelWhere.join(' AND ')} AND e.code IN ('session_start', 'session_started')
+         GROUP BY day`,
+      )
+      .all(...funnelParams)) {
+      if (!r.day) continue;
+      ensureDay(r.day).walkin_sessions = r.cnt;
+    }
+    for (const r of db
+      .prepare(
+        `SELECT strftime('%Y-%m-%d', datetime(s.created_at, '+7 hours')) AS day,
+           COALESCE(SUM(s.download_count), 0) AS cnt
+         FROM sessions s
+         JOIN booths b ON b.id = s.booth_id
+         WHERE ${dlWhere.join(' AND ')}
+         GROUP BY day`,
+      )
+      .all(...dlParams)) {
+      if (!r.day) continue;
+      ensureDay(r.day).downloads = r.cnt;
+    }
+    const dailySeries = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
+    const hourlySeries = Array.from({ length: 24 }, (_, hour) => ({
+      hour,
+      label: `${String(hour).padStart(2, '0')}:00`,
+      gross_satang: 0,
+      paid_orders: 0,
+      walkin_sessions: 0,
+    }));
+    for (const r of db
+      .prepare(
+        `SELECT CAST(strftime('%H', datetime(COALESCE(o.paid_at, o.created_at), '+7 hours')) AS INTEGER) AS hr,
+           COALESCE(SUM(o.amount), 0) AS gross_satang,
+           COUNT(*) AS paid_orders
+         FROM orders o
+         JOIN booths b ON b.id = o.booth_id
+         WHERE ${totalsWhere.join(' AND ')} AND o.payment_status = 'paid'
+         GROUP BY hr`,
+      )
+      .all(...totalsParams)) {
+      if (Number.isInteger(r.hr) && r.hr >= 0 && r.hr < 24) {
+        hourlySeries[r.hr].gross_satang = r.gross_satang;
+        hourlySeries[r.hr].paid_orders = r.paid_orders;
+      }
+    }
+    for (const r of db
+      .prepare(
+        `SELECT CAST(strftime('%H', datetime(e.occurred_at, '+7 hours')) AS INTEGER) AS hr,
+           COUNT(*) AS cnt
+         FROM booth_events e
+         JOIN booths b ON b.id = e.booth_id
+         WHERE ${funnelWhere.join(' AND ')} AND e.code IN ('session_start', 'session_started')
+         GROUP BY hr`,
+      )
+      .all(...funnelParams)) {
+      if (Number.isInteger(r.hr) && r.hr >= 0 && r.hr < 24) {
+        hourlySeries[r.hr].walkin_sessions = r.cnt;
+      }
+    }
+
+    // Active security snapshots count in scope
+    const snapWhere = ['ss.expires_at > ?'];
+    const snapParams = [nowIso()];
+    if (ownerScopeId) {
+      snapWhere.push('b.owner_id = ?');
+      snapParams.push(ownerScopeId);
+    }
+    if (boothId) {
+      snapWhere.push('ss.booth_id = ?');
+      snapParams.push(boothId);
+    }
+    const securitySnapshotCount =
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM security_snapshots ss
+           JOIN booths b ON b.id = ss.booth_id
+           WHERE ${snapWhere.join(' AND ')}`,
+        )
+        .get(...snapParams)?.cnt || 0;
 
     const where = ['COALESCE(o.paid_at, o.created_at) >= ?', 'COALESCE(o.paid_at, o.created_at) <= ?'];
     const params = [from, to];
@@ -234,7 +545,9 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
            o.base_amount, o.extra_prints, o.extra_print_amount, o.discount_amount, o.amount,
            o.payment_method, o.payment_intent_id, o.payment_status, o.fulfillment_status,
            o.created_at, o.paid_at, o.completed_at, o.error,
-           s.download_token, s.print_status
+           s.download_token, s.print_status,
+           COALESCE(s.portal_views, 0) AS portal_views,
+           COALESCE(s.download_count, 0) AS download_count
          FROM orders o
          JOIN booths b ON b.id = o.booth_id
          LEFT JOIN frame_categories fc ON fc.id = o.category_id
@@ -250,7 +563,106 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
         download_url: row.download_token ? `${publicBaseUrl}/d/${row.download_token}` : null,
       }));
 
-    return res.json({ totals, booths, recent });
+    return res.json({
+      totals,
+      downloads,
+      funnel,
+      topFrames,
+      topCategories,
+      dailySeries,
+      hourlySeries,
+      booths,
+      recent,
+      securitySnapshotCount,
+    });
+  });
+
+  // --- Admin-only Security Snapshots (Opt-in PDPA audit viewer) ---
+  router.get('/security-snapshots', (req, res) => {
+    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const boothId =
+      typeof req.query.boothId === 'string' && req.query.boothId.trim() ? req.query.boothId.trim() : null;
+    const trigger =
+      typeof req.query.trigger === 'string' && req.query.trigger.trim() ? req.query.trigger.trim() : null;
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 40));
+
+    const where = ['ss.expires_at > ?'];
+    const params = [nowIso()];
+    if (ownerScopeId) {
+      where.push('b.owner_id = ?');
+      params.push(ownerScopeId);
+    }
+    if (boothId) {
+      where.push('ss.booth_id = ?');
+      params.push(boothId);
+    }
+    if (trigger) {
+      where.push('ss.trigger = ?');
+      params.push(trigger);
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT ss.id, ss.booth_id, b.name AS booth_name, ss.trigger, ss.order_id, ss.frame_id,
+           ss.note, ss.created_at, ss.expires_at
+         FROM security_snapshots ss
+         JOIN booths b ON b.id = ss.booth_id
+         WHERE ${where.join(' AND ')}
+         ORDER BY ss.created_at DESC
+         LIMIT ?`,
+      )
+      .all(...params, limit)
+      .map((r) => ({
+        ...r,
+        imageUrl: `/api/admin/security-snapshots/${encodeURIComponent(r.id)}/image`,
+      }));
+
+    return res.json({ snapshots: rows });
+  });
+
+  router.get('/security-snapshots/:id/image', (req, res) => {
+    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const row = db
+      .prepare(
+        `SELECT ss.image_path, ss.expires_at, b.owner_id
+         FROM security_snapshots ss
+         JOIN booths b ON b.id = ss.booth_id
+         WHERE ss.id = ?`,
+      )
+      .get(req.params.id);
+    if (!row || (ownerScopeId && row.owner_id !== ownerScopeId)) {
+      return res.status(404).json({ error: 'snapshot_not_found' });
+    }
+    if (row.expires_at <= nowIso()) {
+      return res.status(410).json({ error: 'snapshot_expired' });
+    }
+    const fullPath = mediaStore.resolveSafePath(row.image_path);
+    if (!fullPath || !fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'snapshot_file_not_found' });
+    }
+    res.setHeader('Content-Type', mediaStore.getContentType(row.image_path));
+    res.setHeader('Cache-Control', 'no-store');
+    return res.sendFile(fullPath);
+  });
+
+  router.delete('/security-snapshots/:id', (req, res) => {
+    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const row = db
+      .prepare(
+        `SELECT ss.id, ss.image_path, b.owner_id
+         FROM security_snapshots ss
+         JOIN booths b ON b.id = ss.booth_id
+         WHERE ss.id = ?`,
+      )
+      .get(req.params.id);
+    if (!row || (ownerScopeId && row.owner_id !== ownerScopeId)) {
+      return res.status(404).json({ error: 'snapshot_not_found' });
+    }
+    if (row.image_path) {
+      mediaStore.deleteFile(row.image_path);
+    }
+    db.prepare(`DELETE FROM security_snapshots WHERE id = ?`).run(row.id);
+    return res.json({ ok: true });
   });
 
   router.get('/orders.csv', (req, res) => {
@@ -424,7 +836,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const rows = ownerScopeId
       ? db
           .prepare(
-            `SELECT b.id, b.name, b.enabled, b.config_json, b.status_json, b.release_channel, b.target_release_id,
+            `SELECT b.id, b.name, COALESCE(b.location, '') AS location, b.enabled, b.config_json, b.status_json, b.release_channel, b.target_release_id,
                     b.owner_id, b.last_seen_at, b.created_at, o.display_name AS owner_name, o.email AS owner_email
              FROM booths b
              LEFT JOIN owners o ON o.id = b.owner_id
@@ -434,7 +846,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
           .all(ownerScopeId)
       : db
           .prepare(
-            `SELECT b.id, b.name, b.enabled, b.config_json, b.status_json, b.release_channel, b.target_release_id,
+            `SELECT b.id, b.name, COALESCE(b.location, '') AS location, b.enabled, b.config_json, b.status_json, b.release_channel, b.target_release_id,
                     b.owner_id, b.last_seen_at, b.created_at, o.display_name AS owner_name, o.email AS owner_email
              FROM booths b
              LEFT JOIN owners o ON o.id = b.owner_id
@@ -447,6 +859,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       return {
         id: b.id,
         name: b.name,
+        location: b.location || '',
         enabled: Boolean(b.enabled),
         releaseChannel: b.release_channel || 'stable',
         targetReleaseId: b.target_release_id || null,
@@ -464,10 +877,11 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   router.post('/booths', adminAuth.requireSuperAdmin, (req, res) => {
-    const { id, name, ownerId = null } = req.body || {};
+    const { id, name, location = '', ownerId = null } = req.body || {};
     if (!ID_RE.test(id || '') || typeof name !== 'string' || !name.trim() || name.trim().length > 100) {
       return res.status(400).json({ error: 'invalid_booth' });
     }
+    const cleanLocation = typeof location === 'string' ? location.trim().slice(0, 120) : '';
     const resolvedOwnerId = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
     if (resolvedOwnerId) {
       const ownerExists = db.prepare(`SELECT id FROM owners WHERE id = ?`).get(resolvedOwnerId);
@@ -476,11 +890,12 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const token = crypto.randomBytes(32).toString('base64url');
     try {
       db.prepare(
-        `INSERT INTO booths (id, name, token_hash, owner_id, created_at) VALUES (?, ?, ?, ?, ?)`,
-      ).run(id, name.trim(), sha256(token), resolvedOwnerId, nowIso());
+        `INSERT INTO booths (id, name, location, token_hash, owner_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(id, name.trim(), cleanLocation, sha256(token), resolvedOwnerId, nowIso());
       return res.status(201).json({
         id,
         name: name.trim(),
+        location: cleanLocation,
         ownerId: resolvedOwnerId,
         deviceToken: token,
         warning: 'Save this token now; it will not be shown again.',
@@ -506,6 +921,13 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
           : null
         : booth.name;
     if (name === null) return res.status(400).json({ error: 'invalid_booth_name' });
+
+    const location =
+      req.body?.location !== undefined
+        ? typeof req.body.location === 'string'
+          ? req.body.location.trim().slice(0, 120)
+          : ''
+        : booth.location || '';
 
     const enabled = req.body?.enabled !== undefined ? (req.body.enabled ? 1 : 0) : booth.enabled;
     const releaseChannel =
@@ -537,12 +959,13 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
         : booth.config_json;
 
     db.prepare(
-      `UPDATE booths SET name = ?, enabled = ?, release_channel = ?, owner_id = ?, config_json = ? WHERE id = ?`,
-    ).run(name, enabled, releaseChannel, nextOwnerId, configJson, booth.id);
+      `UPDATE booths SET name = ?, location = ?, enabled = ?, release_channel = ?, owner_id = ?, config_json = ? WHERE id = ?`,
+    ).run(name, location, enabled, releaseChannel, nextOwnerId, configJson, booth.id);
     return res.json({
       ok: true,
       id: booth.id,
       name,
+      location,
       enabled: Boolean(enabled),
       releaseChannel,
       ownerId: nextOwnerId,

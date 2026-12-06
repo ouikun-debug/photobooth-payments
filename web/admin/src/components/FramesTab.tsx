@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlignCenterHorizontal,
   ArrowDown,
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
+  Check,
   CheckCircle2,
   Columns2,
   Copy,
@@ -96,6 +99,12 @@ export function FramesTab({ role }: { role: AuthRole }) {
   const [frames, setFrames] = useState<FrameItem[]>([]);
   const [presets, setPresets] = useState<Record<string, PresetDef>>({});
   const [booths, setBooths] = useState<Array<{ id: string; name: string }>>([]);
+  const [activeSubTab, setActiveSubTab] = useState<'frames' | 'categories'>('frames');
+
+  // Modals & 3-Step Frame Wizard
+  const [categoryModalOpen, setCategoryModalOpen] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
 
   // New Category form
   const [catName, setCatName] = useState('');
@@ -184,7 +193,7 @@ export function FramesTab({ role }: { role: AuthRole }) {
     setError(null);
     setNotice(null);
     try {
-      await adminApi('/api/admin/categories', {
+      const created = await adminApi<{ id?: string }>('/api/admin/categories', {
         method: 'POST',
         body: JSON.stringify({
           name: catName.trim(),
@@ -196,6 +205,8 @@ export function FramesTab({ role }: { role: AuthRole }) {
       });
       setCatName('');
       await refreshCategories();
+      if (created?.id) setFrameCategoryId(created.id);
+      setCategoryModalOpen(false);
       setNotice('เพิ่มหมวดหมู่กรอบรูปเรียบร้อยแล้ว');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'เพิ่มหมวดหมู่ไม่สำเร็จ');
@@ -267,6 +278,12 @@ export function FramesTab({ role }: { role: AuthRole }) {
     setSyncDnpPair(false);
   }
 
+  function openNewFrameWizard() {
+    resetEditor();
+    setWizardStep(1);
+    setWizardOpen(true);
+  }
+
   function startEditingFrame(f: FrameItem) {
     const loadedSlots: FrameSlot[] =
       f.slots.length > 0
@@ -292,8 +309,8 @@ export function FramesTab({ role }: { role: AuthRole }) {
     setSelectedBoothIds(Array.isArray(f.boothIds) ? [...f.boothIds] : []);
     setShowCutLine(hasShared);
     setSyncDnpPair(hasShared);
-    setNotice(`กำลังแก้ไขกรอบรูป "${f.name}" — ปรับพิกัดช่องที่ต้องการแล้วกดบันทึกได้เลย`);
-    editorCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setWizardStep(2);
+    setWizardOpen(true);
   }
 
   function applyGeometryWithOptionalPairSync(
@@ -540,13 +557,14 @@ export function FramesTab({ role }: { role: AuthRole }) {
         await refreshFrames();
         setNotice(`อัปเดตกรอบรูป "${payload.name}" เรียบร้อยแล้ว (เครื่องบูธจะซิงค์อัตโนมัติ)`);
         resetEditor();
+        setWizardOpen(false);
       } else {
         await adminApi('/api/admin/frames', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        setFrameName('');
-        setOverlayDataUrl('');
+        resetEditor();
+        setWizardOpen(false);
         await refreshFrames();
         setNotice('เพิ่มกรอบรูปเรียบร้อยแล้ว (เครื่องบูธจะซิงค์อัตโนมัติ)');
       }
@@ -740,6 +758,10 @@ export function FramesTab({ role }: { role: AuthRole }) {
     );
   }
 
+  const editableCategories = isSuperAdmin ? categories : categories.filter((c) => !c.isShared);
+  const selectedCategoryObj = categories.find((c) => c.id === frameCategoryId);
+  const canProceedStep1 = Boolean(frameCategoryId && frameName.trim());
+
   return (
     <div className="stack">
       {error && <div className="banner error">{error}</div>}
@@ -762,69 +784,140 @@ export function FramesTab({ role }: { role: AuthRole }) {
         </div>
       )}
 
-      <div className="grid-2">
-        <div className="card">
-          <h2>เพิ่มหมวดหมู่กรอบรูปและราคา</h2>
-          <div className="stack">
-            <div className="grid-2">
-              <div className="field">
-                <label>ชื่อหมวดหมู่</label>
-                <input
-                  value={catName}
-                  onChange={(e) => setCatName(e.target.value)}
-                  placeholder="เช่น Classic 4-Cut, Pastel, VIP"
-                />
-              </div>
-              <div className="field">
-                <label>ราคาเริ่มต้น (บาท, ขั้นต่ำ 10)</label>
-                <input
-                  type="number"
-                  min={10}
-                  value={catPriceThb}
-                  onChange={(e) => setCatPriceThb(e.target.value)}
-                />
-              </div>
-            </div>
-            <label className="row" style={{ cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={catExtraEnabled}
-                onChange={(e) => setCatExtraEnabled(e.target.checked)}
-              />
-              <span>อนุญาตให้ลูกค้าซื้อใบปริ้นเพิ่มได้</span>
-            </label>
-            {catExtraEnabled && (
-              <div className="grid-2">
-                <div className="field">
-                  <label>ราคาใบปริ้นเพิ่มต่อใบ (บาท)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={catExtraPriceThb}
-                    onChange={(e) => setCatExtraPriceThb(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label>เพิ่มได้สูงสุด (ใบ)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={20}
-                    value={catMaxExtra}
-                    onChange={(e) => setCatMaxExtra(e.target.value)}
-                  />
-                </div>
-              </div>
-            )}
-            <button type="button" onClick={createCategory} disabled={busy || !catName.trim()}>
-              {busy ? <Loader2 size={14} className="spin" /> : <Plus size={14} />}{' '}
-              {busy ? busyLabel || 'กำลังบันทึก...' : 'เพิ่มหมวดหมู่'}
-            </button>
-          </div>
+      {/* List-First Top Bar: Segmented Switcher + Quick Action Buttons */}
+      <div className="page-action-bar">
+        <div className="seg-tabs" role="tablist" aria-label="หมวดหมู่และกรอบรูป">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'frames'}
+            className={`seg-tab ${activeSubTab === 'frames' ? 'active' : ''}`}
+            onClick={() => setActiveSubTab('frames')}
+          >
+            กรอบรูป ({frames.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'categories'}
+            className={`seg-tab ${activeSubTab === 'categories' ? 'active' : ''}`}
+            onClick={() => setActiveSubTab('categories')}
+          >
+            หมวดหมู่ &amp; ราคา ({categories.length})
+          </button>
         </div>
 
+        <div className="row">
+          <button type="button" className="secondary" onClick={() => setCategoryModalOpen(true)}>
+            <Plus size={14} /> เพิ่มหมวดหมู่
+          </button>
+          <button type="button" onClick={openNewFrameWizard}>
+            <Plus size={14} /> เพิ่มกรอบรูป
+          </button>
+        </div>
+      </div>
+
+      {/* Sub-tab 1: Frames List */}
+      {activeSubTab === 'frames' && (
         <div className="card">
-          <h2>หมวดหมู่ทั้งหมด ({categories.length})</h2>
+          <div className="between" style={{ marginBottom: 12 }}>
+            <div>
+              <h2 style={{ marginBottom: 2 }}>กรอบรูปทั้งหมด ({frames.length})</h2>
+              <span className="muted">
+                แตะ &quot;แก้ไขพิกัด&quot; เพื่อเปิด Stepper จัดช่องรูป หรือกด &quot;+ เพิ่มกรอบรูป&quot;
+              </span>
+            </div>
+          </div>
+
+          {frames.length === 0 ? (
+            <div className="chart-empty" style={{ flexDirection: 'column', gap: 10 }}>
+              <span>ยังไม่มีกรอบรูปในระบบ</span>
+              <button type="button" onClick={openNewFrameWizard}>
+                <Plus size={14} /> สร้างกรอบรูปแรก (3 ขั้นตอน)
+              </button>
+            </div>
+          ) : (
+            <div className="frame-catalog-grid">
+              {frames.map((f) => {
+                const shotCount = getRequiredShotCount(f.slots);
+                const shared = hasSharedPhotoSlots(f.slots);
+                const canEdit = isSuperAdmin || !f.isShared;
+                return (
+                  <div key={f.id} className="frame-catalog-card">
+                    {f.overlayUrl ? (
+                      <img src={f.overlayUrl} alt={f.name} className="frame-catalog-thumb" />
+                    ) : (
+                      <div
+                        className="frame-catalog-thumb"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: 'var(--muted)',
+                          fontSize: 11,
+                        }}
+                      >
+                        ไม่มี PNG
+                      </div>
+                    )}
+                    <div className="stack" style={{ gap: 6, flex: 1 }}>
+                      <div className="between" style={{ gap: 6 }}>
+                        <strong style={{ fontSize: 14 }}>{f.name}</strong>
+                        <span className={`badge ${f.enabled ? 'ok' : 'danger'}`}>
+                          {f.enabled ? 'เปิด' : 'ปิด'}
+                        </span>
+                      </div>
+                      <div className="row" style={{ gap: 5 }}>
+                        <span className="badge">
+                          {f.categoryName} ({formatBaht(f.priceSatang)})
+                        </span>
+                        {shared && <span className="badge ok">DNP 2 แถบ</span>}
+                        {f.isShared && !isSuperAdmin && <span className="badge">ส่วนกลาง</span>}
+                      </div>
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        {f.canvasWidth}×{f.canvasHeight}px ·{' '}
+                        {shared ? `ถ่าย ${shotCount} รูป (${f.slots.length} ช่อง)` : `${f.slots.length} ช่อง`}
+                        {f.boothIds && f.boothIds.length > 0 ? ` · ${f.boothIds.join(', ')}` : ''}
+                      </div>
+                      {canEdit && (
+                        <div className="row" style={{ gap: 6, marginTop: 2 }}>
+                          <button type="button" className="sm secondary" onClick={() => startEditingFrame(f)}>
+                            <Edit3 size={12} /> แก้ไขพิกัด
+                          </button>
+                          <button type="button" className="sm secondary" onClick={() => toggleFrame(f)}>
+                            {f.enabled ? 'ปิด' : 'เปิด'}
+                          </button>
+                          <button
+                            type="button"
+                            className="sm secondary"
+                            onClick={() => deleteFrame(f)}
+                            aria-label={`ลบ ${f.name}`}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sub-tab 2: Categories List */}
+      {activeSubTab === 'categories' && (
+        <div className="card">
+          <div className="between" style={{ marginBottom: 12 }}>
+            <div>
+              <h2 style={{ marginBottom: 2 }}>หมวดหมู่และราคา ({categories.length})</h2>
+              <span className="muted">กำหนดราคาเริ่มต้นและราคาใบปริ้นเพิ่มของแต่ละหมวด</span>
+            </div>
+            <button type="button" className="sm" onClick={() => setCategoryModalOpen(true)}>
+              <Plus size={13} /> เพิ่มหมวดหมู่
+            </button>
+          </div>
           <div className="table-wrap">
             <table>
               <thead>
@@ -882,7 +975,7 @@ export function FramesTab({ role }: { role: AuthRole }) {
                 {categories.length === 0 && (
                   <tr>
                     <td colSpan={5} className="muted">
-                      ยังไม่มีหมวดหมู่ กรุณาสร้างหมวดหมู่ก่อนเพิ่มกรอบรูป
+                      ยังไม่มีหมวดหมู่ กรุณากด &quot;+ เพิ่มหมวดหมู่&quot;
                     </td>
                   </tr>
                 )}
@@ -890,470 +983,667 @@ export function FramesTab({ role }: { role: AuthRole }) {
             </table>
           </div>
         </div>
-      </div>
+      )}
 
-      <div className="card" ref={editorCardRef}>
-        <div className="between" style={{ marginBottom: 12 }}>
-          <h2 style={{ margin: 0 }}>
-            {editingFrameId
-              ? `แก้ไขกรอบรูป: ${frameName || '(ไม่มีชื่อ)'}`
-              : 'สร้างกรอบรูปใหม่ & กำหนดตำแหน่งช่องรูป (Visual Slot Editor)'}
-          </h2>
-          {editingFrameId && (
-            <button type="button" className="sm secondary" onClick={resetEditor}>
-              <X size={13} /> ยกเลิกการแก้ไข (กลับไปสร้างกรอบใหม่)
-            </button>
-          )}
-        </div>
-
-        <div className="grid-split">
-          <div className="stack">
-            <div className="grid-2">
-              <div className="field">
-                <label>หมวดหมู่</label>
-                <select value={frameCategoryId} onChange={(e) => setFrameCategoryId(e.target.value)}>
-                  {(isSuperAdmin ? categories : categories.filter((c) => !c.isShared)).map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({formatBaht(c.price_satang)})
-                    </option>
-                  ))}
-                  {!isSuperAdmin && categories.filter((c) => !c.isShared).length === 0 && (
-                    <option value="">กรุณาสร้างหมวดหมู่ของร้านคุณก่อนด้านบน</option>
-                  )}
-                </select>
-              </div>
-              <div className="field">
-                <label>ชื่อกรอบรูป</label>
-                <input
-                  value={frameName}
-                  onChange={(e) => setFrameName(e.target.value)}
-                  placeholder="เช่น Rainbow Dreamin 2x6x2"
-                />
-              </div>
-            </div>
-
-            <div className="field">
-              <label>เลือกเลย์เอาต์สำเร็จรูป (Preset — รองรับ DNP ตัดกลาง 2x6×2)</label>
-              <div className="row">
-                {Object.entries(presets).map(([key, preset]) => (
-                  <button key={key} type="button" className="sm secondary" onClick={() => applyPreset(key)}>
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid-2">
-              <div className="field">
-                <label>กว้าง (px)</label>
-                <input
-                  type="number"
-                  value={canvasWidth}
-                  onChange={(e) => setCanvasWidth(Math.max(200, Number(e.target.value) || 600))}
-                />
-              </div>
-              <div className="field">
-                <label>สูง (px)</label>
-                <input
-                  type="number"
-                  value={canvasHeight}
-                  onChange={(e) => setCanvasHeight(Math.max(200, Number(e.target.value) || 1800))}
-                />
-              </div>
-            </div>
-
-            <div className="field">
-              <label>อัปโหลดไฟล์กรอบ PNG พื้นใส (Overlay — ระบบอ่านขนาดภาพให้อัตโนมัติ)</label>
-              <div className="row">
-                <label style={{ cursor: 'pointer' }}>
-                  <input
-                    type="file"
-                    accept="image/png,image/webp"
-                    style={{ display: 'none' }}
-                    onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (!f) return;
-                      await handleOverlayFileChange(f);
-                    }}
-                  />
-                  <span className="badge" style={{ padding: '8px 12px' }}>
-                    <Upload size={13} /> {activeOverlaySrc ? 'เปลี่ยนไฟล์ PNG' : 'เลือกไฟล์ PNG'}
-                  </span>
-                </label>
-                {overlayDataUrl && <span className="muted">เลือกไฟล์กรอบใหม่แล้ว</span>}
-                {!overlayDataUrl && existingOverlayUrl && <span className="muted">ใช้ไฟล์ Overlay เดิมอยู่</span>}
-              </div>
-            </div>
-
-            {/* DNP 2x6x2 Auto-Cut Helper Toolbar */}
-            <div className="dnp-toolbar">
-              <div className="row" style={{ gap: 10 }}>
-                <button type="button" className="sm secondary" onClick={mirrorLeftToRightDnp}>
-                  <Columns2 size={13} /> คัดลอกฝั่งซ้าย → ขวา (DNP 2×6×2)
+      {/* 3-Step Frame Wizard Sheet / Modal */}
+      {wizardOpen && (
+        <div className="sheet-backdrop" role="dialog" aria-modal="true" aria-label="ตัวช่วยสร้างและแก้ไขกรอบรูป">
+          <div className="sheet-panel wide" ref={editorCardRef}>
+            <div className="sheet-header">
+              <div className="sheet-header-row">
+                <h2>{editingFrameId ? `แก้ไขกรอบรูป: ${frameName || '(ไม่มีชื่อ)'}` : 'เพิ่มกรอบรูปใหม่ (3 ขั้นตอน)'}</h2>
+                <button
+                  type="button"
+                  className="sheet-close"
+                  onClick={() => {
+                    setWizardOpen(false);
+                    resetEditor();
+                  }}
+                  aria-label="ปิดหน้าต่าง"
+                >
+                  <X size={16} />
                 </button>
-                <label className="row" style={{ cursor: 'pointer', fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={syncDnpPair}
-                    onChange={(e) => setSyncDnpPair(e.target.checked)}
-                  />
-                  <span>
-                    <Link2 size={12} style={{ verticalAlign: -2 }} /> ซิงค์คู่ซ้าย-ขวาอัตโนมัติ
-                  </span>
-                </label>
-                <label className="row" style={{ cursor: 'pointer', fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={showCutLine}
-                    onChange={(e) => setShowCutLine(e.target.checked)}
-                  />
-                  <span>
-                    <Scissors size={12} style={{ verticalAlign: -2 }} /> เส้นตัดกลาง DNP 50%
-                  </span>
-                </label>
-              </div>
-              <span className="badge ok">
-                ถ่ายจริง {requiredShots} รูป · วางลง {slots.length} ช่อง
-                {isSharedLayout ? ' (แชร์รูปคู่)' : ''}
-              </span>
-            </div>
-
-            {/* Slot Selector & Fine-Tuning Inspector */}
-            <div
-              style={{
-                border: '1px solid var(--border)',
-                borderRadius: 10,
-                padding: 14,
-                background: '#fafbfc',
-              }}
-              className="stack"
-            >
-              <div className="between">
-                <div>
-                  <strong>เลือกช่องที่ต้องการปรับพิกัด ({slots.length} ช่อง)</strong>
-                  <div className="muted">
-                    สลับเลือกแก้ไขได้ทุกช่องโดยไม่ต้องลบช่องล่าสุด · สีป้ายตรงกัน = ใช้รูปถ่ายใบเดียวกัน
-                  </div>
-                </div>
-                <div className="row">
-                  <button type="button" className="sm secondary" onClick={addSmartSlot}>
-                    <Plus size={12} /> เพิ่มช่อง
-                  </button>
-                  <button type="button" className="sm secondary" onClick={duplicateSelectedSlot}>
-                    <Copy size={12} /> ทำสำเนาช่อง
-                  </button>
-                </div>
               </div>
 
-              {/* Slot Pills Selector */}
-              <div className="row" style={{ gap: 6 }}>
-                {slots.map((s, idx) => {
-                  const pIdx = getSlotPhotoIndex(s, idx);
-                  const col = photoColor(pIdx);
+              <div className="stepper-bar" role="tablist">
+                {(
+                  [
+                    { step: 1 as const, label: 'ข้อมูล & PNG' },
+                    { step: 2 as const, label: 'วางช่องรูป' },
+                    { step: 3 as const, label: 'ตรวจสอบ & บันทึก' },
+                  ] as const
+                ).map((item) => {
+                  const isActive = wizardStep === item.step;
+                  const isDone = wizardStep > item.step;
+                  const disabled = item.step > 1 && !canProceedStep1;
                   return (
                     <button
-                      key={idx}
+                      key={item.step}
                       type="button"
-                      className={`slot-pill ${idx === safeSelectedIdx ? 'active' : ''}`}
-                      onClick={() => setSelectedSlotIdx(idx)}
+                      className={`stepper-step ${isActive ? 'active' : isDone ? 'done' : ''}`}
+                      disabled={disabled}
+                      onClick={() => setWizardStep(item.step)}
                     >
-                      <span className="photo-dot" style={{ background: col }} />
-                      <span>ช่อง {idx + 1}</span>
-                      <span className="photo-tag" style={{ background: col }}>
-                        รูป #{pIdx + 1}
-                      </span>
-                      <span className="muted" style={{ fontSize: 11 }}>
-                        {s.x},{s.y}
-                      </span>
+                      <span className="stepper-num">{isDone ? <Check size={12} /> : item.step}</span>
+                      <span className="stepper-label">{item.label}</span>
                     </button>
                   );
                 })}
               </div>
+            </div>
 
-              {activeSlot && (
-                <>
-                  <div className="between" style={{ borderTop: '1px solid var(--border)', paddingTop: 10 }}>
-                    <div className="row" style={{ gap: 8 }}>
-                      <strong style={{ color: photoColor(activePhotoIdx) }}>
-                        กำลังปรับละเอียด: ช่องที่ {safeSelectedIdx + 1}
-                      </strong>
-                      <span className="photo-tag" style={{ background: photoColor(activePhotoIdx) }}>
-                        ใช้รูปถ่าย #{activePhotoIdx + 1}
-                      </span>
+            <div className="sheet-body">
+              {wizardStep === 1 && (
+                <div className="stack" style={{ gap: 14 }}>
+                  <div className="field">
+                    <div className="between" style={{ marginBottom: 4 }}>
+                      <label style={{ margin: 0 }}>1. หมวดหมู่และราคา</label>
+                      <button
+                        type="button"
+                        className="sm secondary"
+                        onClick={() => setCategoryModalOpen(true)}
+                      >
+                        <Plus size={12} /> สร้างหมวดใหม่
+                      </button>
                     </div>
-                    <div className="row">
-                      <button
-                        type="button"
-                        className="sm secondary"
-                        disabled={safeSelectedIdx === 0}
-                        onClick={() => moveSlotOrder(-1)}
-                        title="เลื่อนลำดับขึ้น"
-                      >
-                        <ArrowUp size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        className="sm secondary"
-                        disabled={safeSelectedIdx >= slots.length - 1}
-                        onClick={() => moveSlotOrder(1)}
-                        title="เลื่อนลำดับลง"
-                      >
-                        <ArrowDown size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        className="sm secondary"
-                        onClick={centerSelectedHorizontally}
-                        title={showCutLine ? 'จัดกึ่งกลางในแถบครึ่งซ้าย/ขวา' : 'จัดกึ่งกลางแนวนอน'}
-                      >
-                        <AlignCenterHorizontal size={12} /> {showCutLine ? 'กึ่งกลางแถบ' : 'กึ่งกลาง X'}
-                      </button>
-                      {safeSelectedIdx > 0 && (
-                        <button
-                          type="button"
-                          className="sm secondary"
-                          onClick={matchFirstSlotSize}
-                          title="ปรับกว้าง×สูงให้เท่ากับช่อง 1"
-                        >
-                          ขนาดเท่าช่อง 1
-                        </button>
+                    <select value={frameCategoryId} onChange={(e) => setFrameCategoryId(e.target.value)}>
+                      {editableCategories.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({formatBaht(c.price_satang)})
+                        </option>
+                      ))}
+                      {editableCategories.length === 0 && (
+                        <option value="">กรุณากด &quot;+ สร้างหมวดใหม่&quot; ก่อน</option>
                       )}
-                      {slots.length > 1 && (
-                        <button
-                          type="button"
-                          className="sm danger"
-                          onClick={() => {
-                            const next = slots.filter((_, i) => i !== safeSelectedIdx);
-                            setSlots(next);
-                            setSelectedSlotIdx(Math.max(0, safeSelectedIdx - 1));
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label>2. ชื่อกรอบรูป</label>
+                    <input
+                      value={frameName}
+                      onChange={(e) => setFrameName(e.target.value)}
+                      placeholder="เช่น Rainbow Dreamin 2x6x2"
+                    />
+                  </div>
+
+                  <div className="field">
+                    <label>3. อัปโหลดไฟล์กรอบ PNG พื้นใส (Overlay — ระบบอ่านขนาดภาพให้อัตโนมัติ)</label>
+                    <div className="row" style={{ gap: 12 }}>
+                      <label style={{ cursor: 'pointer' }}>
+                        <input
+                          type="file"
+                          accept="image/png,image/webp"
+                          style={{ display: 'none' }}
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            await handleOverlayFileChange(f);
                           }}
-                        >
-                          <Trash2 size={12} /> ลบช่อง {safeSelectedIdx + 1}
-                        </button>
+                        />
+                        <span className="badge" style={{ padding: '10px 14px', fontSize: 13 }}>
+                          <Upload size={14} style={{ marginRight: 6 }} />
+                          {activeOverlaySrc ? 'เปลี่ยนไฟล์ PNG' : 'เลือกไฟล์ PNG จากเครื่อง'}
+                        </span>
+                      </label>
+                      {activeOverlaySrc && (
+                        <div className="row" style={{ gap: 8 }}>
+                          <img
+                            src={activeOverlaySrc}
+                            alt="Overlay preview"
+                            style={{
+                              width: 44,
+                              height: 64,
+                              objectFit: 'contain',
+                              borderRadius: 6,
+                              background: '#0f172a',
+                              border: '1px solid var(--border)',
+                            }}
+                          />
+                          <span className="muted">
+                            {overlayDataUrl ? 'เลือกไฟล์ใหม่แล้ว' : 'ใช้ไฟล์เดิมอยู่'} ({canvasWidth}×{canvasHeight}px)
+                          </span>
+                        </div>
                       )}
                     </div>
                   </div>
 
-                  {/* Photo Number Selector for Shared Photo Mapping */}
                   <div className="field">
-                    <label>
-                      กำหนดเบอร์รูปถ่ายสำหรับช่องนี้ (เลือกเบอร์ซ้ำได้ เช่น ช่อง 1 และ ช่อง 4 ใช้ รูป #1 คู่กันสำหรับ DNP ตัดกลาง)
-                    </label>
-                    <div className="row" style={{ gap: 6 }}>
-                      {Array.from({ length: maxSelectablePhotoNum }, (_, pIdx) => {
-                        const isPicked = activePhotoIdx === pIdx;
-                        const col = photoColor(pIdx);
-                        return (
-                          <button
-                            key={pIdx}
-                            type="button"
-                            className="sm secondary"
-                            onClick={() => updateSlotProp(safeSelectedIdx, 'photoIndex', pIdx)}
-                            style={
-                              isPicked
-                                ? {
-                                    background: col,
-                                    borderColor: col,
-                                    color: '#fff',
-                                  }
-                                : undefined
-                            }
-                          >
-                            <span
-                              className="photo-dot"
-                              style={{ background: isPicked ? '#fff' : col, width: 7, height: 7 }}
-                            />
-                            รูป #{pIdx + 1}
-                          </button>
-                        );
-                      })}
+                    <label>4. เลย์เอาต์เริ่มต้น (Preset — รองรับ DNP ตัดกลาง 2×6×2)</label>
+                    <div className="row">
+                      {Object.entries(presets).map(([key, preset]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          className="sm secondary"
+                          onClick={() => applyPreset(key)}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
 
                   <div className="grid-2">
-                    {(
-                      [
-                        { prop: 'x', label: 'แกน X (ซ้าย -> ขวา px)' },
-                        { prop: 'y', label: 'แกน Y (บน -> ล่าง px)' },
-                        { prop: 'width', label: 'ความกว้าง Width (px)' },
-                        { prop: 'height', label: 'ความสูง Height (px)' },
-                      ] as const
-                    ).map(({ prop, label }) => (
-                      <div key={prop} className="field">
-                        <label>{label}</label>
-                        <div className="nudge-row">
-                          <button
-                            type="button"
-                            className="secondary nudge-btn"
-                            onClick={() => nudgeSelected(prop, -10)}
-                            title="-10px"
-                          >
-                            -10
-                          </button>
-                          <button
-                            type="button"
-                            className="secondary nudge-btn"
-                            onClick={() => nudgeSelected(prop, -1)}
-                            title="-1px"
-                          >
-                            -1
-                          </button>
+                    <div className="field">
+                      <label>ความกว้าง Canvas (px)</label>
+                      <input
+                        type="number"
+                        value={canvasWidth}
+                        onChange={(e) => setCanvasWidth(Math.max(200, Number(e.target.value) || 600))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>ความสูง Canvas (px)</label>
+                      <input
+                        type="number"
+                        value={canvasHeight}
+                        onChange={(e) => setCanvasHeight(Math.max(200, Number(e.target.value) || 1800))}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {wizardStep === 2 && (
+                <div className="grid-split">
+                  <div className="stack" style={{ alignItems: 'center' }}>
+                    <div className="row" style={{ justifyContent: 'center', gap: 6 }}>
+                      <button type="button" className="sm" onClick={() => setExpandedPreview(true)}>
+                        <Maximize2 size={12} /> ขยายเต็มจอ
+                      </button>
+                      <button type="button" className="sm secondary" onClick={cyclePreviewZoom}>
+                        <ZoomIn size={12} /> {Math.round(previewZoom * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        className="sm secondary"
+                        onClick={() => setPreviewBg((prev) => (prev === 'light' ? 'dark' : 'light'))}
+                      >
+                        <SunMoon size={12} /> {previewBg === 'light' ? 'สว่าง' : 'มืด'}
+                      </button>
+                      {activeOverlaySrc && (
+                        <button type="button" className="sm secondary" onClick={cycleOverlayOpacity}>
+                          <Eye size={12} /> {Math.round(overlayOpacity * 100)}%
+                        </button>
+                      )}
+                      <label className="row" style={{ cursor: 'pointer', fontSize: 12 }}>
+                        <input
+                          type="checkbox"
+                          checked={snapToGrid}
+                          onChange={(e) => setSnapToGrid(e.target.checked)}
+                        />
+                        <span>Snap 5px</span>
+                      </label>
+                    </div>
+                    <div className="frame-preview-scroll">{renderPreviewCanvas(previewScale)}</div>
+                  </div>
+
+                  <div className="stack">
+                    <div className="dnp-toolbar">
+                      <div className="row" style={{ gap: 8 }}>
+                        <button type="button" className="sm secondary" onClick={mirrorLeftToRightDnp}>
+                          <Columns2 size={13} /> คัดลอกซ้าย → ขวา (DNP)
+                        </button>
+                        <label className="row" style={{ cursor: 'pointer', fontSize: 12 }}>
                           <input
-                            type="number"
-                            value={activeSlot[prop]}
-                            onChange={(e) =>
-                              updateSlotProp(safeSelectedIdx, prop, Number(e.target.value) || 0)
-                            }
+                            type="checkbox"
+                            checked={syncDnpPair}
+                            onChange={(e) => setSyncDnpPair(e.target.checked)}
                           />
-                          <button
-                            type="button"
-                            className="secondary nudge-btn"
-                            onClick={() => nudgeSelected(prop, 1)}
-                            title="+1px"
-                          >
-                            +1
+                          <span>
+                            <Link2 size={12} style={{ verticalAlign: -2 }} /> ซิงค์คู่
+                          </span>
+                        </label>
+                        <label className="row" style={{ cursor: 'pointer', fontSize: 12 }}>
+                          <input
+                            type="checkbox"
+                            checked={showCutLine}
+                            onChange={(e) => setShowCutLine(e.target.checked)}
+                          />
+                          <span>
+                            <Scissors size={12} style={{ verticalAlign: -2 }} /> เส้นตัด 50%
+                          </span>
+                        </label>
+                      </div>
+                      <span className="badge ok">
+                        ถ่ายจริง {requiredShots} รูป · {slots.length} ช่อง
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        border: '1px solid var(--border)',
+                        borderRadius: 10,
+                        padding: 12,
+                        background: '#fafbfc',
+                      }}
+                      className="stack"
+                    >
+                      <div className="between">
+                        <strong>เลือกช่องที่ต้องการปรับ ({slots.length} ช่อง)</strong>
+                        <div className="row">
+                          <button type="button" className="sm secondary" onClick={addSmartSlot}>
+                            <Plus size={12} /> เพิ่มช่อง
                           </button>
-                          <button
-                            type="button"
-                            className="secondary nudge-btn"
-                            onClick={() => nudgeSelected(prop, 10)}
-                            title="+10px"
-                          >
-                            +10
+                          <button type="button" className="sm secondary" onClick={duplicateSelectedSlot}>
+                            <Copy size={12} /> สำเนา
                           </button>
                         </div>
                       </div>
-                    ))}
-                  </div>
 
-                  <div className="field">
-                    <label>องศาการเอียง Rotation ({activeSlot.rotation || 0}°)</label>
-                    <div className="nudge-row">
-                      <button
-                        type="button"
-                        className="secondary nudge-btn"
-                        onClick={() => nudgeSelected('rotation', -5)}
-                      >
-                        -5°
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary nudge-btn"
-                        onClick={() => nudgeSelected('rotation', -1)}
-                      >
-                        -1°
-                      </button>
-                      <input
-                        type="number"
-                        min={-180}
-                        max={180}
-                        value={activeSlot.rotation || 0}
-                        onChange={(e) =>
-                          updateSlotProp(safeSelectedIdx, 'rotation', Number(e.target.value) || 0)
-                        }
-                      />
-                      <button
-                        type="button"
-                        className="secondary nudge-btn"
-                        onClick={() => nudgeSelected('rotation', 1)}
-                      >
-                        +1°
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary nudge-btn"
-                        onClick={() => nudgeSelected('rotation', 5)}
-                      >
-                        +5°
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary nudge-btn"
-                        onClick={() => updateSlotProp(safeSelectedIdx, 'rotation', 0)}
-                      >
-                        0°
-                      </button>
+                      <div className="row" style={{ gap: 6 }}>
+                        {slots.map((s, idx) => {
+                          const pIdx = getSlotPhotoIndex(s, idx);
+                          const col = photoColor(pIdx);
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              className={`slot-pill ${idx === safeSelectedIdx ? 'active' : ''}`}
+                              onClick={() => setSelectedSlotIdx(idx)}
+                            >
+                              <span className="photo-dot" style={{ background: col }} />
+                              <span>ช่อง {idx + 1}</span>
+                              <span className="photo-tag" style={{ background: col }}>
+                                #{pIdx + 1}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {activeSlot && (
+                        <>
+                          <div
+                            className="between"
+                            style={{ borderTop: '1px solid var(--border)', paddingTop: 10 }}
+                          >
+                            <div className="row" style={{ gap: 6 }}>
+                              <strong style={{ color: photoColor(activePhotoIdx) }}>
+                                ช่องที่ {safeSelectedIdx + 1}
+                              </strong>
+                              <span className="photo-tag" style={{ background: photoColor(activePhotoIdx) }}>
+                                รูป #{activePhotoIdx + 1}
+                              </span>
+                            </div>
+                            <div className="row">
+                              <button
+                                type="button"
+                                className="sm secondary"
+                                disabled={safeSelectedIdx === 0}
+                                onClick={() => moveSlotOrder(-1)}
+                                title="เลื่อนลำดับขึ้น"
+                              >
+                                <ArrowUp size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="sm secondary"
+                                disabled={safeSelectedIdx >= slots.length - 1}
+                                onClick={() => moveSlotOrder(1)}
+                                title="เลื่อนลำดับลง"
+                              >
+                                <ArrowDown size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="sm secondary"
+                                onClick={centerSelectedHorizontally}
+                              >
+                                <AlignCenterHorizontal size={12} /> กึ่งกลาง
+                              </button>
+                              {safeSelectedIdx > 0 && (
+                                <button type="button" className="sm secondary" onClick={matchFirstSlotSize}>
+                                  เท่าช่อง 1
+                                </button>
+                              )}
+                              {slots.length > 1 && (
+                                <button
+                                  type="button"
+                                  className="sm danger"
+                                  onClick={() => {
+                                    const next = slots.filter((_, i) => i !== safeSelectedIdx);
+                                    setSlots(next);
+                                    setSelectedSlotIdx(Math.max(0, safeSelectedIdx - 1));
+                                  }}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="field">
+                            <label>เบอร์รูปถ่ายของช่องนี้ (เลือกซ้ำได้สำหรับ DNP 2 แถบ)</label>
+                            <div className="row" style={{ gap: 6 }}>
+                              {Array.from({ length: maxSelectablePhotoNum }, (_, pIdx) => {
+                                const isPicked = activePhotoIdx === pIdx;
+                                const col = photoColor(pIdx);
+                                return (
+                                  <button
+                                    key={pIdx}
+                                    type="button"
+                                    className="sm secondary"
+                                    onClick={() => updateSlotProp(safeSelectedIdx, 'photoIndex', pIdx)}
+                                    style={
+                                      isPicked
+                                        ? { background: col, borderColor: col, color: '#fff' }
+                                        : undefined
+                                    }
+                                  >
+                                    <span
+                                      className="photo-dot"
+                                      style={{ background: isPicked ? '#fff' : col, width: 7, height: 7 }}
+                                    />
+                                    #{pIdx + 1}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="grid-2">
+                            {(
+                              [
+                                { prop: 'x', label: 'X (px)' },
+                                { prop: 'y', label: 'Y (px)' },
+                                { prop: 'width', label: 'กว้าง W (px)' },
+                                { prop: 'height', label: 'สูง H (px)' },
+                              ] as const
+                            ).map(({ prop, label }) => (
+                              <div key={prop} className="field">
+                                <label>{label}</label>
+                                <div className="nudge-row">
+                                  <button
+                                    type="button"
+                                    className="secondary nudge-btn"
+                                    onClick={() => nudgeSelected(prop, -10)}
+                                  >
+                                    -10
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="secondary nudge-btn"
+                                    onClick={() => nudgeSelected(prop, -1)}
+                                  >
+                                    -1
+                                  </button>
+                                  <input
+                                    type="number"
+                                    value={activeSlot[prop]}
+                                    onChange={(e) =>
+                                      updateSlotProp(safeSelectedIdx, prop, Number(e.target.value) || 0)
+                                    }
+                                  />
+                                  <button
+                                    type="button"
+                                    className="secondary nudge-btn"
+                                    onClick={() => nudgeSelected(prop, 1)}
+                                  >
+                                    +1
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="secondary nudge-btn"
+                                    onClick={() => nudgeSelected(prop, 10)}
+                                  >
+                                    +10
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="field">
+                            <label>องศาเอียง ({activeSlot.rotation || 0}°)</label>
+                            <div className="nudge-row">
+                              <button
+                                type="button"
+                                className="secondary nudge-btn"
+                                onClick={() => nudgeSelected('rotation', -5)}
+                              >
+                                -5°
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary nudge-btn"
+                                onClick={() => nudgeSelected('rotation', -1)}
+                              >
+                                -1°
+                              </button>
+                              <input
+                                type="number"
+                                min={-180}
+                                max={180}
+                                value={activeSlot.rotation || 0}
+                                onChange={(e) =>
+                                  updateSlotProp(safeSelectedIdx, 'rotation', Number(e.target.value) || 0)
+                                }
+                              />
+                              <button
+                                type="button"
+                                className="secondary nudge-btn"
+                                onClick={() => nudgeSelected('rotation', 1)}
+                              >
+                                +1°
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary nudge-btn"
+                                onClick={() => nudgeSelected('rotation', 5)}
+                              >
+                                +5°
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary nudge-btn"
+                                onClick={() => updateSlotProp(safeSelectedIdx, 'rotation', 0)}
+                              >
+                                0°
+                              </button>
+                            </div>
+                          </div>
+                        </>
+                      )}
                     </div>
                   </div>
-                </>
+                </div>
+              )}
+
+              {wizardStep === 3 && (
+                <div className="stack" style={{ gap: 14 }}>
+                  <div
+                    style={{
+                      border: '1px solid var(--border)',
+                      borderRadius: 12,
+                      padding: 14,
+                      background: '#f8fafc',
+                      display: 'flex',
+                      gap: 16,
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div className="frame-preview-scroll" style={{ maxWidth: 180 }}>
+                      {renderPreviewCanvas(Math.min(160 / canvasWidth, 230 / canvasHeight))}
+                    </div>
+                    <div className="stack" style={{ gap: 6, flex: 1, minWidth: 200 }}>
+                      <strong style={{ fontSize: 16 }}>{frameName || '(ยังไม่ตั้งชื่อ)'}</strong>
+                      <div className="row">
+                        <span className="badge">
+                          หมวด: {selectedCategoryObj?.name || '—'} (
+                          {formatBaht(selectedCategoryObj?.price_satang || 0)})
+                        </span>
+                        <span className="badge ok">
+                          ถ่ายจริง {requiredShots} รูป · {slots.length} ช่อง
+                          {isSharedLayout ? ' (DNP 2 แถบ)' : ''}
+                        </span>
+                      </div>
+                      <div className="muted">
+                        ขนาดกรอบ: {canvasWidth} × {canvasHeight} px · Overlay:{' '}
+                        {activeOverlaySrc ? 'มีไฟล์ PNG แล้ว' : 'ไม่มีไฟล์ Overlay'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {booths.length > 0 && (
+                    <div className="field">
+                      <label>จำกัดเฉพาะเครื่องบูธ (ไม่เลือก = ใช้ได้ทุกเครื่อง)</label>
+                      <div className="row" style={{ gap: 10 }}>
+                        {booths.map((b) => (
+                          <label key={b.id} className="row" style={{ cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={selectedBoothIds.includes(b.id)}
+                              onChange={(e) =>
+                                setSelectedBoothIds((prev) =>
+                                  e.target.checked ? [...prev, b.id] : prev.filter((id) => id !== b.id),
+                                )
+                              }
+                            />
+                            <span>{b.name}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 
-            {booths.length > 0 && (
-              <div className="field">
-                <label>จำกัดเฉพาะเครื่องบูธ (ไม่เลือก = ใช้ได้ทุกเครื่อง)</label>
-                <div className="row">
-                  {booths.map((b) => (
-                    <label key={b.id} className="row" style={{ cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={selectedBoothIds.includes(b.id)}
-                        onChange={(e) =>
-                          setSelectedBoothIds((prev) =>
-                            e.target.checked ? [...prev, b.id] : prev.filter((id) => id !== b.id),
-                          )
-                        }
-                      />
-                      <span>{b.name}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={saveFrame}
-              disabled={busy || !frameName.trim() || !frameCategoryId}
-            >
-              {busy ? <Loader2 size={14} className="spin" /> : <Plus size={14} />}{' '}
-              {busy ? busyLabel || 'กำลังบันทึก...' : editingFrameId ? 'บันทึกการแก้ไขกรอบรูปนี้' : 'บันทึกกรอบรูปนี้'}
-            </button>
-          </div>
-
-          <div className="stack" style={{ alignItems: 'center' }}>
-            <div className="row" style={{ justifyContent: 'center', fontSize: 12 }}>
-              <span className="muted">
-                ลากเพื่อย้าย หรือดึงมุมขวาล่างเพื่อปรับขนาด ({canvasWidth}×{canvasHeight}px)
-              </span>
-            </div>
-            <div className="row" style={{ justifyContent: 'center', gap: 6 }}>
-              <button type="button" className="sm" onClick={() => setExpandedPreview(true)}>
-                <Maximize2 size={12} /> ขยายเต็มจอ (iPad/มือถือ)
-              </button>
-              <button type="button" className="sm secondary" onClick={cyclePreviewZoom}>
-                <ZoomIn size={12} /> ซูม {Math.round(previewZoom * 100)}%
-              </button>
-              <button
-                type="button"
-                className="sm secondary"
-                onClick={() => setPreviewBg((prev) => (prev === 'light' ? 'dark' : 'light'))}
-                title="สลับพื้นหลังสว่าง/มืด เพื่อให้เห็นขอบกรอบ PNG ชัดขึ้น"
-              >
-                <SunMoon size={12} /> พื้นหลัง: {previewBg === 'light' ? 'สว่าง' : 'มืด'}
-              </button>
-              {activeOverlaySrc && (
-                <button type="button" className="sm secondary" onClick={cycleOverlayOpacity}>
-                  <Eye size={12} /> Overlay: {Math.round(overlayOpacity * 100)}%
+            <div className="sheet-footer">
+              {wizardStep === 1 ? (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    setWizardOpen(false);
+                    resetEditor();
+                  }}
+                >
+                  ยกเลิก
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setWizardStep((s) => (s === 3 ? 2 : 1))}
+                >
+                  <ArrowLeft size={14} /> ย้อนกลับ
                 </button>
               )}
-              <label className="row" style={{ cursor: 'pointer', fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={snapToGrid}
-                  onChange={(e) => setSnapToGrid(e.target.checked)}
-                />
-                <span>Snap 5px</span>
-              </label>
-            </div>
 
-            <div className="frame-preview-scroll">{renderPreviewCanvas(previewScale)}</div>
+              {wizardStep < 3 ? (
+                <button
+                  type="button"
+                  disabled={wizardStep === 1 && !canProceedStep1}
+                  onClick={() => setWizardStep((s) => (s === 1 ? 2 : 3))}
+                >
+                  {wizardStep === 1 ? 'ถัดไป: วางช่องรูป' : 'ถัดไป: ตรวจสอบ'} <ArrowRight size={14} />
+                </button>
+              ) : (
+                <button type="button" onClick={saveFrame} disabled={busy || !canProceedStep1}>
+                  {busy ? <Loader2 size={14} className="spin" /> : <Check size={14} />}{' '}
+                  {busy ? busyLabel || 'กำลังบันทึก...' : editingFrameId ? 'บันทึกการแก้ไข' : 'บันทึกกรอบรูปนี้'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
+      {/* Quick 1-Step Modal for Creating Category */}
+      {categoryModalOpen && (
+        <div
+          className="sheet-backdrop"
+          style={{ zIndex: 70 }}
+          onClick={() => setCategoryModalOpen(false)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-header">
+              <div className="sheet-header-row">
+                <h2>เพิ่มหมวดหมู่กรอบรูปและราคา</h2>
+                <button
+                  type="button"
+                  className="sheet-close"
+                  onClick={() => setCategoryModalOpen(false)}
+                  aria-label="ปิด"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="sheet-body">
+              <div className="stack">
+                <div className="field">
+                  <label>ชื่อหมวดหมู่</label>
+                  <input
+                    value={catName}
+                    onChange={(e) => setCatName(e.target.value)}
+                    placeholder="เช่น Classic 4-Cut, DNP 2x6x2, VIP"
+                  />
+                </div>
+                <div className="field">
+                  <label>ราคาเริ่มต้น (บาท, ขั้นต่ำ 10)</label>
+                  <input
+                    type="number"
+                    min={10}
+                    value={catPriceThb}
+                    onChange={(e) => setCatPriceThb(e.target.value)}
+                  />
+                </div>
+                <label className="row" style={{ cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={catExtraEnabled}
+                    onChange={(e) => setCatExtraEnabled(e.target.checked)}
+                  />
+                  <span>อนุญาตให้ลูกค้าซื้อใบปริ้นเพิ่มได้</span>
+                </label>
+                {catExtraEnabled && (
+                  <div className="grid-2">
+                    <div className="field">
+                      <label>ราคาใบปริ้นเพิ่มต่อใบ (บาท)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={catExtraPriceThb}
+                        onChange={(e) => setCatExtraPriceThb(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>เพิ่มได้สูงสุด (ใบ)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={catMaxExtra}
+                        onChange={(e) => setCatMaxExtra(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="sheet-footer">
+              <button type="button" className="secondary" onClick={() => setCategoryModalOpen(false)}>
+                ยกเลิก
+              </button>
+              <button type="button" onClick={createCategory} disabled={busy || !catName.trim()}>
+                {busy ? <Loader2 size={14} className="spin" /> : <Plus size={14} />}{' '}
+                {busy ? 'กำลังบันทึก...' : 'บันทึกหมวดหมู่'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Screen Slot Fine-Tuning Modal (iPad / iPhone) */}
       {expandedPreview && (
-        <div className="frame-fullscreen-modal" role="dialog" aria-modal="true">
+        <div className="frame-fullscreen-modal" style={{ zIndex: 80 }} role="dialog" aria-modal="true">
           <div className="frame-fullscreen-bar">
             <div className="row" style={{ gap: 6 }}>
               {slots.map((s, idx) => {
@@ -1442,95 +1732,6 @@ export function FramesTab({ role }: { role: AuthRole }) {
           )}
         </div>
       )}
-
-      <div className="card">
-        <h2>กรอบรูปทั้งหมด ({frames.length})</h2>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>กรอบรูป</th>
-                <th>หมวดหมู่</th>
-                <th>ขนาด / ช่องรูป</th>
-                <th>เครื่องที่ใช้ได้</th>
-                <th>สถานะ</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {frames.map((f) => {
-                const shotCount = getRequiredShotCount(f.slots);
-                const shared = hasSharedPhotoSlots(f.slots);
-                return (
-                  <tr key={f.id}>
-                    <td>
-                      <div className="row">
-                        {f.overlayUrl && (
-                          <img
-                            src={f.overlayUrl}
-                            alt={f.name}
-                            style={{
-                              width: 28,
-                              height: 42,
-                              objectFit: 'contain',
-                              background: '#1e293b',
-                              borderRadius: 4,
-                            }}
-                          />
-                        )}
-                        <strong>{f.name}</strong>
-                        {shared && <span className="badge ok">DNP 2 แถบ</span>}
-                        {f.isShared && !isSuperAdmin && <span className="badge">ส่วนกลาง</span>}
-                      </div>
-                    </td>
-                    <td>
-                      {f.categoryName} ({formatBaht(f.priceSatang)})
-                    </td>
-                    <td>
-                      {f.canvasWidth}×{f.canvasHeight} ·{' '}
-                      {shared ? `ถ่าย ${shotCount} รูป (${f.slots.length} ช่อง)` : `${f.slots.length} ช่อง`}
-                    </td>
-                    <td className="muted">
-                      {f.boothIds && f.boothIds.length > 0 ? f.boothIds.join(', ') : 'ทุกเครื่อง'}
-                    </td>
-                    <td>
-                      <span className={`badge ${f.enabled ? 'ok' : 'danger'}`}>
-                        {f.enabled ? 'เปิด' : 'ปิด'}
-                      </span>
-                    </td>
-                    <td>
-                      {isSuperAdmin || !f.isShared ? (
-                        <div className="row">
-                          <button type="button" className="sm secondary" onClick={() => startEditingFrame(f)}>
-                            <Edit3 size={12} /> แก้ไขพิกัด
-                          </button>
-                          <button type="button" className="sm secondary" onClick={() => toggleFrame(f)}>
-                            {f.enabled ? 'ปิด' : 'เปิด'}
-                          </button>
-                          <button type="button" className="sm secondary" onClick={() => deleteFrame(f)}>
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="muted" style={{ fontSize: 12 }}>
-                          ส่วนกลาง
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-              {frames.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="muted">
-                    ยังไม่มีกรอบรูป
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
     </div>
   );
 }

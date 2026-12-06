@@ -333,6 +333,56 @@ test('live Booth Bridge process enforces DNS-rebinding Host guard, caches assets
   assert.ok(!savedEnvText.startsWith('\uFEFF'), '.env.agent must be UTF-8 without BOM');
   assert.match(savedEnvText, /PRINTER_NAME="Canon SELPHY CP1500"/);
   assert.match(savedEnvText, /AUTO_OTA_UPDATE=true/);
+
+  // 6. Loopback /api/security-snapshot proxy validates input, enforces opt-in, and forwards to Central
+  const badSnapRes = await fetch(`${bridgeUrl}/api/security-snapshot`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trigger: 'session_start' }),
+  });
+  assert.equal(badSnapRes.status, 400);
+
+  // Disabled by default -> Central skips cleanly
+  const skippedBridgeSnap = await fetch(`${bridgeUrl}/api/security-snapshot`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trigger: 'session_start', imageDataUrl: TINY_PNG }),
+  });
+  assert.equal(skippedBridgeSnap.status, 200);
+  const skippedBridgeJson = await skippedBridgeSnap.json();
+  assert.equal(skippedBridgeJson.skipped, 'security_snapshot_disabled');
+
+  // Enable opt-in on Central -> Bridge forwards and stores snapshot
+  await fetch(`${centralUrl}/api/admin/booths/booth-int`, {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      configOverride: {
+        security: {
+          snapshotOnSessionEnabled: true,
+          snapshotOnAbandonEnabled: false,
+          retentionHours: 12,
+        },
+      },
+    }),
+  });
+
+  const savedBridgeSnap = await fetch(`${bridgeUrl}/api/security-snapshot`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trigger: 'session_start', imageDataUrl: TINY_PNG, note: 'bridge_walkin' }),
+  });
+  assert.equal(savedBridgeSnap.status, 201);
+  const savedBridgeJson = await savedBridgeSnap.json();
+  assert.equal(savedBridgeJson.ok, true);
+  assert.ok(savedBridgeJson.id);
+
+  // Verify snapshot appears in Central Admin list
+  const snapsList = await (
+    await fetch(`${centralUrl}/api/admin/security-snapshots?boothId=booth-int`, { headers: adminHeaders })
+  ).json();
+  assert.equal(snapsList.snapshots.length, 1);
+  assert.equal(snapsList.snapshots[0].note, 'bridge_walkin');
 });
 
 test('bridge env-store validates URLs, rejects non-loopback DSLR, and preserves token', () => {

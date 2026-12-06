@@ -3,6 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Photo Booth Studio — ระบบบริหารจัดการตู้ถ่ายภาพอัตโนมัติ ยอดขาย PromptPay กรอบรูป สถิติแบบเรียลไทม์ และการจัดการเครื่องบูธ"
+    />
     <meta name="theme-color" content="#0f766e" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -12,9 +16,62 @@
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon.svg" />
     <title>Photo Booth Studio — Admin Dashboard</title>
+    <style>
+      body {
+        margin: 0;
+        background: #f4f6f9;
+        color: #111827;
+        font-family:
+          Inter,
+          'Noto Sans Thai',
+          system-ui,
+          -apple-system,
+          sans-serif;
+      }
+      .boot-shell-top {
+        background: #0f172a;
+        color: #f8fafc;
+        padding: 14px 24px;
+        font-size: 16px;
+        font-weight: 700;
+      }
+      .boot-shell-body {
+        max-width: 1280px;
+        margin: 18px auto;
+        padding: 0 16px;
+      }
+      .boot-shell-bar {
+        height: 44px;
+        border-radius: 10px;
+        background: #e2e8f0;
+        margin-bottom: 14px;
+      }
+      .boot-shell-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+        gap: 12px;
+      }
+      .boot-shell-card {
+        height: 98px;
+        border-radius: 12px;
+        background: #ffffff;
+        border: 1px solid #dfe5ec;
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-shell-top">Photo Booth Studio</div>
+      <div class="boot-shell-body">
+        <div class="boot-shell-bar"></div>
+        <div class="boot-shell-grid">
+          <div class="boot-shell-card"></div>
+          <div class="boot-shell-card"></div>
+          <div class="boot-shell-card"></div>
+          <div class="boot-shell-card"></div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

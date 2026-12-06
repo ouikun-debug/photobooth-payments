@@ -54,6 +54,12 @@ export interface BoothConfig {
   catalog?: {
     includeCentralFrames?: boolean;
   };
+  security?: {
+    snapshotOnSessionEnabled: boolean;
+    snapshotOnAbandonEnabled: boolean;
+    retentionHours: number;
+    noticeText: string;
+  };
 }
 
 export type AuthRole = 'superadmin' | 'owner';

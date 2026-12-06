@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { openDatabase } from '../src/server/db.mjs';
 import { createMediaStore } from '../src/server/storage.mjs';
 import { createBackupManager } from '../src/server/backup.mjs';
@@ -1558,4 +1560,728 @@ test('DNP 2x6x2 shared photoIndex frame validation, persistence, presets, and le
   const afterLegacy = await (await fetch(`${env.baseUrl}/api/admin/frames`, { headers: authHeaders })).json();
   const legacySaved = afterLegacy.find((f) => f.id === legacyCreated.id);
   assert.equal(legacySaved.slots[0].photoIndex, undefined);
+});
+
+test('executive overview analytics tracks top frames, location ranking, download portal views/downloads, and walk-in funnel', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Register two booths with locations
+  const b1 = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-a', name: 'Siam Booth', location: 'Siam Center 2F' }),
+    })
+  ).json();
+  const b2 = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-b', name: 'Cafe Booth', location: 'Ari Cafe 1F' }),
+    })
+  ).json();
+
+  const b1Headers = { Authorization: `Bearer ${b1.deviceToken}`, 'Content-Type': 'application/json' };
+  const b2Headers = { Authorization: `Bearer ${b2.deviceToken}`, 'Content-Type': 'application/json' };
+
+  // Create category & two frames
+  await fetch(`${env.baseUrl}/api/admin/categories`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ id: 'cat-top', name: 'Double Strip', priceSatang: 12000 }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      id: 'frm-hit',
+      categoryId: 'cat-top',
+      name: 'Bestseller Pink',
+      slots: [{ x: 10, y: 10, width: 100, height: 100 }],
+    }),
+  });
+  await fetch(`${env.baseUrl}/api/admin/frames`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      id: 'frm-alt',
+      categoryId: 'cat-top',
+      name: 'Classic White',
+      slots: [{ x: 10, y: 10, width: 100, height: 100 }],
+    }),
+  });
+
+  // Create cashier tickets for paid orders
+  const t1 = await (
+    await fetch(`${env.baseUrl}/api/admin/tickets`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ quantity: 3, categoryId: 'cat-top' }),
+    })
+  ).json();
+
+  // Send walk-in funnel events (4 starts, 1 frame selection, 1 payment open, 1 canceled)
+  const tel1 = await fetch(`${env.baseUrl}/api/booths/booth-a/telemetry`, {
+    method: 'POST',
+    headers: b1Headers,
+    body: JSON.stringify({
+      events: [
+        { category: 'ux_funnel', severity: 'info', code: 'session_start', message: 'start 1' },
+        { category: 'ux_funnel', severity: 'info', code: 'session_start', message: 'start 2' },
+        { category: 'ux_funnel', severity: 'info', code: 'session_start', message: 'start 3' },
+        { category: 'ux_funnel', severity: 'info', code: 'frame_selected', message: 'frame' },
+        { category: 'ux_funnel', severity: 'info', code: 'payment_opened', message: 'pay' },
+        { category: 'ux_funnel', severity: 'info', code: 'payment_canceled', message: 'cancel' },
+      ],
+    }),
+  });
+  assert.equal(tel1.status, 202);
+  const tel2 = await fetch(`${env.baseUrl}/api/booths/booth-b/telemetry`, {
+    method: 'POST',
+    headers: b2Headers,
+    body: JSON.stringify({
+      events: [{ category: 'ux_funnel', severity: 'info', code: 'session_start', message: 'start b1' }],
+    }),
+  });
+  assert.equal(tel2.status, 202);
+
+  // Complete 2 paid orders on booth-a (frm-hit) and 1 on booth-b (frm-alt)
+  const o1 = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-a/orders`, {
+      method: 'POST',
+      headers: b1Headers,
+      body: JSON.stringify({ frameId: 'frm-hit', ticketCode: t1.tickets[0].code }),
+    })
+  ).json();
+  const o2 = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-a/orders`, {
+      method: 'POST',
+      headers: b1Headers,
+      body: JSON.stringify({ frameId: 'frm-hit', ticketCode: t1.tickets[1].code }),
+    })
+  ).json();
+  await fetch(`${env.baseUrl}/api/booths/booth-b/orders`, {
+    method: 'POST',
+    headers: b2Headers,
+    body: JSON.stringify({ frameId: 'frm-alt', ticketCode: t1.tickets[2].code }),
+  });
+
+  // Upload session for o1, visit portal, download file with ?download=1, and send email
+  const sess = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-a/sessions`, {
+      method: 'POST',
+      headers: b1Headers,
+      body: JSON.stringify({
+        orderId: o1.orderId,
+        compositeDataUrl: TINY_PNG_DATA_URL,
+        photoDataUrls: [TINY_PNG_DATA_URL],
+      }),
+    })
+  ).json();
+  assert.ok(sess.downloadToken);
+
+  const portalRes = await fetch(`${env.baseUrl}/d/${sess.downloadToken}`);
+  assert.equal(portalRes.status, 200);
+  const inlineRes = await fetch(`${env.baseUrl}/api/public/download/${sess.downloadToken}/file/composite`);
+  assert.equal(inlineRes.status, 200);
+  const dlRes = await fetch(
+    `${env.baseUrl}/api/public/download/${sess.downloadToken}/file/composite?download=1`,
+  );
+  assert.equal(dlRes.status, 200);
+  const emailRes = await fetch(`${env.baseUrl}/api/public/download/${sess.downloadToken}/email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'guest@example.com' }),
+  });
+  assert.equal(emailRes.status, 200);
+
+  // Verify enhanced overview analytics
+  const overview = await (await fetch(`${env.baseUrl}/api/admin/overview`, { headers: adminHeaders })).json();
+
+  assert.equal(overview.totals.paid_orders, 3);
+  assert.equal(overview.downloads.total_sessions, 1);
+  assert.equal(overview.downloads.scanned_sessions, 1);
+  assert.equal(overview.downloads.scan_rate_pct, 100);
+  assert.equal(overview.downloads.total_portal_views, 1);
+  assert.equal(overview.downloads.total_downloads, 1);
+  assert.equal(overview.downloads.total_emails_sent, 1);
+
+  assert.equal(overview.funnel.sessions_started, 4);
+  assert.equal(overview.funnel.frames_selected, 1);
+  assert.equal(overview.funnel.payment_started, 1);
+  assert.equal(overview.funnel.payment_canceled, 1);
+  assert.equal(overview.funnel.payment_paid, 3);
+  assert.equal(overview.funnel.abandoned_count, 1);
+  assert.equal(overview.funnel.conversion_rate_pct, 75);
+
+  assert.equal(overview.topFrames[0].frame_id, 'frm-hit');
+  assert.equal(overview.topFrames[0].paid_orders, 2);
+  assert.equal(overview.topFrames[1].frame_id, 'frm-alt');
+  assert.equal(overview.topCategories[0].category_id, 'cat-top');
+
+  // Booth ranking: booth-a has 2 paid orders -> ranked first with location
+  assert.equal(overview.booths[0].id, 'booth-a');
+  assert.equal(overview.booths[0].location, 'Siam Center 2F');
+  assert.equal(overview.booths[0].walkin_sessions, 3);
+  assert.equal(overview.booths[0].total_downloads, 1);
+  assert.ok(Array.isArray(overview.dailySeries) && overview.dailySeries.length >= 1);
+  assert.equal(overview.hourlySeries.length, 24);
+  assert.ok(o2.orderId);
+});
+
+test('opt-in security snapshots enforce booth config, authenticated admin access, manual delete, and expiry cleanup', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  const b = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-sec', name: 'Security Test Booth' }),
+    })
+  ).json();
+  const boothHeaders = { Authorization: `Bearer ${b.deviceToken}`, 'Content-Type': 'application/json' };
+
+  // 1. Disabled by default -> server skips without storing
+  const skippedRes = await fetch(`${env.baseUrl}/api/booths/booth-sec/security-snapshots`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ trigger: 'session_start', imageDataUrl: TINY_PNG_DATA_URL }),
+  });
+  assert.equal(skippedRes.status, 200);
+  const skippedJson = await skippedRes.json();
+  assert.equal(skippedJson.skipped, 'security_snapshot_disabled');
+
+  // 2. Enable opt-in security snapshots for this booth
+  const patchRes = await fetch(`${env.baseUrl}/api/admin/booths/booth-sec`, {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      configOverride: {
+        security: {
+          snapshotOnSessionEnabled: true,
+          snapshotOnAbandonEnabled: true,
+          retentionHours: 24,
+          noticeText: 'พื้นที่นี้มีการบันทึกภาพเพื่อความปลอดภัย',
+        },
+      },
+    }),
+  });
+  assert.equal(patchRes.status, 200);
+
+  // 3. Upload two snapshots
+  const snap1Res = await fetch(`${env.baseUrl}/api/booths/booth-sec/security-snapshots`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ trigger: 'session_start', dataUrl: TINY_PNG_DATA_URL, note: 'walkin' }),
+  });
+  assert.equal(snap1Res.status, 201);
+  const snap1 = await snap1Res.json();
+
+  const snap2Res = await fetch(`${env.baseUrl}/api/booths/booth-sec/security-snapshots`, {
+    method: 'POST',
+    headers: boothHeaders,
+    body: JSON.stringify({ trigger: 'payment_abandoned', dataUrl: TINY_PNG_DATA_URL, note: 'qr_expired' }),
+  });
+  assert.equal(snap2Res.status, 201);
+  const snap2 = await snap2Res.json();
+
+  // 4. Unauthenticated access rejected; authenticated admin lists & downloads image
+  const unauthImg = await fetch(`${env.baseUrl}/api/admin/security-snapshots/${snap1.id}/image`);
+  assert.equal(unauthImg.status, 401);
+
+  const listRes = await (
+    await fetch(`${env.baseUrl}/api/admin/security-snapshots`, { headers: adminHeaders })
+  ).json();
+  assert.equal(listRes.snapshots.length, 2);
+
+  const imgRes = await fetch(`${env.baseUrl}/api/admin/security-snapshots/${snap1.id}/image`, {
+    headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+  });
+  assert.equal(imgRes.status, 200);
+  assert.match(imgRes.headers.get('content-type') || '', /image\/png/);
+
+  // 5. Manual delete removes DB row + file
+  const delRes = await fetch(`${env.baseUrl}/api/admin/security-snapshots/${snap1.id}`, {
+    method: 'DELETE',
+    headers: adminHeaders,
+  });
+  assert.equal(delRes.status, 200);
+
+  // 6. Expiry cleanup worker deletes expired snapshot + file from disk
+  const row2 = env.db.prepare(`SELECT image_path FROM security_snapshots WHERE id = ?`).get(snap2.id);
+  const abs2 = env.mediaStore.resolveSafePath(row2.image_path);
+  assert.equal(fs.existsSync(abs2), true);
+
+  env.db
+    .prepare(`UPDATE security_snapshots SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`)
+    .run(snap2.id);
+  const worker = createCleanupWorker({
+    db: env.db,
+    stripe: env.stripe,
+    mediaStore: env.mediaStore,
+  });
+  await worker.runOnce();
+  assert.equal(fs.existsSync(abs2), false);
+  const afterPurge = env.db.prepare(`SELECT id FROM security_snapshots WHERE id = ?`).get(snap2.id);
+  assert.equal(afterPurge, undefined);
+});
+
+function rawHttpGet(baseUrl, reqPath, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(reqPath, baseUrl);
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: url.pathname + url.search,
+        method: 'GET',
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () =>
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          }),
+        );
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('admin SPA static delivery: Brotli/Gzip compression, immutable asset caching, COOP/HSTS security headers, path traversal guard, and zero-401 /session-status', async (t) => {
+  const tmpDistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-admin-dist-test-'));
+  const assetsDir = path.join(tmpDistDir, 'assets');
+  fs.mkdirSync(assetsDir, { recursive: true });
+  const sampleHtml =
+    '<!doctype html><html><head><meta name="description" content="Photobooth Admin"></head><body><div id="root">Boot Shell</div></body></html>';
+  const sampleJs = `console.log(${JSON.stringify('photobooth-admin-bundle-'.repeat(40))});`;
+  const sampleCss = `.kpi-card{min-height:98px;display:flex;}\n`.repeat(30);
+  fs.writeFileSync(path.join(tmpDistDir, 'index.html'), sampleHtml, 'utf8');
+  fs.writeFileSync(path.join(tmpDistDir, 'sw.js'), 'self.addEventListener("install", () => {});', 'utf8');
+  fs.writeFileSync(path.join(assetsDir, 'index-HASH1234.js'), sampleJs, 'utf8');
+  fs.writeFileSync(path.join(assetsDir, 'index-HASH1234.css'), sampleCss, 'utf8');
+
+  const env = await startTestServer({
+    nodeEnv: 'production',
+    secureCookie: false,
+    adminDistDir: tmpDistDir,
+  });
+  t.after(async () => {
+    await env.close();
+    fs.rmSync(tmpDistDir, { recursive: true, force: true });
+  });
+
+  // 1. GET / with Accept-Encoding: br returns Brotli + no-cache + security headers (COOP + HSTS)
+  const rootBr = await rawHttpGet(env.baseUrl, '/', { 'Accept-Encoding': 'br, gzip' });
+  assert.equal(rootBr.status, 200);
+  assert.equal(rootBr.headers['content-encoding'], 'br');
+  assert.equal(rootBr.headers['cache-control'], 'no-cache');
+  assert.equal(rootBr.headers['cross-origin-opener-policy'], 'same-origin');
+  assert.equal(rootBr.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
+  assert.equal(rootBr.headers['x-frame-options'], 'DENY');
+  assert.equal(rootBr.headers['x-content-type-options'], 'nosniff');
+  assert.match(String(rootBr.headers.vary || ''), /Accept-Encoding/i);
+  const decompressedHtml = zlib.brotliDecompressSync(rootBr.body).toString('utf8');
+  assert.equal(decompressedHtml, sampleHtml);
+
+  // 2. GET / with Accept-Encoding: gzip falls back cleanly to Gzip
+  const rootGzip = await rawHttpGet(env.baseUrl, '/', { 'Accept-Encoding': 'gzip' });
+  assert.equal(rootGzip.status, 200);
+  assert.equal(rootGzip.headers['content-encoding'], 'gzip');
+  assert.equal(zlib.gunzipSync(rootGzip.body).toString('utf8'), sampleHtml);
+
+  // 3. Hashed JS & CSS assets return 1-year immutable Cache-Control + Brotli compression
+  const jsBr = await rawHttpGet(env.baseUrl, '/assets/index-HASH1234.js', { 'Accept-Encoding': 'br' });
+  assert.equal(jsBr.status, 200);
+  assert.equal(jsBr.headers['content-encoding'], 'br');
+  assert.equal(jsBr.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.match(String(jsBr.headers['content-type'] || ''), /application\/javascript/);
+  assert.equal(zlib.brotliDecompressSync(jsBr.body).toString('utf8'), sampleJs);
+  assert.ok(jsBr.body.length < Buffer.byteLength(sampleJs), 'Brotli payload should be smaller than raw JS');
+
+  const cssGzip = await rawHttpGet(env.baseUrl, '/assets/index-HASH1234.css', { 'Accept-Encoding': 'gzip' });
+  assert.equal(cssGzip.status, 200);
+  assert.equal(cssGzip.headers['content-encoding'], 'gzip');
+  assert.equal(cssGzip.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.equal(zlib.gunzipSync(cssGzip.body).toString('utf8'), sampleCss);
+
+  // 4. Service Worker /sw.js MUST stay no-cache (never immutable)
+  const swRes = await rawHttpGet(env.baseUrl, '/sw.js', { 'Accept-Encoding': 'identity' });
+  assert.equal(swRes.status, 200);
+  assert.equal(swRes.headers['cache-control'], 'no-cache');
+
+  // 5. Path traversal via /assets/..%2Findex.html is rejected (404)
+  const travRes = await rawHttpGet(env.baseUrl, '/assets/..%2Findex.html', { 'Accept-Encoding': 'br' });
+  assert.equal(travRes.status, 404);
+
+  // 6. GET /api/admin/session-status returns 200 (never noisy 401) when unauthenticated,
+  //    while /api/admin/session keeps returning 401 for backward compatibility
+  const unauthStatusRes = await fetch(`${env.baseUrl}/api/admin/session-status`);
+  assert.equal(unauthStatusRes.status, 200);
+  assert.equal(unauthStatusRes.headers.get('cache-control'), 'no-store');
+  const unauthStatus = await unauthStatusRes.json();
+  assert.deepEqual(unauthStatus, { authenticated: false, role: null, owner: null });
+
+  const unauthLegacy = await fetch(`${env.baseUrl}/api/admin/session`);
+  assert.equal(unauthLegacy.status, 401);
+
+  // 7. Authenticated Super Admin & Owner both resolve cleanly on /api/admin/session-status
+  const superStatus = await (
+    await fetch(`${env.baseUrl}/api/admin/session-status`, {
+      headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+    })
+  ).json();
+  assert.deepEqual(superStatus, { authenticated: true, role: 'superadmin', owner: null });
+
+  const code = await (
+    await fetch(`${env.baseUrl}/api/admin/activation-codes`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note: 'Session status test' }),
+    })
+  ).json();
+  const regRes = await fetch(`${env.baseUrl}/api/admin/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      activationCode: code.code,
+      email: 'status-owner@shop.com',
+      password: 'password1234',
+      displayName: 'Status Owner',
+      boothName: 'Status Booth',
+    }),
+  });
+  const ownerCookie = (regRes.headers.get('set-cookie') || '').split(';')[0];
+  const ownerStatus = await (
+    await fetch(`${env.baseUrl}/api/admin/session-status`, {
+      headers: { Cookie: ownerCookie },
+    })
+  ).json();
+  assert.equal(ownerStatus.authenticated, true);
+  assert.equal(ownerStatus.role, 'owner');
+  assert.equal(ownerStatus.owner.email, 'status-owner@shop.com');
+});
+
+test('security snapshots: separate session/abandon toggles, global vs booth override, >256KB payload bypass, and multi-tenant RBAC isolation', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const superHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Register Owner A and Owner B with their own booths
+  const createOwner = async (email, displayName, boothName) => {
+    const code = await (
+      await fetch(`${env.baseUrl}/api/admin/activation-codes`, {
+        method: 'POST',
+        headers: superHeaders,
+        body: JSON.stringify({ note: displayName }),
+      })
+    ).json();
+    const res = await fetch(`${env.baseUrl}/api/admin/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        activationCode: code.code,
+        email,
+        password: 'strongpassword123',
+        displayName,
+        boothName,
+      }),
+    });
+    assert.equal(res.status, 201);
+    const cookie = (res.headers.get('set-cookie') || '').split(';')[0];
+    const body = await res.json();
+    return {
+      owner: body.owner,
+      boothId: body.booth.id,
+      boothToken: body.booth.deviceToken,
+      adminHeaders: { Cookie: cookie, 'Content-Type': 'application/json' },
+      boothHeaders: { Authorization: `Bearer ${body.booth.deviceToken}`, 'Content-Type': 'application/json' },
+    };
+  };
+
+  const ownerA = await createOwner('sec-a@shop.com', 'Owner A', 'Booth A');
+  const ownerB = await createOwner('sec-b@shop.com', 'Owner B', 'Booth B');
+
+  // 1. Global config enables session_start only (abandon stays false)
+  const globalPatch = await fetch(`${env.baseUrl}/api/admin/settings`, {
+    method: 'PUT',
+    headers: superHeaders,
+    body: JSON.stringify({
+      security: {
+        snapshotOnSessionEnabled: true,
+        snapshotOnAbandonEnabled: false,
+        retentionHours: 24,
+      },
+    }),
+  });
+  assert.equal(globalPatch.status, 200);
+
+  // Booth A inherits global: session_start succeeds, payment_abandoned is skipped
+  const aSessionOk = await fetch(`${env.baseUrl}/api/booths/${ownerA.boothId}/security-snapshots`, {
+    method: 'POST',
+    headers: ownerA.boothHeaders,
+    body: JSON.stringify({ trigger: 'session_start', imageDataUrl: TINY_PNG_DATA_URL, note: 'owner-a-snap' }),
+  });
+  assert.equal(aSessionOk.status, 201);
+  const snapA = await aSessionOk.json();
+
+  const aAbandonSkip = await fetch(`${env.baseUrl}/api/booths/${ownerA.boothId}/security-snapshots`, {
+    method: 'POST',
+    headers: ownerA.boothHeaders,
+    body: JSON.stringify({ trigger: 'payment_abandoned', imageDataUrl: TINY_PNG_DATA_URL }),
+  });
+  assert.equal(aAbandonSkip.status, 200);
+  assert.equal((await aAbandonSkip.json()).skipped, 'security_snapshot_disabled');
+
+  // 2. Booth B overrides global: disables session_start, enables payment_abandoned
+  await fetch(`${env.baseUrl}/api/admin/booths/${ownerB.boothId}`, {
+    method: 'PATCH',
+    headers: ownerB.adminHeaders,
+    body: JSON.stringify({
+      configOverride: {
+        security: {
+          snapshotOnSessionEnabled: false,
+          snapshotOnAbandonEnabled: true,
+        },
+      },
+    }),
+  });
+  const bSessionSkip = await fetch(`${env.baseUrl}/api/booths/${ownerB.boothId}/security-snapshots`, {
+    method: 'POST',
+    headers: ownerB.boothHeaders,
+    body: JSON.stringify({ trigger: 'session_start', imageDataUrl: TINY_PNG_DATA_URL }),
+  });
+  assert.equal(bSessionSkip.status, 200);
+  assert.equal((await bSessionSkip.json()).skipped, 'security_snapshot_disabled');
+
+  // 3. Large >256KB PNG data URL bypasses default 256kb JSON limit and saves cleanly via 2mb route parser
+  const largePngBuf = Buffer.concat([
+    Buffer.from(TINY_PNG_DATA_URL.split(',')[1], 'base64'),
+    Buffer.alloc(300 * 1024, 0x41),
+  ]);
+  const largeDataUrl = `data:image/png;base64,${largePngBuf.toString('base64')}`;
+  assert.ok(Buffer.byteLength(largeDataUrl) > 350_000, 'payload should exceed default 256kb limit');
+  const bLargeOk = await fetch(`${env.baseUrl}/api/booths/${ownerB.boothId}/security-snapshots`, {
+    method: 'POST',
+    headers: ownerB.boothHeaders,
+    body: JSON.stringify({ trigger: 'payment_abandoned', imageDataUrl: largeDataUrl, note: 'large-frame' }),
+  });
+  assert.equal(bLargeOk.status, 201);
+  const snapB = await bLargeOk.json();
+
+  // 4. Missing/invalid image payload returns 400
+  const invalidSnap = await fetch(`${env.baseUrl}/api/booths/${ownerA.boothId}/security-snapshots`, {
+    method: 'POST',
+    headers: ownerA.boothHeaders,
+    body: JSON.stringify({ trigger: 'session_start', imageDataUrl: 'not-a-data-url' }),
+  });
+  assert.equal(invalidSnap.status, 400);
+
+  // 5. Strict multi-tenant isolation: Owner B CANNOT list, view image, or delete Owner A's snapshot
+  const listA = await (
+    await fetch(`${env.baseUrl}/api/admin/security-snapshots`, { headers: ownerA.adminHeaders })
+  ).json();
+  assert.deepEqual(
+    listA.snapshots.map((s) => s.id),
+    [snapA.id],
+  );
+
+  const listB = await (
+    await fetch(`${env.baseUrl}/api/admin/security-snapshots`, { headers: ownerB.adminHeaders })
+  ).json();
+  assert.deepEqual(
+    listB.snapshots.map((s) => s.id),
+    [snapB.id],
+  );
+
+  assert.equal(
+    (
+      await fetch(`${env.baseUrl}/api/admin/security-snapshots/${snapA.id}/image`, {
+        headers: ownerB.adminHeaders,
+      })
+    ).status,
+    404,
+  );
+  assert.equal(
+    (
+      await fetch(`${env.baseUrl}/api/admin/security-snapshots/${snapA.id}`, {
+        method: 'DELETE',
+        headers: ownerB.adminHeaders,
+      })
+    ).status,
+    404,
+  );
+
+  // Super Admin sees both owners' snapshots
+  const listSuper = await (
+    await fetch(`${env.baseUrl}/api/admin/security-snapshots`, { headers: superHeaders })
+  ).json();
+  assert.equal(listSuper.snapshots.length, 2);
+});
+
+test('executive analytics: multi-tenant owner isolation, location update, booth email count, inline vs download=1 guard, and UTC+7 date filters', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const superHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Seed two isolated owners
+  const registerOwner = async (email, boothName) => {
+    const code = await (
+      await fetch(`${env.baseUrl}/api/admin/activation-codes`, {
+        method: 'POST',
+        headers: superHeaders,
+        body: JSON.stringify({ note: boothName }),
+      })
+    ).json();
+    const res = await fetch(`${env.baseUrl}/api/admin/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        activationCode: code.code,
+        email,
+        password: 'strongpassword123',
+        displayName: boothName,
+        boothName,
+      }),
+    });
+    const cookie = (res.headers.get('set-cookie') || '').split(';')[0];
+    const body = await res.json();
+    return {
+      boothId: body.booth.id,
+      adminHeaders: { Cookie: cookie, 'Content-Type': 'application/json' },
+      boothHeaders: { Authorization: `Bearer ${body.booth.deviceToken}`, 'Content-Type': 'application/json' },
+    };
+  };
+
+  const ownA = await registerOwner('ana-a@shop.com', 'Siam Booth');
+  const ownB = await registerOwner('ana-b@shop.com', 'Ari Booth');
+
+  // Update location via PATCH /api/admin/booths/:id
+  const locPatch = await fetch(`${env.baseUrl}/api/admin/booths/${ownA.boothId}`, {
+    method: 'PATCH',
+    headers: ownA.adminHeaders,
+    body: JSON.stringify({ location: 'Siam Square One 3F' }),
+  });
+  assert.equal(locPatch.status, 200);
+
+  // Create category, frame, and ticket for Owner A
+  const catA = await (
+    await fetch(`${env.baseUrl}/api/admin/categories`, {
+      method: 'POST',
+      headers: ownA.adminHeaders,
+      body: JSON.stringify({ name: 'Owner A 4-Cut', priceSatang: 15000 }),
+    })
+  ).json();
+  const frmA = await (
+    await fetch(`${env.baseUrl}/api/admin/frames`, {
+      method: 'POST',
+      headers: ownA.adminHeaders,
+      body: JSON.stringify({
+        categoryId: catA.id,
+        name: 'Siam Exclusive',
+        slots: [{ x: 10, y: 10, width: 100, height: 100 }],
+      }),
+    })
+  ).json();
+  const tktA = await (
+    await fetch(`${env.baseUrl}/api/admin/tickets`, {
+      method: 'POST',
+      headers: ownA.adminHeaders,
+      body: JSON.stringify({ quantity: 1, categoryId: catA.id }),
+    })
+  ).json();
+
+  // Paid order + session + inline view (must NOT count as download) + 2 explicit downloads + booth email send
+  const ordA = await (
+    await fetch(`${env.baseUrl}/api/booths/${ownA.boothId}/orders`, {
+      method: 'POST',
+      headers: ownA.boothHeaders,
+      body: JSON.stringify({ frameId: frmA.id, ticketCode: tktA.tickets[0].code }),
+    })
+  ).json();
+  const sessA = await (
+    await fetch(`${env.baseUrl}/api/booths/${ownA.boothId}/sessions`, {
+      method: 'POST',
+      headers: ownA.boothHeaders,
+      body: JSON.stringify({ orderId: ordA.orderId, compositeDataUrl: TINY_PNG_DATA_URL }),
+    })
+  ).json();
+
+  // Inline preview 3 times -> download_count must remain 0
+  for (let i = 0; i < 3; i += 1) {
+    const r = await fetch(`${env.baseUrl}/api/public/download/${sessA.downloadToken}/file/composite`);
+    assert.equal(r.status, 200);
+  }
+  const beforeDl = await (
+    await fetch(`${env.baseUrl}/api/admin/overview`, { headers: ownA.adminHeaders })
+  ).json();
+  assert.equal(beforeDl.downloads.total_downloads, 0);
+
+  // Explicit download (?download=1) twice + booth-originated email
+  for (let i = 0; i < 2; i += 1) {
+    const r = await fetch(
+      `${env.baseUrl}/api/public/download/${sessA.downloadToken}/file/composite?download=1`,
+    );
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('content-disposition') || '', /attachment;/);
+  }
+  const boothMailRes = await fetch(
+    `${env.baseUrl}/api/booths/${ownA.boothId}/sessions/${sessA.sessionId}/email`,
+    {
+      method: 'POST',
+      headers: ownA.boothHeaders,
+      body: JSON.stringify({ email: 'kiosk-guest@example.com' }),
+    },
+  );
+  assert.equal(boothMailRes.status, 200);
+
+  // Owner A sees exact stats + updated location; Owner B sees strictly 0
+  const ovA = await (await fetch(`${env.baseUrl}/api/admin/overview`, { headers: ownA.adminHeaders })).json();
+  assert.equal(ovA.totals.paid_orders, 1);
+  assert.equal(ovA.downloads.total_downloads, 2);
+  assert.equal(ovA.downloads.total_emails_sent, 1);
+  assert.equal(ovA.booths[0].location, 'Siam Square One 3F');
+  assert.equal(ovA.topFrames[0].frame_id, frmA.id);
+
+  const ovB = await (await fetch(`${env.baseUrl}/api/admin/overview`, { headers: ownB.adminHeaders })).json();
+  assert.equal(ovB.totals.paid_orders, 0);
+  assert.equal(ovB.downloads.total_downloads, 0);
+  assert.equal(ovB.topFrames.length, 0);
+  assert.equal(ovB.booths.length, 1);
+  assert.equal(ovB.booths[0].id, ownB.boothId);
+
+  // UTC+7 date filter excluding today returns 0 orders
+  const ovPast = await (
+    await fetch(`${env.baseUrl}/api/admin/overview?from=2020-01-01&to=2020-01-02`, {
+      headers: ownA.adminHeaders,
+    })
+  ).json();
+  assert.equal(ovPast.totals.paid_orders, 0);
+  assert.equal(ovPast.downloads.total_sessions, 0);
 });

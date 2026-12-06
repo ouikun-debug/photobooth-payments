@@ -233,6 +233,7 @@ export function createPublicRouter({ db, mediaStore, mailer, publicLimiter, publ
     if (bundle.expired) {
       return res.status(410).type('html').send('<h1>ลิงก์ดาวน์โหลดนี้หมดอายุแล้ว</h1>');
     }
+    db.prepare(`UPDATE sessions SET portal_views = portal_views + 1 WHERE id = ?`).run(bundle.session.id);
     res.setHeader(
       'Content-Security-Policy',
       "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
@@ -298,6 +299,9 @@ export function createPublicRouter({ db, mediaStore, mailer, publicLimiter, publ
     res.setHeader('Content-Type', mediaStore.getContentType(relativeKey));
     res.setHeader('Cache-Control', 'private, max-age=3600');
     if (req.query.download === '1') {
+      db.prepare(
+        `UPDATE sessions SET download_count = download_count + 1, last_downloaded_at = ? WHERE id = ?`,
+      ).run(nowIso(), bundle.session.id);
       res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
     }
     return res.sendFile(fullPath);
@@ -325,6 +329,9 @@ export function createPublicRouter({ db, mediaStore, mailer, publicLimiter, publ
       db.prepare(
         `INSERT INTO email_deliveries (id, session_id, recipient_email, status, sent_at) VALUES (?, ?, ?, 'sent', ?)`,
       ).run(crypto.randomUUID(), bundle.session.id, email, nowIso());
+      db.prepare(`UPDATE sessions SET email_sent_count = email_sent_count + 1 WHERE id = ?`).run(
+        bundle.session.id,
+      );
       return res.json({ ok: true });
     } catch (error) {
       db.prepare(

@@ -137,8 +137,29 @@ function collectReferencedMediaKeys(db) {
   for (const b of db.prepare(`SELECT config_json FROM booths`).all()) {
     scanConfigJson(b.config_json);
   }
+  for (const snap of db.prepare(`SELECT image_path FROM security_snapshots`).all()) {
+    addKey(snap.image_path);
+  }
 
   return keys;
+}
+
+export function purgeExpiredSecuritySnapshots(db, mediaStore) {
+  const now = nowIso();
+  const expired = db
+    .prepare(`SELECT id, image_path FROM security_snapshots WHERE expires_at <= ? LIMIT 200`)
+    .all(now);
+  let deleted = 0;
+  let bytesFreed = 0;
+  for (const row of expired) {
+    if (row.image_path) {
+      bytesFreed += mediaStore.getFileSize(row.image_path);
+      mediaStore.deleteFile(row.image_path);
+    }
+    db.prepare(`DELETE FROM security_snapshots WHERE id = ?`).run(row.id);
+    deleted += 1;
+  }
+  return { deleted, bytesFreed };
 }
 
 export function sweepOrphanMedia(db, mediaStore, { minAgeMs = 24 * 60 * 60 * 1000 } = {}) {
@@ -147,7 +168,7 @@ export function sweepOrphanMedia(db, mediaStore, { minAgeMs = 24 * 60 * 60 * 100
   let orphansDeleted = 0;
   let bytesFreed = 0;
 
-  for (const subDir of ['sessions', 'branding', 'frames']) {
+  for (const subDir of ['sessions', 'branding', 'frames', 'snapshots']) {
     for (const file of mediaStore.listSubdirFiles(subDir)) {
       if (file.mtimeMs > cutoffMs) continue;
       if (referenced.has(file.key)) continue;
@@ -335,6 +356,11 @@ export function createCleanupWorker({
         pruneOldBoothEvents(db, eventRetentionDays);
       } catch (err) {
         console.error('Event pruning error:', err.message);
+      }
+      try {
+        purgeExpiredSecuritySnapshots(db, mediaStore);
+      } catch (err) {
+        console.error('Security snapshot pruning error:', err.message);
       }
     } finally {
       running = false;

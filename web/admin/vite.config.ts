@@ -12,6 +12,22 @@ export default defineConfig({
     outDir: path.resolve(rootDir, '../../dist/admin'),
     emptyOutDir: true,
     sourcemap: false,
+    target: 'es2020',
+    minify: 'esbuild',
+    cssCodeSplit: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
+            return 'react-vendor';
+          }
+          if (id.includes('node_modules/lucide-react')) {
+            return 'icons-vendor';
+          }
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: 5173,

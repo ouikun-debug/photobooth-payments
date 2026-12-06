@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const ALLOWED_SUBDIRS = new Set(['branding', 'frames', 'sessions']);
+const ALLOWED_SUBDIRS = new Set(['branding', 'frames', 'sessions', 'snapshots']);
 
 const MIME_TO_EXT = new Map([
   ['image/png', 'png'],

@@ -11,6 +11,7 @@ import {
   QrCode,
   RefreshCw,
   Settings,
+  Shield,
   Sparkles,
   Tag,
   Ticket,
@@ -33,6 +34,7 @@ import { TicketQrScanner } from './components/TicketQrScanner';
 import { LocalSetupModal } from './components/LocalSetupModal';
 import { FILTER_PRESETS, getFilterCss } from './utils/filters';
 import { createAnimatedGifDataUrl, renderCompositeDataUrl } from './utils/composer';
+import { captureSecuritySnapshot } from './utils/securitySnapshot';
 import { reportKioskEvent, reportUxStep } from './utils/telemetry';
 
 type Screen = 'welcome' | 'tutorial' | 'select-frame' | 'payment' | 'capture' | 'review' | 'result';
@@ -177,6 +179,14 @@ export default function App() {
   const resetToWelcome = useCallback(async () => {
     stopPolling();
     if (activeOrder && activeOrder.paymentStatus === 'pending') {
+      reportUxStep('payment_canceled', {}, activeOrder.orderId);
+      if (bootstrap?.config.security?.snapshotOnAbandonEnabled) {
+        void captureSecuritySnapshot('payment_abandoned', {
+          orderId: activeOrder.orderId,
+          frameId: selectedFrame?.id || null,
+          note: 'canceled_at_payment',
+        });
+      }
       await bridgeApi(`/api/orders/${encodeURIComponent(activeOrder.orderId)}`, { method: 'DELETE' }).catch(
         () => {},
       );
@@ -204,7 +214,7 @@ export default function App() {
     if (bootstrap?.config.promoPopup.enabled) {
       setShowPromo(true);
     }
-  }, [activeOrder, bootstrap, stopPolling]);
+  }, [activeOrder, bootstrap, selectedFrame, stopPolling]);
 
   // Enter Capture Studio safely once order is paid
   const startCaptureForOrder = useCallback(
@@ -322,6 +332,13 @@ export default function App() {
         if (s <= 1) {
           clearInterval(t);
           reportUxStep('payment_expired', {}, activeOrder.orderId);
+          if (bootstrap?.config.security?.snapshotOnAbandonEnabled) {
+            void captureSecuritySnapshot('payment_abandoned', {
+              orderId: activeOrder.orderId,
+              frameId: selectedFrame?.id || null,
+              note: 'qr_expired',
+            });
+          }
           bridgeApi(`/api/orders/${encodeURIComponent(activeOrder.orderId)}`, { method: 'DELETE' }).catch(
             () => {},
           );
@@ -333,7 +350,7 @@ export default function App() {
       });
     }, 1000);
     return () => clearInterval(t);
-  }, [activeOrder, qrSecondsLeft, screen]);
+  }, [activeOrder, bootstrap, qrSecondsLeft, screen, selectedFrame]);
 
   // Voucher preview & apply
   async function handleApplyVoucher(e: FormEvent) {
@@ -662,6 +679,9 @@ export default function App() {
                     disabled={bootstrap.categories.length === 0 || bootstrap.frames.length === 0}
                     onClick={() => {
                       reportUxStep('session_start');
+                      if (cfg.security?.snapshotOnSessionEnabled) {
+                        void captureSecuritySnapshot('session_start', { note: 'welcome_start' });
+                      }
                       setScreen(
                         cfg.tutorial.enabled && cfg.tutorial.steps.length > 0 ? 'tutorial' : 'select-frame',
                       );
@@ -669,6 +689,25 @@ export default function App() {
                   >
                     <Camera size={26} /> {cfg.welcome.startButtonText || 'เริ่มถ่ายรูป'}
                   </button>
+                  {(cfg.security?.snapshotOnSessionEnabled || cfg.security?.snapshotOnAbandonEnabled) && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        padding: '6px 12px',
+                        borderRadius: 999,
+                        background: 'rgba(15, 23, 42, 0.55)',
+                        border: '1px solid rgba(255, 255, 255, 0.16)',
+                        color: 'rgba(255, 255, 255, 0.78)',
+                        fontSize: 12,
+                      }}
+                    >
+                      <Shield size={13} />
+                      <span>{cfg.security.noticeText || 'พื้นที่นี้มีการบันทึกภาพเพื่อความปลอดภัยของระบบ'}</span>
+                    </div>
+                  )}
                   {readiness?.hardwareWarnings && readiness.hardwareWarnings.length > 0 && (
                     <div
                       style={{

@@ -48,6 +48,9 @@ This repository implements an all-in-one, multi-booth self-service photobooth pl
 - **Graceful shutdown**: Both Central Server and Booth Bridge must handle `SIGTERM` and `SIGINT`, close HTTP listeners, stop background timers, and call `db.close()`. `compose.yaml` must set `init: true`.
 - **Thailand local time (UTC+7) in reporting**: Store all timestamps in UTC ISO-8601 in SQLite, but Admin Dashboard date pickers must compute default dates in local time (`UTC+7`) and inclusive end-of-day bounds (`T23:59:59.999` or `< nextDay`), aggregating paid revenue by `paid_at`.
 
+### 5. Git, Release & Deployment Gate (Strict)
+- **Require explicit user confirmation**: NEVER run `git commit`, `git push`, server deployment (`rsync`/`ssh`/`docker compose`), or OTA release publishing (`npm run release:publish`) until the user explicitly confirms right before execution. Stop after local implementation and verification, summarize the changes, and wait for approval.
+
 ---
 
 ## Code Organization & Quality Standards

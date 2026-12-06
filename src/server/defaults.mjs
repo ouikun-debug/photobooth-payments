@@ -53,6 +53,12 @@ export const DEFAULT_BOOTH_CONFIG = {
   catalog: {
     includeCentralFrames: true,
   },
+  security: {
+    snapshotOnSessionEnabled: false,
+    snapshotOnAbandonEnabled: false,
+    retentionHours: 48,
+    noticeText: 'พื้นที่นี้มีการบันทึกภาพเพื่อความปลอดภัยของระบบ',
+  },
 };
 
 export const FRAME_PRESETS = {

@@ -698,6 +698,7 @@ export function createBoothRouter({
       db.prepare(
         `INSERT INTO email_deliveries (id, session_id, recipient_email, status, sent_at) VALUES (?, ?, ?, 'sent', ?)`,
       ).run(crypto.randomUUID(), session.id, email, nowIso());
+      db.prepare(`UPDATE sessions SET email_sent_count = email_sent_count + 1 WHERE id = ?`).run(session.id);
       return res.json({ ok: true });
     } catch (error) {
       db.prepare(
@@ -708,6 +709,66 @@ export function createBoothRouter({
         .status(status)
         .json({ error: error.status === 503 ? 'email_not_configured' : 'email_send_failed' });
     }
+  });
+
+  // --- Opt-in Security Snapshot (PDPA-first: server enforces booth config opt-in + auto-TTL) ---
+  const VALID_SNAPSHOT_TRIGGERS = new Set(['session_start', 'payment_abandoned', 'idle_timeout']);
+  router.post('/security-snapshots', express.json({ limit: '2mb' }), (req, res) => {
+    const trigger = typeof req.body?.trigger === 'string' ? req.body.trigger.trim() : '';
+    const imageDataUrl =
+      typeof req.body?.imageDataUrl === 'string'
+        ? req.body.imageDataUrl
+        : typeof req.body?.dataUrl === 'string'
+          ? req.body.dataUrl
+          : '';
+    const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim().slice(0, 80) : null;
+    const frameId = typeof req.body?.frameId === 'string' ? req.body.frameId.trim().slice(0, 80) : null;
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 200) : '';
+
+    if (!VALID_SNAPSHOT_TRIGGERS.has(trigger)) {
+      return res.status(400).json({ error: 'invalid_snapshot_trigger' });
+    }
+    if (!imageDataUrl) {
+      return res.status(400).json({ error: 'missing_snapshot_image' });
+    }
+
+    const effective = mergeBoothConfig(getGlobalBoothConfig(db), parseJsonSafe(req.booth.config_json, {}));
+    const sec = effective.security || {};
+    const allowed =
+      (trigger === 'session_start' && Boolean(sec.snapshotOnSessionEnabled)) ||
+      ((trigger === 'payment_abandoned' || trigger === 'idle_timeout') &&
+        Boolean(sec.snapshotOnAbandonEnabled));
+    if (!allowed) {
+      return res.json({ ok: false, skipped: 'security_snapshot_disabled' });
+    }
+
+    const saved = mediaStore.saveImage('snapshots', imageDataUrl, {
+      prefix: req.booth.id,
+      maxBytes: Math.round(1.5 * 1024 * 1024),
+    });
+    const retentionHours = Math.max(1, Math.min(168, Number(sec.retentionHours) || 48));
+    const createdAt = nowIso();
+    const expiresAt = new Date(Date.now() + retentionHours * 60 * 60 * 1000).toISOString();
+    const id = crypto.randomUUID();
+
+    db.prepare(
+      `INSERT INTO security_snapshots
+         (id, booth_id, owner_id, trigger, order_id, frame_id, image_path, note, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      req.booth.id,
+      req.booth.owner_id || null,
+      trigger,
+      orderId || null,
+      frameId || null,
+      saved.key,
+      note,
+      createdAt,
+      expiresAt,
+    );
+
+    return res.status(201).json({ ok: true, id, expiresAt });
   });
 
   return router;

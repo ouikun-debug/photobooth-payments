@@ -387,6 +387,49 @@ export function migrateDatabase(db) {
 
     runMigrationV4();
   }
+
+  if (currentVersion < 5) {
+    const runMigrationV5 = db.transaction(() => {
+      if (!hasColumn(db, 'booths', 'location')) {
+        db.exec(`ALTER TABLE booths ADD COLUMN location TEXT NOT NULL DEFAULT ''`);
+      }
+      if (!hasColumn(db, 'sessions', 'portal_views')) {
+        db.exec(`ALTER TABLE sessions ADD COLUMN portal_views INTEGER NOT NULL DEFAULT 0`);
+      }
+      if (!hasColumn(db, 'sessions', 'download_count')) {
+        db.exec(`ALTER TABLE sessions ADD COLUMN download_count INTEGER NOT NULL DEFAULT 0`);
+      }
+      if (!hasColumn(db, 'sessions', 'email_sent_count')) {
+        db.exec(`ALTER TABLE sessions ADD COLUMN email_sent_count INTEGER NOT NULL DEFAULT 0`);
+      }
+      if (!hasColumn(db, 'sessions', 'last_downloaded_at')) {
+        db.exec(`ALTER TABLE sessions ADD COLUMN last_downloaded_at TEXT`);
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS security_snapshots (
+          id TEXT PRIMARY KEY,
+          booth_id TEXT NOT NULL REFERENCES booths(id) ON DELETE CASCADE,
+          owner_id TEXT REFERENCES owners(id) ON DELETE SET NULL,
+          trigger TEXT NOT NULL CHECK(trigger IN ('session_start', 'payment_abandoned', 'idle_timeout')),
+          order_id TEXT,
+          frame_id TEXT,
+          image_path TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS security_snapshots_expires ON security_snapshots(expires_at);
+        CREATE INDEX IF NOT EXISTS security_snapshots_booth_time ON security_snapshots(booth_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS security_snapshots_owner_time ON security_snapshots(owner_id, created_at DESC);
+      `);
+
+      db.pragma('user_version = 5');
+    });
+
+    runMigrationV5();
+  }
 }
 
 export function getGlobalBoothConfig(db) {

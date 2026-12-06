@@ -745,6 +745,25 @@ app.post('/api/sessions/:sessionId/email', async (req, res) => {
   }
 });
 
+// Opt-in security snapshot proxy (non-blocking, server enforces booth config opt-in)
+app.post('/api/security-snapshot', express.json({ limit: '2mb' }), async (req, res) => {
+  if (!centralClient) return res.status(200).json({ ok: false, skipped: true });
+  const img = req.body?.imageDataUrl || req.body?.dataUrl;
+  if (typeof img !== 'string' || !img.startsWith('data:image/')) {
+    return res.status(400).json({ ok: false, error: 'missing_image_data_url' });
+  }
+  try {
+    const data = await centralClient.request(centralClient.boothPath('/security-snapshots'), {
+      method: 'POST',
+      body: req.body,
+      timeoutMs: 8_000,
+    });
+    return res.status(data?.skipped ? 200 : 201).json(data);
+  } catch (err) {
+    return res.status(200).json({ ok: false, skipped: true, error: err.message });
+  }
+});
+
 // Serve built React Kiosk SPA (supports both / and /setup)
 if (fs.existsSync(kioskDistDir)) {
   app.use(express.static(kioskDistDir, { index: false }));
