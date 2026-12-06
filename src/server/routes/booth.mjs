@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import QRCode from 'qrcode';
 import { mergeBoothConfig } from '../defaults.mjs';
-import { getGlobalBoothConfig, nowIso } from '../db.mjs';
+import { getGlobalBoothConfig, nowIso, resolveBoothMaintenance } from '../db.mjs';
 import { calculateOrderPricing, validateTicketUsability, validateVoucherUsability } from '../pricing.mjs';
 import { sha256 } from '../auth.mjs';
 
@@ -178,12 +178,15 @@ export function createBoothRouter({
     }
 
     const pendingUpdate = Boolean(req.booth.target_release_id);
+    const maintenance = resolveBoothMaintenance(db, req.booth);
     return res.json({
       ok: true,
       serverTime: nowIso(),
       releaseChannel: req.booth.release_channel || 'stable',
       pendingUpdate,
       targetReleaseId: req.booth.target_release_id || null,
+      emergencyUpdate: Boolean(req.booth.target_release_emergency),
+      maintenance,
     });
   });
 
@@ -366,6 +369,7 @@ export function createBoothRouter({
 
     const orderId = crypto.randomUUID();
     const createdAt = nowIso();
+    const maintenance = resolveBoothMaintenance(db, req.booth);
 
     // Atomic transaction for validation + reservation/redemption + order creation
     const createOrderTx = db.transaction(() => {
@@ -390,6 +394,14 @@ export function createBoothRouter({
       }
 
       const pricing = calculateOrderPricing({ category, extraPrints, voucher, ticket });
+
+      // Enforce central/booth emergency maintenance pause before mutating vouchers/tickets or calling Stripe
+      if (maintenance.paused && (!maintenance.pausePaymentsOnly || pricing.paymentMethod === 'promptpay')) {
+        throw Object.assign(new Error('payments_paused'), {
+          status: 503,
+          messageText: maintenance.message,
+        });
+      }
 
       // Atomically claim voucher usage (guarded against concurrent exhaustion)
       if (voucher) {
@@ -444,7 +456,19 @@ export function createBoothRouter({
       return { pricing, voucherId: voucher?.id || null, isInstantPaid };
     });
 
-    const { pricing, voucherId, isInstantPaid } = createOrderTx();
+    let txResult;
+    try {
+      txResult = createOrderTx();
+    } catch (err) {
+      if (err?.status === 503 && err.message === 'payments_paused') {
+        return res.status(503).json({
+          error: 'payments_paused',
+          message: err.messageText || maintenance.message,
+        });
+      }
+      throw err;
+    }
+    const { pricing, voucherId, isInstantPaid } = txResult;
 
     if (isInstantPaid) {
       return res.status(201).json({

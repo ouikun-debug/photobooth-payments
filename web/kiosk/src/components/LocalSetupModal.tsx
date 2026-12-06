@@ -780,8 +780,8 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
                       onChange={(e) => setAutoOtaUpdate(e.target.checked)}
                     />
                     <span>
-                      อัปเดต OTA อัตโนมัติเมื่อแอดมินสั่งและไม่มีลูกค้ากำลังถ่าย (AUTO_OTA_UPDATE — ตรวจ SHA-256 + Rollback
-                      อัตโนมัติ)
+                      รับคำสั่งอัปเดต OTA จากส่วนกลางอัตโนมัติตอนตู้ว่าง (AUTO_OTA_UPDATE — เปิดเป็นค่าเริ่มต้น, ตรวจ SHA-256 +
+                      Rollback อัตโนมัติ)
                     </span>
                   </label>
                 </div>

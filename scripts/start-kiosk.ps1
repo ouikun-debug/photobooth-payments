@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Starts the local Photo Booth Bridge and opens Chromium/Chrome in fullscreen kiosk mode.
 .DESCRIPTION

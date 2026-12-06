@@ -124,6 +124,18 @@ export const INCIDENT_CODE_META = {
     category: 'ota',
     alertType: 'hardware',
   },
+  ota_update_failed: {
+    title: 'อัปเดต OTA จากส่วนกลางล้มเหลว',
+    defaultSeverity: 'error',
+    category: 'ota',
+    alertType: 'hardware',
+  },
+  ota_rolled_back: {
+    title: 'อัปเดต OTA ไม่ผ่านการตรวจสุขภาพ (Rollback กลับเวอร์ชันเดิมแล้ว)',
+    defaultSeverity: 'error',
+    category: 'ota',
+    alertType: 'hardware',
+  },
 };
 
 const RECOVERY_MAP = {
@@ -144,6 +156,7 @@ const RECOVERY_MAP = {
     'dslr_usb_only_in_webrtc_mode',
   ],
   booth_online: ['booth_offline'],
+  ota_update_succeeded: ['ota_failed', 'ota_update_failed', 'ota_rolled_back'],
 };
 
 function sanitizeCode(raw) {

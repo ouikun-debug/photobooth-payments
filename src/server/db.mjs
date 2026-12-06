@@ -430,6 +430,120 @@ export function migrateDatabase(db) {
 
     runMigrationV5();
   }
+
+  if (currentVersion < 6) {
+    const runMigrationV6 = db.transaction(() => {
+      if (!hasColumn(db, 'booths', 'target_release_emergency')) {
+        db.exec(`ALTER TABLE booths ADD COLUMN target_release_emergency INTEGER NOT NULL DEFAULT 0`);
+      }
+      if (!hasColumn(db, 'booths', 'ota_status')) {
+        db.exec(
+          `ALTER TABLE booths ADD COLUMN ota_status TEXT NOT NULL DEFAULT 'idle' CHECK(ota_status IN ('idle', 'queued', 'downloading', 'verifying', 'restarting', 'succeeded', 'rolled_back', 'failed'))`,
+        );
+      }
+      if (!hasColumn(db, 'booths', 'ota_error')) {
+        db.exec(`ALTER TABLE booths ADD COLUMN ota_error TEXT NOT NULL DEFAULT ''`);
+      }
+      if (!hasColumn(db, 'booths', 'ota_updated_at')) {
+        db.exec(`ALTER TABLE booths ADD COLUMN ota_updated_at TEXT`);
+      }
+
+      db.pragma('user_version = 6');
+    });
+
+    runMigrationV6();
+  }
+}
+
+export const DEFAULT_EMERGENCY_MAINTENANCE = {
+  paused: false,
+  pausePaymentsOnly: true,
+  message: 'ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่',
+  updatedAt: null,
+  updatedBy: null,
+};
+
+export function getEmergencyMaintenance(db) {
+  const row = db.prepare(`SELECT value_json FROM global_settings WHERE key = 'emergency_maintenance'`).get();
+  if (!row) return { ...DEFAULT_EMERGENCY_MAINTENANCE };
+  try {
+    const parsed = JSON.parse(row.value_json);
+    return {
+      paused: Boolean(parsed?.paused),
+      pausePaymentsOnly: parsed?.pausePaymentsOnly !== false,
+      message:
+        typeof parsed?.message === 'string' && parsed.message.trim()
+          ? parsed.message.trim().slice(0, 240)
+          : DEFAULT_EMERGENCY_MAINTENANCE.message,
+      updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : null,
+      updatedBy: typeof parsed?.updatedBy === 'string' ? parsed.updatedBy : null,
+    };
+  } catch {
+    return { ...DEFAULT_EMERGENCY_MAINTENANCE };
+  }
+}
+
+export function saveEmergencyMaintenance(db, patch, updatedBy = 'superadmin') {
+  const current = getEmergencyMaintenance(db);
+  const next = {
+    paused: patch?.paused !== undefined ? Boolean(patch.paused) : current.paused,
+    pausePaymentsOnly:
+      patch?.pausePaymentsOnly !== undefined ? Boolean(patch.pausePaymentsOnly) : current.pausePaymentsOnly,
+    message:
+      typeof patch?.message === 'string' && patch.message.trim()
+        ? patch.message.trim().slice(0, 240)
+        : current.message,
+    updatedAt: nowIso(),
+    updatedBy: String(updatedBy || 'superadmin').slice(0, 80),
+  };
+  db.prepare(
+    `INSERT INTO global_settings (key, value_json, updated_at) VALUES ('emergency_maintenance', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+  ).run(JSON.stringify(next), next.updatedAt);
+  return next;
+}
+
+export function resolveBoothMaintenance(db, booth) {
+  const globalState = getEmergencyMaintenance(db);
+  let boothOverride = null;
+  if (booth?.config_json) {
+    try {
+      const cfg = typeof booth.config_json === 'string' ? JSON.parse(booth.config_json) : booth.config_json;
+      if (cfg?.maintenance && typeof cfg.maintenance === 'object') {
+        boothOverride = cfg.maintenance;
+      }
+    } catch {
+      // ignore malformed override
+    }
+  }
+  if (globalState.paused) {
+    return {
+      paused: true,
+      pausePaymentsOnly: globalState.pausePaymentsOnly,
+      message: globalState.message,
+      scope: 'global',
+      updatedAt: globalState.updatedAt,
+    };
+  }
+  if (boothOverride?.paused) {
+    return {
+      paused: true,
+      pausePaymentsOnly: boothOverride.pausePaymentsOnly !== false,
+      message:
+        typeof boothOverride.message === 'string' && boothOverride.message.trim()
+          ? boothOverride.message.trim().slice(0, 240)
+          : DEFAULT_EMERGENCY_MAINTENANCE.message,
+      scope: 'booth',
+      updatedAt: typeof boothOverride.updatedAt === 'string' ? boothOverride.updatedAt : null,
+    };
+  }
+  return {
+    paused: false,
+    pausePaymentsOnly: globalState.pausePaymentsOnly,
+    message: '',
+    scope: 'none',
+    updatedAt: globalState.updatedAt,
+  };
 }
 
 export function getGlobalBoothConfig(db) {

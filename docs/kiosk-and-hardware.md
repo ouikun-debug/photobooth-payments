@@ -61,6 +61,11 @@ The Booth Bridge + Kiosk support three configurable camera modes (`cameraMode` i
 - **Asset Cache**: Booth config, branding images, categories, and frame PNG overlays are cached on local disk (`BRIDGE_DATA_DIR/cache`) so the Kiosk remains responsive even on slow venue Wi-Fi.
 - **Upload & Status Retry Queue**: If the venue internet drops right after capture, the bridge persists the session payload and media files locally (`BRIDGE_DATA_DIR/queue`) and retries with exponential backoff until the Central Service confirms receipt.
 - **No Native C++ Build on Booth PCs**: `src/bridge/` has its own `package.json` without `better-sqlite3` or `stripe`, requiring only Node.js `>= 22.5` on Windows.
+- **Safe-Idle Central OTA & Emergency Maintenance**:
+  - Kiosk reports its active screen via `GET /api/readiness?screen=<screen>`, so the Bridge knows when the booth is truly idle (`welcome` and no `activeOrderId`) before running `scripts/windows-bootstrap.ps1 -Action Update -NonInteractive`.
+  - `AUTO_OTA_UPDATE=true` is enabled by default for central fleet pushes/rollbacks (with local opt-out via `AUTO_OTA_UPDATE=false`, overridable only by Super Admin Emergency Push while idle).
+  - Progress (`downloading`, `verifying`, `restarting`, `rolled_back`, `failed`, `succeeded`) is reported back to Central via `/api/booths/:id/releases/status` and `/releases/ack`, and `Invoke-StartKiosk` always relaunches Kiosk after both updates and automatic rollbacks.
+  - Central Emergency Maintenance (`maintenance.paused`) propagates via heartbeat to display the maintenance overlay on `welcome` and blocks new PromptPay orders server-side (`503 payments_paused`) without interrupting active guest sessions.
 
 ---
 

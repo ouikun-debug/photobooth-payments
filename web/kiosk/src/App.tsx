@@ -50,6 +50,8 @@ export default function App() {
   const [bootError, setBootError] = useState<string | null>(null);
 
   const [screen, setScreen] = useState<Screen>('welcome');
+  const screenRef = useRef<Screen>('welcome');
+  screenRef.current = screen;
   const [showPromo, setShowPromo] = useState(false);
   const [showLocalSetup, setShowLocalSetup] = useState(
     () => typeof window !== 'undefined' && window.location.pathname === '/setup',
@@ -121,7 +123,9 @@ export default function App() {
 
   const checkReadiness = useCallback(async () => {
     try {
-      const r = await bridgeApi<BridgeReadiness>('/api/readiness');
+      const r = await bridgeApi<BridgeReadiness>(
+        `/api/readiness?screen=${encodeURIComponent(screenRef.current)}`,
+      );
       setReadiness(r);
       if (r.setupRequired) {
         setShowLocalSetup(true);
@@ -139,6 +143,10 @@ export default function App() {
       });
     }
   }, []);
+
+  useEffect(() => {
+    void checkReadiness();
+  }, [screen, checkReadiness]);
 
   useEffect(() => {
     loadBootstrap();

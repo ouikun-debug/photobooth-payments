@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   All-in-One Windows Booth Bootstrap, Preflight Doctor, Updater, Auto-Start, and Kiosk Launcher.
 .DESCRIPTION
@@ -31,7 +31,7 @@ try {
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
-$EnvFile = Join-Path $RepoRoot ".env.agent"
+$EnvFile = if ($env:ENV_AGENT_PATH) { $env:ENV_AGENT_PATH } else { Join-Path $RepoRoot ".env.agent" }
 $BridgeDir = Join-Path $RepoRoot "src\bridge"
 $KioskDistDir = Join-Path $RepoRoot "dist\kiosk"
 $VersionFile = Join-Path $RepoRoot "version.json"
@@ -128,6 +128,11 @@ function Ensure-Node22 {
     Write-Warn "พบ Node.js $($st.Version) แต่ระบบต้องการ Node.js v22.5 ขึ้นไป"
   } else {
     Write-Warn "ยังไม่พบ Node.js บนเครื่องนี้"
+  }
+
+  if ($NonInteractive) {
+    Write-Err "โหมดอัตโนมัติไม่พบ Node.js v22.5+ ใน PATH — ยกเลิกเพื่อไม่ให้ค้างรอรับคำสั่ง"
+    return $false
   }
 
   $ans = Read-Host "  ต้องการติดตั้ง Node.js 22 LTS อัตโนมัติเลยไหม? [Y/n]"
@@ -433,9 +438,8 @@ function Invoke-StopAll {
   $envMap = Parse-EnvFile $EnvFile
   $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
 
-  Stop-StaleBridgeOnPort -Port $port
-
-  # Close only Chrome/Edge instances launched with our dedicated kiosk profile
+  # Close Kiosk Chrome/Edge FIRST so any existing Start-PhotoBooth watchdog exits cleanly
+  # before we stop the Booth Bridge (prevents the old watchdog from immediately respawning Bridge).
   $profileFragment = "kiosk-browser-profile"
   try {
     $browsers = Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe' OR Name = 'msedge.exe' OR Name = 'brave.exe'" -ErrorAction SilentlyContinue
@@ -445,6 +449,9 @@ function Invoke-StopAll {
       }
     }
   } catch {}
+
+  Start-Sleep -Milliseconds 700
+  Stop-StaleBridgeOnPort -Port $port
   Write-Ok "ปิด Booth Bridge และหน้าจอ Kiosk เรียบร้อยแล้ว"
 }
 
@@ -672,13 +679,26 @@ function Invoke-Update {
   # Mode 1 (Primary): Authenticated Domain OTA from Central Server (/api/booths/:id/releases/latest)
   if ($centralUrl -and $boothId -and $boothToken -and $boothToken -ne "provisioned-once-from-dashboard") {
     $headers = @{ Authorization = "Bearer $boothToken" }
+    $statusUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/status"
     $manifestUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/latest"
+
+    function Send-OtaProgress([string]$Status, [string]$ReleaseId, [string]$Version, [string]$ErrMsg = "") {
+      try {
+        $payload = @{ status = $Status; releaseId = $ReleaseId; version = $Version; error = $ErrMsg } | ConvertTo-Json -Compress
+        Invoke-RestMethod -Method Post -Uri $statusUrl -Headers $headers -ContentType "application/json" -Body $payload -TimeoutSec 8 | Out-Null
+      } catch {}
+    }
+
     $manifest = $null
     try {
       Write-Info "กำลังตรวจสอบเวอร์ชันล่าสุดจาก $centralUrl ..."
       $manifest = Invoke-RestMethod -Uri $manifestUrl -Headers $headers -TimeoutSec 15
     } catch {
-      Write-Warn "ดึงข้อมูล OTA จากเซิร์ฟเวอร์ไม่สำเร็จ: $($_.Exception.Message)"
+      $manifestErr = $_.Exception.Message
+      Write-Warn "ดึงข้อมูล OTA จากเซิร์ฟเวอร์ไม่สำเร็จ: $manifestErr"
+      if ($NonInteractive) {
+        Send-OtaProgress -Status "failed" -ReleaseId "" -Version "" -ErrMsg "Manifest fetch failed: $manifestErr"
+      }
     }
 
     if ($manifest -and $manifest.hasRelease -and $manifest.release) {
@@ -689,18 +709,22 @@ function Invoke-Update {
         return
       }
 
-      Write-Info "พบเวอร์ชันใหม่ v$($rel.version) [$($rel.channel)] ($([Math]::Round($rel.sizeBytes / 1MB, 2)) MB)"
+      Write-Info "พบเวอร์ชันเป้าหมาย v$($rel.version) [$($rel.channel)] ($([Math]::Round($rel.sizeBytes / 1MB, 2)) MB)"
       if ($rel.releaseNotes) { Write-Info "Release Notes: $($rel.releaseNotes)" }
 
       $tmpZip = Join-Path $env:TEMP ("pb-ota-" + [Guid]::NewGuid().ToString("N") + ".zip")
       $tmpExtract = Join-Path $env:TEMP ("pb-ota-extract-" + [Guid]::NewGuid().ToString("N"))
       $backupDir = Join-Path $RepoRoot "data\backup-prev"
+      $stoppedRuntime = $false
+      $backedUp = $false
 
       try {
+        Send-OtaProgress -Status "downloading" -ReleaseId $rel.id -Version $rel.version
         $dlUrl = "$centralUrl$($rel.downloadPath)"
         Write-Info "กำลังดาวน์โหลดจาก $dlUrl ..."
         Invoke-WebRequest -Uri $dlUrl -Headers $headers -OutFile $tmpZip -UseBasicParsing -TimeoutSec 240
 
+        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version
         $actualSha = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLower()
         $expectedSha = $rel.sha256.ToLower()
         if ($actualSha -ne $expectedSha) {
@@ -722,7 +746,9 @@ function Invoke-Update {
         }
 
         Invoke-StopAll
+        $stoppedRuntime = $true
         Backup-CurrentRuntime $backupDir
+        $backedUp = $true
 
         Write-Info "กำลังสลับไฟล์เป็นเวอร์ชัน v$($rel.version) (คง .env.agent และ data/ ไว้ครบถ้วน)..."
         $excludeNames = @(".env.agent", "data")
@@ -737,22 +763,47 @@ function Invoke-Update {
         }
         Get-ChildItem $RepoRoot -Recurse -File -Include *.bat,*.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
+        Send-OtaProgress -Status "restarting" -ReleaseId $rel.id -Version $rel.version
         Write-Info "กำลังทดสอบสตาร์ตเวอร์ชันใหม่ (Health Verification 15 วินาที)..."
         if (-not (Test-BridgeStartupHealth -Port $port)) {
           Write-Err "เวอร์ชันใหม่ไม่สามารถสตาร์ตได้อย่างสมบูรณ์!"
           Restore-RuntimeBackup $backupDir
+          Send-OtaProgress -Status "rolled_back" -ReleaseId $rel.id -Version $rel.version -ErrMsg "Health verification 15s failed; restored previous runtime"
+          if ($NonInteractive) {
+            Write-Warn "กำลังเปิด Kiosk เวอร์ชันเดิมกลับขึ้นมาอัตโนมัติหลัง Rollback..."
+            Invoke-StartKiosk
+            return
+          }
           throw "อัปเดตไม่สำเร็จ ระบบได้ Rollback กลับเป็นเวอร์ชันเดิมให้เรียบร้อยแล้ว"
         }
 
         try {
           $ackUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/ack"
-          Invoke-RestMethod -Method Post -Uri $ackUrl -Headers $headers -ContentType "application/json" -Body (@{ releaseId = $rel.id } | ConvertTo-Json) -TimeoutSec 10 | Out-Null
+          $ackBody = @{ releaseId = $rel.id; version = $rel.version } | ConvertTo-Json -Compress
+          Invoke-RestMethod -Method Post -Uri $ackUrl -Headers $headers -ContentType "application/json" -Body $ackBody -TimeoutSec 10 | Out-Null
         } catch {}
 
         Write-Ok "อัปเดตผ่าน Domain OTA เป็น v$($rel.version) สำเร็จพร้อมใช้งาน!"
         if ($NonInteractive) {
-          Invoke-Start
+          Invoke-StartKiosk
         }
+      } catch {
+        $errDetail = $_.Exception.Message
+        Write-Err "อัปเดต OTA ขัดข้อง: $errDetail"
+        if ($backedUp) {
+          Restore-RuntimeBackup $backupDir
+          Send-OtaProgress -Status "rolled_back" -ReleaseId $rel.id -Version $rel.version -ErrMsg $errDetail
+        } else {
+          Send-OtaProgress -Status "failed" -ReleaseId $rel.id -Version $rel.version -ErrMsg $errDetail
+        }
+        if ($NonInteractive) {
+          if ($stoppedRuntime) {
+            Write-Warn "กำลังเปิด Kiosk กลับขึ้นมาอัตโนมัติหลังยกเลิกการอัปเดต..."
+            Invoke-StartKiosk
+          }
+          return
+        }
+        throw
       } finally {
         Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
         Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue

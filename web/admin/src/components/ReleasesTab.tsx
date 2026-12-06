@@ -1,8 +1,21 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, CloudUpload, Copy, Download, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  CloudUpload,
+  Copy,
+  Download,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  Trash2,
+} from 'lucide-react';
 import { adminApi } from '../api';
 import { formatDateTimeTh } from '../../../shared/format';
-import type { AuthRole } from '../../../shared/types';
+import type { AuthRole, BoothOtaStatus, EmergencyMaintenanceState } from '../../../shared/types';
 
 interface ReleaseRecord {
   id: string;
@@ -34,6 +47,11 @@ interface BoothFleetRow {
   enabled: boolean;
   releaseChannel: 'stable' | 'beta';
   targetReleaseId: string | null;
+  targetReleaseEmergency?: boolean;
+  otaStatus?: BoothOtaStatus;
+  otaError?: string;
+  otaUpdatedAt?: string | null;
+  maintenance?: { paused?: boolean; message?: string; pausePaymentsOnly?: boolean } | null;
   last_seen_at: string | null;
   hardwareStatus?: {
     bridgeVersion?: string;
@@ -49,18 +67,49 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+function renderOtaStatusBadge(status?: BoothOtaStatus, emergency?: boolean) {
+  switch (status) {
+    case 'queued':
+      return <span className="badge warn">{emergency ? 'รอคิวฉุกเฉิน' : 'รอตู้ว่างเพื่ออัปเดต'}</span>;
+    case 'downloading':
+      return <span className="badge warn">กำลังดาวน์โหลด ZIP</span>;
+    case 'verifying':
+      return <span className="badge warn">กำลังตรวจ SHA-256</span>;
+    case 'restarting':
+      return <span className="badge warn">กำลังรีสตาร์ต &amp; ทดสอบ</span>;
+    case 'succeeded':
+      return <span className="badge ok">อัปเดตสำเร็จ</span>;
+    case 'rolled_back':
+      return <span className="badge danger">Rollback อัตโนมัติ</span>;
+    case 'failed':
+      return <span className="badge danger">อัปเดตล้มเหลว</span>;
+    default:
+      return null;
+  }
+}
+
 export function ReleasesTab({ role }: { role: AuthRole }) {
   const isSuperAdmin = role === 'superadmin';
   const [data, setData] = useState<ReleasesResponse | null>(null);
   const [booths, setBooths] = useState<BoothFleetRow[]>([]);
+  const [maintenance, setMaintenance] = useState<EmergencyMaintenanceState | null>(null);
+  const [maintMessage, setMaintMessage] = useState('ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่');
+  const [pausePaymentsOnly, setPausePaymentsOnly] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
+  // Fleet push / rollback state
+  const [fleetReleaseId, setFleetReleaseId] = useState('');
+  const [fleetChannel, setFleetChannel] = useState<'all' | 'stable' | 'beta'>('all');
+  const [fleetEmergency, setFleetEmergency] = useState(false);
+  const [boothTargetPick, setBoothTargetPick] = useState<Record<string, string>>({});
+
   // Upload form state
-  const [version, setVersion] = useState('1.0.0');
+  const [version, setVersion] = useState('1.2.5');
   const [channel, setChannel] = useState<'stable' | 'beta'>('stable');
   const [commitSha, setCommitSha] = useState('');
   const [releaseNotes, setReleaseNotes] = useState('');
@@ -70,12 +119,16 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
     setLoading(true);
     setError(null);
     try {
-      const [relRes, boothList] = await Promise.all([
+      const [relRes, boothList, maintRes] = await Promise.all([
         adminApi<ReleasesResponse>('/api/admin/releases'),
         adminApi<BoothFleetRow[]>('/api/admin/booths'),
+        adminApi<EmergencyMaintenanceState>('/api/admin/emergency-maintenance'),
       ]);
       setData(relRes);
       setBooths(boothList);
+      setMaintenance(maintRes);
+      if (maintRes?.message) setMaintMessage(maintRes.message);
+      setPausePaymentsOnly(maintRes?.pausePaymentsOnly !== false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'โหลดข้อมูล Release ไม่สำเร็จ');
     } finally {
@@ -86,6 +139,106 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  async function handleToggleGlobalMaintenance(nextPaused: boolean) {
+    if (
+      nextPaused &&
+      !window.confirm(
+        'ยืนยันเปิดโหมดพักรับชำระเงินฉุกเฉินทุกตู้? (ลูกค้าที่กำลังถ่ายรูปอยู่จะถ่ายต่อจนจบได้ แต่จะหยุดรับออเดอร์ PromptPay ใหม่ทันที)',
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await adminApi<EmergencyMaintenanceState>('/api/admin/emergency-maintenance', {
+        method: 'PUT',
+        body: JSON.stringify({
+          paused: nextPaused,
+          pausePaymentsOnly,
+          message: maintMessage.trim() || 'ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่',
+        }),
+      });
+      setMaintenance(res);
+      setNotice(
+        res.paused
+          ? 'เปิดโหมดพักรับชำระเงินฉุกเฉินแล้ว — มีผลฝั่งเซิร์ฟเวอร์ทันที และตู้จะแสดงหน้าแจ้งเตือนภายใน ~15–25 วินาที'
+          : 'ปิดโหมดพักรับชำระเงินแล้ว — ทุกตู้กลับมาเปิดรับ PromptPay ตามปกติ',
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'อัปเดตสถานะพักรับชำระเงินไม่สำเร็จ');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleBoothMaintenance(booth: BoothFleetRow) {
+    const nextPaused = !booth.maintenance?.paused;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await adminApi(`/api/admin/booths/${encodeURIComponent(booth.id)}/maintenance`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          paused: nextPaused,
+          pausePaymentsOnly: true,
+          message: maintMessage.trim() || 'ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่',
+        }),
+      });
+      setNotice(nextPaused ? `พักรับชำระเงินเฉพาะตู้ ${booth.name} แล้ว` : `เปิดรับชำระเงินตู้ ${booth.name} ตามปกติแล้ว`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ตั้งค่าพักตู้ไม่สำเร็จ');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleFleetPush(clear = false) {
+    const pickedRel = (data?.releases || []).find((r) => r.id === fleetReleaseId);
+    const label = clear
+      ? 'ยกเลิกคิวอัปเดตของทุกตู้'
+      : pickedRel
+        ? `สั่งทุกตู้${fleetChannel !== 'all' ? ` (channel ${fleetChannel})` : ''} อัปเดต/Rollback เป็น v${pickedRel.version}${fleetEmergency ? ' [โหมดฉุกเฉิน]' : ''}`
+        : `สั่งทุกตู้${fleetChannel !== 'all' ? ` (channel ${fleetChannel})` : ''} อัปเดตเป็นเวอร์ชันล่าสุดของ Channel${fleetEmergency ? ' [โหมดฉุกเฉิน]' : ''}`;
+    if (!window.confirm(`ยืนยัน ${label}? (ตู้จะรอให้ลูกค้าปัจจุบันถ่ายเสร็จก่อนรีสตาร์ตอัตโนมัติ)`)) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await adminApi<{ ok: boolean; updatedCount: number; cleared?: boolean }>(
+        '/api/admin/releases/fleet-push',
+        {
+          method: 'POST',
+          body: JSON.stringify(
+            clear
+              ? { clear: true, channel: fleetChannel }
+              : {
+                  ...(fleetReleaseId ? { releaseId: fleetReleaseId } : {}),
+                  channel: fleetChannel,
+                  emergency: isSuperAdmin && fleetEmergency,
+                },
+          ),
+        },
+      );
+      setNotice(
+        res.cleared
+          ? `ยกเลิกคิวอัปเดตแล้ว ${res.updatedCount} ตู้`
+          : `ส่งคำสั่งอัปเดตจากส่วนกลางแล้ว ${res.updatedCount} ตู้ — ตู้ที่ออนไลน์จะเริ่มอัปเดตทันทีเมื่อหน้าจอว่าง`,
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ส่งคำสั่งอัปเดตทั้งระบบไม่สำเร็จ');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleUpload(e: FormEvent) {
     e.preventDefault();
@@ -161,31 +314,230 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
     }
   }
 
-  async function triggerBoothUpdate(boothId: string, clear = false) {
+  async function triggerBoothUpdate(boothId: string, clear = false, releaseId?: string, emergency = false) {
+    setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await adminApi(`/api/admin/booths/${encodeURIComponent(boothId)}/trigger-update`, {
-        method: 'POST',
-        body: JSON.stringify(clear ? { clear: true } : {}),
-      });
+      const res = await adminApi<{ ok: boolean; version?: string; targetReleaseId?: string | null }>(
+        `/api/admin/booths/${encodeURIComponent(boothId)}/trigger-update`,
+        {
+          method: 'POST',
+          body: JSON.stringify(
+            clear
+              ? { clear: true }
+              : {
+                  ...(releaseId ? { releaseId } : {}),
+                  emergency: isSuperAdmin && emergency,
+                },
+          ),
+        },
+      );
       setNotice(
         clear
           ? `ยกเลิกคำสั่งรออัปเดตของ ${boothId} แล้ว`
-          : `ส่งสัญญาณแจ้งอัปเดตให้ ${boothId} แล้ว (รัน Update-PhotoBooth.bat บนเครื่องตู้เพื่อดึงเวอร์ชันล่าสุด)`,
+          : `ส่งคำสั่งอัปเดต${res.version ? `เป็น v${res.version}` : ''} ให้ ${boothId} แล้ว — ตู้จะอัปเดตอัตโนมัติเมื่อหน้าจอว่าง`,
       );
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ส่งคำสั่งอัปเดตไม่สำเร็จ');
+    } finally {
+      setBusy(false);
     }
   }
 
   const installCmd = data?.installCommand || `irm ${window.location.origin}/install.ps1 | iex`;
+  const releasesById = new Map((data?.releases || []).map((r) => [r.id, r]));
 
   return (
     <div className="stack">
       {error && <div className="banner error">{error}</div>}
       {notice && <div className="banner ok">{notice}</div>}
+
+      {/* Emergency Payment Pause / Maintenance Switch */}
+      {maintenance?.paused && (
+        <div
+          className="banner error"
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <ShieldAlert size={18} />
+            <div>
+              <strong>กำลังเปิดโหมดพักรับชำระเงินฉุกเฉินทั้งระบบ!</strong> — ข้อความหน้าตู้: &ldquo;
+              {maintenance.message}&rdquo;
+              {maintenance.updatedAt ? ` (อัปเดต ${formatDateTimeTh(maintenance.updatedAt)})` : ''}
+            </div>
+          </div>
+          {isSuperAdmin && (
+            <button
+              type="button"
+              className="sm"
+              disabled={busy}
+              onClick={() => void handleToggleGlobalMaintenance(false)}
+            >
+              <PlayCircle size={14} /> กลับมาเปิดรับชำระเงินทันที
+            </button>
+          )}
+        </div>
+      )}
+
+      {isSuperAdmin && (
+        <div
+          className="card stack"
+          style={{
+            borderColor: maintenance?.paused ? '#ef4444' : undefined,
+          }}
+        >
+          <div className="between" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <ShieldAlert size={18} /> ศูนย์ควบคุมฉุกเฉิน: พักรับชำระเงิน &amp; แพตช์ด่วนจากส่วนกลาง
+              </h2>
+              <p className="muted" style={{ margin: '4px 0 0' }}>
+                ใช้เมื่อเจอบั๊กร้ายแรงหรือ Stripe/PromptPay ขัดข้อง — บล็อกออเดอร์ใหม่ฝั่งเซิร์ฟเวอร์ทันที
+                (ลูกค้าที่จ่ายแล้วถ่ายต่อจนจบได้) เพื่อรอปล่อยแพตช์และสั่งอัปเดตทุกตู้อย่างปลอดภัย
+              </p>
+            </div>
+            <button
+              type="button"
+              className={maintenance?.paused ? '' : 'danger'}
+              disabled={busy}
+              onClick={() => void handleToggleGlobalMaintenance(!maintenance?.paused)}
+            >
+              {maintenance?.paused ? (
+                <>
+                  <PlayCircle size={15} /> ปิดโหมดฉุกเฉิน (เปิดรับเงินปกติ)
+                </>
+              ) : (
+                <>
+                  <PauseCircle size={15} /> พักรับชำระเงินทุกตู้ฉุกเฉิน
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="grid-2">
+            <div className="field">
+              <label htmlFor="emerg-maint-msg">ข้อความแจ้งลูกค้าหน้าตู้ระหว่างปรับปรุง</label>
+              <input
+                id="emerg-maint-msg"
+                value={maintMessage}
+                onChange={(e) => setMaintMessage(e.target.value)}
+                placeholder="ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่"
+              />
+            </div>
+            <div className="field" style={{ justifyContent: 'flex-end' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={pausePaymentsOnly}
+                  onChange={(e) => setPausePaymentsOnly(e.target.checked)}
+                />
+                <span>พักเฉพาะ PromptPay (ยังอนุญาตคูปองฟรี 100% และบัตรคิวแคชเชียร์)</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Fleet-Wide Push & Rollback Control Bar */}
+      <div className="card stack">
+        <div className="between" style={{ flexWrap: 'wrap', gap: 10 }}>
+          <div>
+            <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Send size={17} /> สั่งอัปเดต / Rollback จากส่วนกลางทั้งระบบ (Fleet OTA Push)
+            </h2>
+            <p className="muted" style={{ margin: '4px 0 0' }}>
+              สั่งให้เครื่องตู้ Windows ดาวน์โหลด ZIP, ตรวจ SHA-256, ทดสอบสตาร์ต 15 วิ และ Rollback อัตโนมัติถ้าพัง —
+              ตู้จะรอจนหน้าจอว่าง (ไม่มีลูกค้ากำลังใช้งาน) ก่อนรีสตาร์ตเสมอ
+            </p>
+          </div>
+          <button type="button" className="secondary sm" onClick={loadAll} disabled={loading}>
+            <RefreshCw size={14} /> รีเฟรชสถานะ
+          </button>
+        </div>
+
+        <div className="row" style={{ flexWrap: 'wrap', gap: 10, alignItems: 'flex-end' }}>
+          <div className="field" style={{ minWidth: 220, flex: 1 }}>
+            <label htmlFor="fleet-rel-select">เวอร์ชันเป้าหมาย (เลือกเวอร์ชันเก่าเพื่อ Rollback ได้)</label>
+            <select
+              id="fleet-rel-select"
+              value={fleetReleaseId}
+              onChange={(e) => setFleetReleaseId(e.target.value)}
+            >
+              <option value="">เวอร์ชันล่าสุดของแต่ละ Channel (Latest)</option>
+              {(data?.releases || []).map((r) => (
+                <option key={r.id} value={r.id}>
+                  v{r.version}
+                  {r.commitSha ? ` (${r.commitSha})` : ''} [{r.channel}]
+                  {r.isLatest ? ' — Latest' : ' — Rollback/Archive'}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field" style={{ minWidth: 140 }}>
+            <label htmlFor="fleet-chan-select">กลุ่มเครื่องตู้</label>
+            <select
+              id="fleet-chan-select"
+              value={fleetChannel}
+              onChange={(e) => setFleetChannel(e.target.value as 'all' | 'stable' | 'beta')}
+            >
+              <option value="all">ทุกเครื่องที่เปิดใช้งาน</option>
+              <option value="stable">เฉพาะ stable</option>
+              <option value="beta">เฉพาะ beta</option>
+            </select>
+          </div>
+
+          {isSuperAdmin && (
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                cursor: 'pointer',
+                fontSize: 13,
+                paddingBottom: 8,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={fleetEmergency}
+                onChange={(e) => setFleetEmergency(e.target.checked)}
+              />
+              <span>
+                <AlertTriangle size={13} style={{ verticalAlign: 'middle' }} /> แพตช์ฉุกเฉิน (บังคับอัปเดตแม้ตู้ปิด
+                Auto-OTA)
+              </span>
+            </label>
+          )}
+
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              disabled={busy || (data?.releases.length || 0) === 0 || booths.length === 0}
+              onClick={() => void handleFleetPush(false)}
+            >
+              {fleetReleaseId ? <RotateCcw size={14} /> : <Download size={14} />}{' '}
+              {fleetReleaseId ? 'Push เวอร์ชันที่เลือกทั้งระบบ' : 'อัปเดตทุกตู้เป็นล่าสุด'}
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              disabled={busy || booths.length === 0}
+              onClick={() => void handleFleetPush(true)}
+            >
+              ล้างคิวอัปเดต
+            </button>
+          </div>
+        </div>
+      </div>
 
       <div className="card stack">
         <div className="between">
@@ -368,6 +720,7 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
             <tbody>
               {booths.map((b) => {
                 const latest = data?.latestByChannel[b.releaseChannel] || null;
+                const targetRel = b.targetReleaseId ? releasesById.get(b.targetReleaseId) || null : null;
                 const installed = b.hardwareStatus?.bridgeVersion || 'ยังไม่รายงาน';
                 const expectedTag = latest
                   ? latest.commitSha
@@ -380,10 +733,17 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                     installed === latest.version ||
                     installed.startsWith(`${latest.version}+${latest.commitSha || ''}`)),
                 );
+                const otaBadge = renderOtaStatusBadge(b.otaStatus, b.targetReleaseEmergency);
+                const pickedForBooth = boothTargetPick[b.id] || '';
                 return (
                   <tr key={b.id}>
                     <td>
                       <strong>{b.name}</strong> <span className="muted">({b.id})</span>
+                      {b.maintenance?.paused && (
+                        <div style={{ marginTop: 3 }}>
+                          <span className="badge danger">พักรับชำระเงินเฉพาะตู้</span>
+                        </div>
+                      )}
                     </td>
                     <td>
                       <select
@@ -398,7 +758,14 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                       <code>{installed}</code>
                     </td>
                     <td>
-                      {latest ? (
+                      {targetRel ? (
+                        <div>
+                          <code>
+                            เป้าหมาย: v{targetRel.version}
+                            {targetRel.commitSha ? `+${targetRel.commitSha}` : ''}
+                          </code>
+                        </div>
+                      ) : latest ? (
                         <code>
                           v{latest.version}
                           {latest.commitSha ? `+${latest.commitSha}` : ''}
@@ -408,36 +775,87 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                       )}
                     </td>
                     <td>
-                      {b.targetReleaseId ? (
-                        <span className="badge warn">รอเครื่องดึงอัปเดต</span>
-                      ) : !latest ? (
-                        <span className="badge">ยังไม่มี Release</span>
-                      ) : isCurrent ? (
-                        <span className="badge ok">ล่าสุดแล้ว</span>
-                      ) : (
-                        <span className="badge warn">มีเวอร์ชันใหม่</span>
-                      )}
+                      <div className="stack" style={{ gap: 4 }}>
+                        <div>
+                          {otaBadge ||
+                            (b.targetReleaseId ? (
+                              <span className="badge warn">รอเครื่องดึงอัปเดต</span>
+                            ) : !latest ? (
+                              <span className="badge">ยังไม่มี Release</span>
+                            ) : isCurrent ? (
+                              <span className="badge ok">ล่าสุดแล้ว</span>
+                            ) : (
+                              <span className="badge warn">มีเวอร์ชันใหม่</span>
+                            ))}
+                        </div>
+                        {b.otaError && (
+                          <div style={{ fontSize: 11.5, color: '#b91c1c', maxWidth: 220 }} title={b.otaError}>
+                            {b.otaError}
+                          </div>
+                        )}
+                        {b.otaUpdatedAt && (
+                          <div className="muted" style={{ fontSize: 11 }}>
+                            {formatDateTimeTh(b.otaUpdatedAt)}
+                          </div>
+                        )}
+                      </div>
                     </td>
                     <td>
-                      <div className="row">
-                        {latest && (
-                          <button
-                            type="button"
-                            className="sm"
-                            onClick={() => triggerBoothUpdate(b.id, false)}
-                          >
-                            <Download size={12} /> แจ้งอัปเดต
-                          </button>
+                      <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                        {(data?.releases.length || 0) > 0 && (
+                          <>
+                            <select
+                              aria-label={`เลือกเวอร์ชันสำหรับ ${b.name}`}
+                              value={pickedForBooth}
+                              onChange={(e) =>
+                                setBoothTargetPick((prev) => ({ ...prev, [b.id]: e.target.value }))
+                              }
+                              style={{ maxWidth: 145, fontSize: 12 }}
+                            >
+                              <option value="">Latest ({b.releaseChannel})</option>
+                              {(data?.releases || []).map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  v{r.version} [{r.channel}]
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="sm"
+                              disabled={busy}
+                              onClick={() =>
+                                void triggerBoothUpdate(
+                                  b.id,
+                                  false,
+                                  pickedForBooth || undefined,
+                                  isSuperAdmin && fleetEmergency,
+                                )
+                              }
+                            >
+                              {pickedForBooth ? <RotateCcw size={12} /> : <Download size={12} />}{' '}
+                              {pickedForBooth ? 'สลับ/Rollback' : 'สั่งอัปเดต'}
+                            </button>
+                          </>
                         )}
                         {b.targetReleaseId && (
                           <button
                             type="button"
                             className="sm secondary"
-                            onClick={() => triggerBoothUpdate(b.id, true)}
+                            disabled={busy}
+                            onClick={() => void triggerBoothUpdate(b.id, true)}
                           >
                             ยกเลิก
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className={b.maintenance?.paused ? 'sm' : 'sm secondary'}
+                          disabled={busy}
+                          onClick={() => void handleToggleBoothMaintenance(b)}
+                        >
+                          {b.maintenance?.paused ? <PlayCircle size={12} /> : <PauseCircle size={12} />}{' '}
+                          {b.maintenance?.paused ? 'เปิดรับเงิน' : 'พักตู้'}
+                        </button>
                       </div>
                     </td>
                   </tr>

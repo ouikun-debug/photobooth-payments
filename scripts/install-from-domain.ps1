@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Photo Booth Studio — One-Line Windows Domain Installer
 .DESCRIPTION
@@ -135,6 +135,9 @@ DSLR_CAPTURE_CMD=
 # Optional Windows Kiosk Browser overrides
 BROWSER_PATH=
 KIOSK_SCALE_FACTOR=
+
+# Central OTA auto-apply when booth is idle (set false to opt out of non-emergency pushes)
+AUTO_OTA_UPDATE=true
 "@
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($EnvPath, $EnvContent, $Utf8NoBom)

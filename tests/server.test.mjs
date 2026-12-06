@@ -2604,3 +2604,358 @@ test('PromptPay fast QR inline dataUrl, throttled server-side Stripe reconciliat
   assert.equal(pollCanceled.payment_status, 'expired');
   assert.equal(env.db.prepare(`SELECT used_count FROM vouchers WHERE code = 'DISC20'`).get().used_count, 0);
 });
+
+test('central fleet OTA push, rollback, status/ack incident recovery, RBAC isolation, and emergency payment-pause switch', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  // 1. Verify Migration v6 schema
+  assert.equal(env.db.pragma('user_version', { simple: true }), 6);
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Create Owner A (booth-ota-a, stable) and Owner B (booth-ota-b, beta)
+  const codeA = await (
+    await fetch(`${env.baseUrl}/api/admin/activation-codes`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ note: 'OTA Owner A' }),
+    })
+  ).json();
+  const regA = await fetch(`${env.baseUrl}/api/admin/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      activationCode: codeA.code,
+      email: 'ota-a@example.com',
+      password: 'Password1234!',
+      displayName: 'OTA Owner A',
+      boothName: 'Booth OTA A',
+      boothId: 'booth-ota-a',
+    }),
+  });
+  assert.equal(regA.status, 201);
+  const ownerACookie = regA.headers.get('set-cookie').split(';')[0];
+  const ownerAData = await regA.json();
+  const boothAToken = ownerAData.booth.deviceToken;
+
+  const codeB = await (
+    await fetch(`${env.baseUrl}/api/admin/activation-codes`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ note: 'OTA Owner B' }),
+    })
+  ).json();
+  const regB = await fetch(`${env.baseUrl}/api/admin/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      activationCode: codeB.code,
+      email: 'ota-b@example.com',
+      password: 'Password1234!',
+      displayName: 'OTA Owner B',
+      boothName: 'Booth OTA B',
+      boothId: 'booth-ota-b',
+    }),
+  });
+  assert.equal(regB.status, 201);
+  const ownerBCookie = regB.headers.get('set-cookie').split(';')[0];
+  const ownerBData = await regB.json();
+  const boothBToken = ownerBData.booth.deviceToken;
+
+  // Set booth-ota-b to beta channel
+  await fetch(`${env.baseUrl}/api/admin/booths/booth-ota-b`, {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({ releaseChannel: 'beta' }),
+  });
+
+  // Upload 2 valid minimal ZIP releases: v1.2.4 (old stable) and v1.2.5 (latest stable)
+  const fakeZip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
+  const rel1 = await (
+    await fetch(`${env.baseUrl}/api/admin/releases`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${ADMIN_TOKEN}`,
+        'Content-Type': 'application/zip',
+        'X-Release-Version': '1.2.4',
+        'X-Release-Channel': 'stable',
+      },
+      body: fakeZip,
+    })
+  ).json();
+  assert.equal(rel1.release.version, '1.2.4');
+
+  const rel2 = await (
+    await fetch(`${env.baseUrl}/api/admin/releases`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${ADMIN_TOKEN}`,
+        'Content-Type': 'application/zip',
+        'X-Release-Version': '1.2.5',
+        'X-Release-Channel': 'stable',
+      },
+      body: fakeZip,
+    })
+  ).json();
+  assert.equal(rel2.release.version, '1.2.5');
+
+  // 2. RBAC checks: Owner A cannot use emergency flag, cannot target Owner B's booth, cannot toggle global maintenance
+  const ownerEmergRes = await fetch(`${env.baseUrl}/api/admin/releases/fleet-push`, {
+    method: 'POST',
+    headers: { Cookie: ownerACookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ releaseId: rel2.release.id, emergency: true }),
+  });
+  assert.equal(ownerEmergRes.status, 403);
+
+  const ownerCrossRes = await fetch(`${env.baseUrl}/api/admin/releases/fleet-push`, {
+    method: 'POST',
+    headers: { Cookie: ownerACookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ releaseId: rel2.release.id, boothIds: ['booth-ota-b'] }),
+  });
+  assert.equal(ownerCrossRes.status, 403);
+
+  const ownerGlobalMaintRes = await fetch(`${env.baseUrl}/api/admin/emergency-maintenance`, {
+    method: 'PUT',
+    headers: { Cookie: ownerACookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paused: true }),
+  });
+  assert.equal(ownerGlobalMaintRes.status, 403);
+
+  const ownerCrossMaintRes = await fetch(`${env.baseUrl}/api/admin/booths/booth-ota-b/maintenance`, {
+    method: 'PUT',
+    headers: { Cookie: ownerACookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paused: true }),
+  });
+  assert.equal(ownerCrossMaintRes.status, 404);
+
+  // Owner A fleet-push scopes strictly to Owner A's booth only
+  const ownerPush = await (
+    await fetch(`${env.baseUrl}/api/admin/releases/fleet-push`, {
+      method: 'POST',
+      headers: { Cookie: ownerACookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ releaseId: rel2.release.id }),
+    })
+  ).json();
+  assert.equal(ownerPush.updatedCount, 1);
+  assert.deepEqual(ownerPush.boothIds, ['booth-ota-a']);
+
+  // 3. Super Admin emergency rollback push of v1.2.4 across ALL booths
+  const rollbackPush = await (
+    await fetch(`${env.baseUrl}/api/admin/releases/fleet-push`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ releaseId: rel1.release.id, channel: 'all', emergency: true }),
+    })
+  ).json();
+  assert.equal(rollbackPush.ok, true);
+  assert.equal(rollbackPush.updatedCount, 2);
+  assert.equal(rollbackPush.emergency, true);
+
+  // Heartbeat delivers pendingUpdate + emergencyUpdate + targetReleaseId
+  const hbA = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-ota-a/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothAToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cameraReady: true, printerReady: true, bridgeVersion: '1.2.5' }),
+    })
+  ).json();
+  assert.equal(hbA.pendingUpdate, true);
+  assert.equal(hbA.emergencyUpdate, true);
+  assert.equal(hbA.targetReleaseId, rel1.release.id);
+
+  // 4. Booth reports OTA progress -> rolled_back (clears target_release_id + opens ota_rolled_back incident) -> ack (auto-resolves!)
+  const badStatusRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/releases/status`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothAToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'bogus_status' }),
+  });
+  assert.equal(badStatusRes.status, 400);
+
+  const dlStatusRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/releases/status`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothAToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'downloading', releaseId: rel1.release.id, version: '1.2.4' }),
+  });
+  assert.equal(dlStatusRes.status, 200);
+  assert.equal(
+    env.db.prepare(`SELECT ota_status FROM booths WHERE id = 'booth-ota-a'`).get().ota_status,
+    'downloading',
+  );
+
+  const rbStatusRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/releases/status`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothAToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      status: 'rolled_back',
+      releaseId: rel1.release.id,
+      version: '1.2.4',
+      error: 'Health verification 15s failed',
+    }),
+  });
+  assert.equal(rbStatusRes.status, 200);
+  const boothAfterRb = env.db
+    .prepare(
+      `SELECT target_release_id, target_release_emergency, ota_status, ota_error FROM booths WHERE id = 'booth-ota-a'`,
+    )
+    .get();
+  assert.equal(boothAfterRb.target_release_id, null);
+  assert.equal(boothAfterRb.target_release_emergency, 0);
+  assert.equal(boothAfterRb.ota_status, 'rolled_back');
+  assert.equal(boothAfterRb.ota_error, 'Health verification 15s failed');
+
+  const rbIncident = env.db
+    .prepare(
+      `SELECT status, code FROM booth_incidents WHERE booth_id = 'booth-ota-a' AND code = 'ota_rolled_back'`,
+    )
+    .get();
+  assert.equal(rbIncident.status, 'open');
+
+  // GET /api/admin/booths exposes otaStatus, otaError, and targetReleaseEmergency accurately
+  const adminBoothsAfterRb = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, { headers: adminHeaders })
+  ).json();
+  const boothAView = adminBoothsAfterRb.find((b) => b.id === 'booth-ota-a');
+  const boothBView = adminBoothsAfterRb.find((b) => b.id === 'booth-ota-b');
+  assert.equal(boothAView.otaStatus, 'rolled_back');
+  assert.equal(boothAView.otaError, 'Health verification 15s failed');
+  assert.equal(boothBView.otaStatus, 'queued');
+  assert.equal(boothBView.targetReleaseEmergency, true);
+
+  // Subsequent successful OTA ack resolves the incident and sets ota_status = 'succeeded'
+  const ackRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/releases/ack`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothAToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ releaseId: rel2.release.id, version: '1.2.5' }),
+  });
+  assert.equal(ackRes.status, 200);
+  assert.equal(
+    env.db.prepare(`SELECT ota_status FROM booths WHERE id = 'booth-ota-a'`).get().ota_status,
+    'succeeded',
+  );
+  const resolvedRbInc = env.db
+    .prepare(
+      `SELECT status, resolved_by FROM booth_incidents WHERE booth_id = 'booth-ota-a' AND code = 'ota_rolled_back'`,
+    )
+    .get();
+  assert.equal(resolvedRbInc.status, 'resolved');
+  assert.equal(resolvedRbInc.resolved_by, 'auto_recovery');
+
+  // 5. Emergency Maintenance / Payment-Pause enforcement on POST /orders & heartbeat
+  const cat = await (
+    await fetch(`${env.baseUrl}/api/admin/categories`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ name: 'EmergCat', priceSatang: 10000 }),
+    })
+  ).json();
+  const frm = await (
+    await fetch(`${env.baseUrl}/api/admin/frames`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        categoryId: cat.id,
+        name: 'EmergFrame',
+        canvasWidth: 600,
+        canvasHeight: 1800,
+        slots: [{ x: 40, y: 60, width: 520, height: 370, rotation: 0 }],
+      }),
+    })
+  ).json();
+  await fetch(`${env.baseUrl}/api/admin/vouchers`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ code: 'FREEEMERG', discountType: 'free', discountValue: 0 }),
+  });
+
+  // Enable global payment pause (pausePaymentsOnly: true)
+  const pauseRes = await fetch(`${env.baseUrl}/api/admin/emergency-maintenance`, {
+    method: 'PUT',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      paused: true,
+      pausePaymentsOnly: true,
+      message: 'พักระบบ PromptPay ชั่วคราว 5 นาที',
+    }),
+  });
+  assert.equal(pauseRes.status, 200);
+
+  // Heartbeat reports maintenance.paused = true
+  const hbPaused = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-ota-b/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothBToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cameraReady: true, printerReady: true }),
+    })
+  ).json();
+  assert.equal(hbPaused.maintenance.paused, true);
+  assert.equal(hbPaused.maintenance.scope, 'global');
+  assert.equal(hbPaused.maintenance.message, 'พักระบบ PromptPay ชั่วคราว 5 นาที');
+
+  // PromptPay order rejected with 503 payments_paused
+  const blockedPromptPay = await fetch(`${env.baseUrl}/api/booths/booth-ota-b/orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothBToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: frm.id, extraPrints: 0 }),
+  });
+  assert.equal(blockedPromptPay.status, 503);
+  const blockedBody = await blockedPromptPay.json();
+  assert.equal(blockedBody.error, 'payments_paused');
+  assert.equal(blockedBody.message, 'พักระบบ PromptPay ชั่วคราว 5 นาที');
+
+  // 100% Free voucher STILL works when pausePaymentsOnly === true
+  const allowedFree = await fetch(`${env.baseUrl}/api/booths/booth-ota-b/orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothBToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: frm.id, extraPrints: 0, voucherCode: 'FREEEMERG' }),
+  });
+  assert.equal(allowedFree.status, 201);
+
+  // Full pause (pausePaymentsOnly: false) blocks even free vouchers and does NOT consume voucher usage
+  await fetch(`${env.baseUrl}/api/admin/emergency-maintenance`, {
+    method: 'PUT',
+    headers: adminHeaders,
+    body: JSON.stringify({ paused: true, pausePaymentsOnly: false, message: 'ปิดปรับปรุงระบบทั้งหมดชั่วคราว' }),
+  });
+  const blockedAll = await fetch(`${env.baseUrl}/api/booths/booth-ota-b/orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothBToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: frm.id, extraPrints: 0, voucherCode: 'FREEEMERG' }),
+  });
+  assert.equal(blockedAll.status, 503);
+  assert.equal(
+    env.db.prepare(`SELECT used_count FROM vouchers WHERE code = 'FREEEMERG'`).get().used_count,
+    1,
+  );
+
+  // Resume global maintenance + verify Owner B can pause only booth-ota-b
+  await fetch(`${env.baseUrl}/api/admin/emergency-maintenance`, {
+    method: 'PUT',
+    headers: adminHeaders,
+    body: JSON.stringify({ paused: false }),
+  });
+  const ownerBMaint = await fetch(`${env.baseUrl}/api/admin/booths/booth-ota-b/maintenance`, {
+    method: 'PUT',
+    headers: { Cookie: ownerBCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paused: true, message: 'ตู้ B พักทำความสะอาด' }),
+  });
+  assert.equal(ownerBMaint.status, 200);
+
+  const boothBBlocked = await fetch(`${env.baseUrl}/api/booths/booth-ota-b/orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothBToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: frm.id, extraPrints: 0 }),
+  });
+  assert.equal(boothBBlocked.status, 503);
+
+  // Booth A remains unpaused and accepts PromptPay normally
+  const boothAAllowed = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothAToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: frm.id, extraPrints: 0 }),
+  });
+  assert.equal(boothAAllowed.status, 201);
+});

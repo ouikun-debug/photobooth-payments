@@ -233,6 +233,9 @@ export interface HardwareInventoryReport {
 export interface BridgeReadiness {
   ready: boolean;
   setupRequired?: boolean;
+  maintenancePaused?: boolean;
+  maintenanceMessage?: string | null;
+  kioskIdle?: boolean;
   centralReachable: boolean;
   dslrReachable: boolean;
   printerConfigured: boolean;
@@ -244,9 +247,21 @@ export interface BridgeReadiness {
   bridgeVersion?: string;
   commit?: string | null;
   pendingUpdate?: boolean;
+  emergencyUpdate?: boolean;
   updateAvailable?: boolean;
   latestReleaseVersion?: string | null;
   reason: string | null;
+}
+
+export type BoothOtaStatus =
+  'idle' | 'queued' | 'downloading' | 'verifying' | 'restarting' | 'succeeded' | 'rolled_back' | 'failed';
+
+export interface EmergencyMaintenanceState {
+  paused: boolean;
+  pausePaymentsOnly: boolean;
+  message: string;
+  updatedAt: string | null;
+  updatedBy: string | null;
 }
 
 export interface BoothIncident {

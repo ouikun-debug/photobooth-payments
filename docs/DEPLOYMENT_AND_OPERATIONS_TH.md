@@ -199,7 +199,10 @@ npm run release:publish
 RELEASE_CHANNEL=beta RELEASE_NOTES="ทดสอบฟิลเตอร์ใหม่" npm run release:publish
 ```
 
-จากนั้นใน Admin Dashboard แท็บ **อัปเดต & ตัวติดตั้ง Windows** จะเห็นเวอร์ชันใหม่ + เลข SHA-256 ทันที และสามารถกด **แจ้งอัปเดต** รายเครื่อง หรือให้หน้างานกด `Update-PhotoBooth.bat` เพื่อดึงอัปเดตผ่านโดเมนได้เลย
+จากนั้นใน Admin Dashboard แท็บ **อัปเดต & ตัวติดตั้ง Windows** จะเห็นเวอร์ชันใหม่ + เลข SHA-256 ทันที และสามารถควบคุมทั้งระบบจากส่วนกลางได้ดังนี้:
+- **สั่งอัปเดต / Rollback ทั้งระบบ (`Fleet OTA Push`)**: เลือกเวอร์ชันล่าสุดหรือเวอร์ชันเก่ากว่า (สำหรับ Rollback) และกดสั่งทั้งระบบหรือกรองตาม Channel (`stable`/`beta`) ตู้ Windows ที่เปิด `AUTO_OTA_UPDATE=true` (ค่าเริ่มต้น) จะรอจนหน้าจอว่าง (`welcome` และไม่มี `activeOrderId`) แล้วดาวน์โหลด ตรวจ SHA-256 ทดสอบสตาร์ต 15 วิ และรีสตาร์ต Kiosk กลับมาอัตโนมัติ (หากไม่ผ่านจะ Rollback + รีสตาร์ตเวอร์ชันเดิมพร้อมส่งแจ้งเตือนกลับมาที่ Admin)
+- **แพตช์ฉุกเฉิน (`Emergency Push`)**: สิทธิ์ Super Admin สามารถบังคับอัปเดตตู้ที่ตั้ง `AUTO_OTA_UPDATE=false` ได้ทันทีเมื่อตู้ว่าง
+- **พักรับชำระเงินฉุกเฉิน (`Emergency Maintenance Switch`)**: กดหยุดรับออเดอร์ PromptPay ใหม่ฝั่งเซิร์ฟเวอร์ทันที (`HTTP 503 payments_paused`) พร้อมข้อความแจ้งลูกค้าหน้าตู้ระหว่างรอแพตช์ โดยไม่ขัดจังหวะลูกค้าที่จ่ายเงินแล้วกำลังถ่ายรูปอยู่
 
 > **การแยก Cloudflare ของลูกค้า (Customer Cloudflare Isolation & White-Label):**
 > - **ค่าเริ่มต้น**: ตู้ลูกค้าเชื่อมแบบ Outbound HTTPS มาที่ `photobooth.betweensunandmoon.coffee` ด้วย `BOOTH_TOKEN` เท่านั้น ไม่ต้องมี Cloudflare อะไรบนเครื่องตู้เลย

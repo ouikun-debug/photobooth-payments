@@ -102,7 +102,7 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       merged.PRINT_DRY_RUN = 'false';
     }
     if (!merged.AUTO_OTA_UPDATE) {
-      merged.AUTO_OTA_UPDATE = 'false';
+      merged.AUTO_OTA_UPDATE = 'true';
     }
     return merged;
   }
@@ -281,7 +281,7 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       kioskScaleFactor: env.KIOSK_SCALE_FACTOR,
       boothBundleUrl: env.BOOTH_BUNDLE_URL,
       hasCustomPin: Boolean(env.SETUP_PIN),
-      autoOtaUpdate: env.AUTO_OTA_UPDATE === 'true',
+      autoOtaUpdate: env.AUTO_OTA_UPDATE !== 'false',
       envFilePath: resolvedPath,
     };
   }

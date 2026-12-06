@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import { nowIso } from '../db.mjs';
+import { getEmergencyMaintenance, nowIso, saveEmergencyMaintenance } from '../db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -58,7 +58,10 @@ function formatReleaseRow(row) {
   };
 }
 
-export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir, publicBaseUrl }) {
+export function mountReleaseRoutes(
+  app,
+  { db, adminAuth, boothAuth, alertEngine = null, releasesDir, publicBaseUrl },
+) {
   const resolvedDir = path.resolve(releasesDir || './data/releases');
   fs.mkdirSync(resolvedDir, { recursive: true });
 
@@ -244,9 +247,19 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
       return res.status(404).json({ error: 'booth_not_found' });
     }
 
+    const updatedAt = nowIso();
     if (req.body?.clear) {
-      db.prepare(`UPDATE booths SET target_release_id = NULL WHERE id = ?`).run(booth.id);
-      return res.json({ ok: true, targetReleaseId: null });
+      db.prepare(
+        `UPDATE booths
+         SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'idle', ota_error = '', ota_updated_at = ?
+         WHERE id = ?`,
+      ).run(updatedAt, booth.id);
+      return res.json({ ok: true, targetReleaseId: null, emergency: false });
+    }
+
+    const emergency = Boolean(req.body?.emergency);
+    if (emergency && req.actor.role !== 'superadmin') {
+      return res.status(403).json({ error: 'superadmin_required_for_emergency_push' });
     }
 
     const channel = booth.release_channel || 'stable';
@@ -262,8 +275,175 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
       return res.status(404).json({ error: 'no_release_available_for_channel' });
     }
 
-    db.prepare(`UPDATE booths SET target_release_id = ? WHERE id = ?`).run(target.id, booth.id);
-    return res.json({ ok: true, targetReleaseId: target.id, version: target.version });
+    db.prepare(
+      `UPDATE booths
+       SET target_release_id = ?, target_release_emergency = ?, ota_status = 'queued', ota_error = '', ota_updated_at = ?
+       WHERE id = ?`,
+    ).run(target.id, emergency ? 1 : 0, updatedAt, booth.id);
+    return res.json({
+      ok: true,
+      targetReleaseId: target.id,
+      version: target.version,
+      emergency,
+      otaStatus: 'queued',
+    });
+  });
+
+  // Fleet-wide OTA Push / Rollback / Clear (RBAC-enforced)
+  adminRel.post('/releases/fleet-push', adminAuth.requireAuth, (req, res) => {
+    const isSuperAdmin = req.actor.role === 'superadmin';
+    const clear = Boolean(req.body?.clear);
+    const emergency = Boolean(req.body?.emergency);
+    const rawChannel = typeof req.body?.channel === 'string' ? req.body.channel.trim().toLowerCase() : '';
+    const requestedBoothIds = Array.isArray(req.body?.boothIds)
+      ? [
+          ...new Set(
+            req.body.boothIds.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()),
+          ),
+        ]
+      : null;
+
+    if (emergency && !isSuperAdmin) {
+      return res.status(403).json({ error: 'superadmin_required_for_emergency_push' });
+    }
+    if (rawChannel && !['all', 'stable', 'beta'].includes(rawChannel)) {
+      return res.status(400).json({ error: 'invalid_release_channel' });
+    }
+
+    // Resolve target booths respecting multi-tenant RBAC
+    const where = ['enabled = 1'];
+    const params = [];
+    if (!isSuperAdmin) {
+      where.push('owner_id = ?');
+      params.push(req.actor.ownerId);
+    }
+    if (rawChannel && rawChannel !== 'all') {
+      where.push('release_channel = ?');
+      params.push(rawChannel);
+    }
+    if (requestedBoothIds && requestedBoothIds.length > 0) {
+      // If owner explicitly specified boothIds, verify none belong to another tenant
+      if (!isSuperAdmin) {
+        const placeholders = requestedBoothIds.map(() => '?').join(',');
+        const foreign = db
+          .prepare(
+            `SELECT id FROM booths WHERE id IN (${placeholders}) AND (owner_id IS NULL OR owner_id != ?)`,
+          )
+          .all(...requestedBoothIds, req.actor.ownerId);
+        if (foreign.length > 0) {
+          return res.status(403).json({ error: 'forbidden_booth_scope' });
+        }
+      }
+      where.push(`id IN (${requestedBoothIds.map(() => '?').join(',')})`);
+      params.push(...requestedBoothIds);
+    }
+
+    const booths = db
+      .prepare(`SELECT id, release_channel FROM booths WHERE ${where.join(' AND ')}`)
+      .all(...params);
+    const updatedAt = nowIso();
+
+    if (clear) {
+      db.transaction(() => {
+        const stmt = db.prepare(
+          `UPDATE booths
+           SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'idle', ota_error = '', ota_updated_at = ?
+           WHERE id = ?`,
+        );
+        for (const b of booths) stmt.run(updatedAt, b.id);
+      })();
+      return res.json({
+        ok: true,
+        cleared: true,
+        updatedCount: booths.length,
+        boothIds: booths.map((b) => b.id),
+      });
+    }
+
+    let explicitRelease = null;
+    if (req.body?.releaseId) {
+      explicitRelease = db.prepare(`SELECT * FROM releases WHERE id = ?`).get(req.body.releaseId);
+      if (!explicitRelease) return res.status(404).json({ error: 'release_not_found' });
+    }
+
+    const latestStable = db
+      .prepare(
+        `SELECT * FROM releases WHERE platform = 'windows' AND channel = 'stable' AND is_latest = 1 LIMIT 1`,
+      )
+      .get();
+    const latestBeta = db
+      .prepare(
+        `SELECT * FROM releases WHERE platform = 'windows' AND channel = 'beta' AND is_latest = 1 LIMIT 1`,
+      )
+      .get();
+
+    const updatedBoothIds = [];
+    const skippedBoothIds = [];
+    db.transaction(() => {
+      const stmt = db.prepare(
+        `UPDATE booths
+         SET target_release_id = ?, target_release_emergency = ?, ota_status = 'queued', ota_error = '', ota_updated_at = ?
+         WHERE id = ?`,
+      );
+      for (const b of booths) {
+        const target =
+          explicitRelease || ((b.release_channel || 'stable') === 'beta' ? latestBeta : latestStable);
+        if (!target) {
+          skippedBoothIds.push(b.id);
+          continue;
+        }
+        stmt.run(target.id, emergency ? 1 : 0, updatedAt, b.id);
+        updatedBoothIds.push(b.id);
+      }
+    })();
+
+    if (booths.length > 0 && updatedBoothIds.length === 0) {
+      return res.status(404).json({ error: 'no_release_available_for_channel' });
+    }
+
+    return res.json({
+      ok: true,
+      cleared: false,
+      emergency,
+      release: explicitRelease ? formatReleaseRow(explicitRelease) : null,
+      updatedCount: updatedBoothIds.length,
+      boothIds: updatedBoothIds,
+      skippedBoothIds,
+    });
+  });
+
+  // --- 2b. Central Emergency Maintenance / Pause-Payments Controls ---
+  adminRel.get('/emergency-maintenance', adminAuth.requireAuth, (_req, res) => {
+    return res.json(getEmergencyMaintenance(db));
+  });
+
+  adminRel.put('/emergency-maintenance', adminAuth.requireSuperAdmin, (req, res) => {
+    const next = saveEmergencyMaintenance(db, req.body || {}, req.actor.label || 'superadmin');
+    return res.json(next);
+  });
+
+  adminRel.put('/booths/:id/maintenance', adminAuth.requireAuth, (req, res) => {
+    const booth = db.prepare(`SELECT * FROM booths WHERE id = ?`).get(req.params.id);
+    if (!booth || (req.actor.role === 'owner' && booth.owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'booth_not_found' });
+    }
+    let cfg = {};
+    try {
+      cfg = JSON.parse(booth.config_json || '{}') || {};
+    } catch {
+      cfg = {};
+    }
+    const paused = Boolean(req.body?.paused);
+    const pausePaymentsOnly = req.body?.pausePaymentsOnly !== false;
+    const message =
+      typeof req.body?.message === 'string' && req.body.message.trim()
+        ? req.body.message.trim().slice(0, 240)
+        : 'ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่';
+    cfg.maintenance = paused
+      ? { paused: true, pausePaymentsOnly, message, updatedAt: nowIso() }
+      : { paused: false, pausePaymentsOnly, message: '', updatedAt: nowIso() };
+    db.prepare(`UPDATE booths SET config_json = ? WHERE id = ?`).run(JSON.stringify(cfg), booth.id);
+    return res.json({ ok: true, boothId: booth.id, maintenance: cfg.maintenance });
   });
 
   app.use('/api/admin', adminRel);
@@ -289,7 +469,13 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
         .get(channel);
     }
     if (!target) {
-      return res.json({ hasRelease: false, channel, release: null, forceUpdate: false });
+      return res.json({
+        hasRelease: false,
+        channel,
+        release: null,
+        forceUpdate: false,
+        emergencyUpdate: false,
+      });
     }
 
     const formatted = formatReleaseRow(target);
@@ -297,6 +483,7 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
       hasRelease: true,
       channel,
       forceUpdate,
+      emergencyUpdate: Boolean(req.booth.target_release_emergency),
       release: {
         ...formatted,
         downloadPath: `/api/booths/${encodeURIComponent(req.booth.id)}/releases/${encodeURIComponent(target.id)}/download`,
@@ -323,12 +510,84 @@ export function mountReleaseRoutes(app, { db, adminAuth, boothAuth, releasesDir,
     return res.sendFile(fullPath);
   });
 
+  const VALID_OTA_PROGRESS = new Set(['downloading', 'verifying', 'restarting', 'rolled_back', 'failed']);
+  boothRel.post('/releases/status', (req, res) => {
+    const status = String(req.body?.status || '')
+      .trim()
+      .toLowerCase();
+    if (!VALID_OTA_PROGRESS.has(status)) {
+      return res.status(400).json({ error: 'invalid_ota_status' });
+    }
+    const errText = typeof req.body?.error === 'string' ? req.body.error.trim().slice(0, 400) : '';
+    const releaseId = typeof req.body?.releaseId === 'string' ? req.body.releaseId.trim().slice(0, 80) : null;
+    const version = typeof req.body?.version === 'string' ? req.body.version.trim().slice(0, 48) : null;
+    const updatedAt = nowIso();
+
+    if (status === 'rolled_back' || status === 'failed') {
+      // Clear target_release_id on failure/rollback so booth does not enter an infinite crash-update loop
+      db.prepare(
+        `UPDATE booths
+         SET target_release_id = NULL, target_release_emergency = 0, ota_status = ?, ota_error = ?, ota_updated_at = ?
+         WHERE id = ?`,
+      ).run(status, errText, updatedAt, req.booth.id);
+
+      if (alertEngine) {
+        alertEngine.recordBoothEvent({
+          boothId: req.booth.id,
+          ownerId: req.booth.owner_id || null,
+          boothName: req.booth.name || req.booth.id,
+          category: 'ota',
+          severity: 'error',
+          code: status === 'rolled_back' ? 'ota_rolled_back' : 'ota_update_failed',
+          message:
+            errText ||
+            (status === 'rolled_back'
+              ? `อัปเดต OTA${version ? ` v${version}` : ''} ไม่ผ่านการตรวจสุขภาพและ Rollback กลับแล้ว`
+              : `อัปเดต OTA${version ? ` v${version}` : ''} ล้มเหลว`),
+          metadata: { status, releaseId, version, error: errText },
+          occurredAt: updatedAt,
+        });
+      }
+    } else {
+      db.prepare(`UPDATE booths SET ota_status = ?, ota_error = '', ota_updated_at = ? WHERE id = ?`).run(
+        status,
+        updatedAt,
+        req.booth.id,
+      );
+    }
+
+    return res.json({ ok: true, otaStatus: status, updatedAt });
+  });
+
   boothRel.post('/releases/ack', (req, res) => {
     const installedReleaseId = typeof req.body?.releaseId === 'string' ? req.body.releaseId : null;
+    const version = typeof req.body?.version === 'string' ? req.body.version.trim().slice(0, 48) : null;
+    const updatedAt = nowIso();
     if (!installedReleaseId || req.booth.target_release_id === installedReleaseId) {
-      db.prepare(`UPDATE booths SET target_release_id = NULL WHERE id = ?`).run(req.booth.id);
+      db.prepare(
+        `UPDATE booths
+         SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'succeeded', ota_error = '', ota_updated_at = ?
+         WHERE id = ?`,
+      ).run(updatedAt, req.booth.id);
+    } else {
+      db.prepare(
+        `UPDATE booths SET ota_status = 'succeeded', ota_error = '', ota_updated_at = ? WHERE id = ?`,
+      ).run(updatedAt, req.booth.id);
     }
-    return res.json({ ok: true });
+    if (alertEngine) {
+      alertEngine.recordBoothEvent({
+        boothId: req.booth.id,
+        ownerId: req.booth.owner_id || null,
+        boothName: req.booth.name || req.booth.id,
+        category: 'ota',
+        severity: 'info',
+        code: 'ota_update_succeeded',
+        message: `อัปเดต OTA${version ? ` เป็น v${version}` : ''} สำเร็จและผ่านการตรวจสุขภาพแล้ว`,
+        metadata: { releaseId: installedReleaseId, version },
+        occurredAt: updatedAt,
+      });
+    }
+    return res.json({ ok: true, otaStatus: 'succeeded' });
   });
 
   app.use('/api/booths/:boothId', boothRel);

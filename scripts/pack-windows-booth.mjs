@@ -30,6 +30,14 @@ function copySafe(srcRel, destRel = srcRel) {
   }
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.cpSync(src, dest, { recursive: true });
+  // Windows PowerShell 5.1 reads .ps1 files without a UTF-8 BOM using ANSI codepage (CP874/CP1252),
+  // which corrupts Thai UTF-8 bytes (e.g. 0x94 in ด / —) into smart-quotes and causes fatal parse errors.
+  if (dest.toLowerCase().endsWith('.ps1')) {
+    const raw = fs.readFileSync(dest);
+    if (!(raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf)) {
+      fs.writeFileSync(dest, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), raw]));
+    }
+  }
 }
 
 // 1. Build fresh Kiosk SPA

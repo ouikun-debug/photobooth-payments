@@ -16,16 +16,39 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.4`** (ฝัง `BUILD_COMMIT` ใน `/health`) | Branch `main` ซิงก์ตรงกับ `origin/main` และ Deploy บน `bsm` แล้ว |
-| **SQLite Schema Version** | **`PRAGMA user_version = 5`** | WAL mode, Foreign Keys ON, Migration v5 (เพิ่ม `booths.location`, `sessions` download analytics, ตาราง `security_snapshots`) |
-| **Automated Test Suite** | 🟢 **29 / 29 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (29 suites), Vite build (Admin + Kiosk) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.5`** | Central Fleet OTA, Rollback, Emergency Payment-Pause Switch (Migration v6) + แก้บั๊ก PowerShell 5.1 UTF-8 BOM & OTA Backoff |
+| **SQLite Schema Version** | **`PRAGMA user_version = 6`** | WAL mode, Foreign Keys ON, Migration v6 (เพิ่ม `booths.target_release_emergency`, `ota_status`, `ota_error`, `ota_updated_at` + `emergency_maintenance` ใน `global_settings`) |
+| **Automated Test Suite** | 🟢 **32 / 32 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (32 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.4` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum เรียบร้อย ตู้ Windows กด `Update-PhotoBooth.bat` หรือรับ Auto-OTA ได้ทันที |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.5` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-07 — `v1.2.5` Central Fleet OTA Push, Rollback, Live Progress, Emergency Payment-Pause & Windows PowerShell BOM Fix (Deployed on VPS + Windows OTA Published)
+**หัวข้อ:** ระบบสั่งอัปเดตและ Rollback จากส่วนกลางทั้งระบบ + แก้บั๊ก Windows Auto-Updater + ปุ่มพักรับชำระเงินฉุกเฉิน
+- **Database & Emergency Enforcement (`src/server/db.mjs`, `src/server/routes/booth.mjs`, `src/server/alerts.mjs`)**:
+  - **SQLite Migration v6 (`PRAGMA user_version = 6`)**: เพิ่มคอลัมน์ `target_release_emergency`, `ota_status` (CHECK constraint 8 สถานะ), `ota_error`, `ota_updated_at` บนตาราง `booths` พร้อม helpers `getEmergencyMaintenance`, `saveEmergencyMaintenance`, `resolveBoothMaintenance`
+  - **Server-Side Payment Pause Guard**: `POST /api/booths/:boothId/orders` คืน `503 { error: 'payments_paused', message }` ก่อนหักคูปอง/เรียก Stripe เมื่อเปิดพักรับชำระเงินระดับทั้งระบบหรือเฉพาะตู้ (รองรับโหมด `pausePaymentsOnly` ที่ยังอนุญาตคูปองฟรี 100% / บัตรคิว) และส่งสถานะ `maintenance` + `emergencyUpdate` กลับใน `POST /heartbeat`
+  - เพิ่ม incident `ota_update_failed` และ `ota_rolled_back` ใน `alerts.mjs` พร้อม Auto-Recovery เมื่อตู้รายงาน `ota_update_succeeded`
+- **Fleet Push, Rollback & OTA Progress APIs (`src/server/routes/releases.mjs`, `src/server/routes/admin.mjs`)**:
+  - เพิ่ม `POST /api/admin/releases/fleet-push` (สั่งอัปเดตหรือ Rollback เวอร์ชันเก่าแบบกลุ่ม/ทั้งระบบ, กรองตาม channel, รองรับโหมดฉุกเฉินสำหรับ Super Admin, บังคับ Multi-tenant RBAC สำหรับ Owner)
+  - เพิ่ม `GET/PUT /api/admin/emergency-maintenance` (Super Admin) และ `PUT /api/admin/booths/:id/maintenance` (รายตู้)
+  - เพิ่ม `POST /api/booths/:boothId/releases/status` (`downloading`, `verifying`, `restarting`, `rolled_back`, `failed` โดยล้าง `target_release_id` อัตโนมัติเมื่อล้มเหลวเพื่อป้องกัน update loop) และอัปเกรด `POST /releases/ack` ให้รายงานผลสำเร็จและปิด incident
+- **แก้บั๊ก Windows Auto-Updater วนลูปทุก 2 นาที & Safe-Idle Auto-OTA (`scripts/windows-bootstrap.ps1`, `scripts/install-from-domain.ps1`, `scripts/start-kiosk.ps1`, `scripts/pack-windows-booth.mjs`, `src/bridge/ota-runner.mjs`, `src/bridge/env-store.mjs`, `src/bridge/index.mjs`)**:
+  - **แก้ต้นตอที่ทำให้ `auto_ota_triggered` วนทุก 2 นาทีแต่ไม่อัปเดตจริงบน Windows**:
+    - ไฟล์ `.ps1` เดิมเป็น UTF-8 ไม่มี BOM ทำให้ Windows PowerShell 5.1 (`powershell.exe`) อ่านเป็น ANSI (CP874/CP1252) แล้วไบต์ `0x94` ในตัวอักษรไทย `ด` และเครื่องหมาย `—` (172 จุด) ถูกตีความเป็น `”` (ปิดสตริง) จนเกิด Parse Error ทันทีก่อนยิง HTTP ไปยัง `/releases/latest` — **เพิ่ม UTF-8 BOM (`0xEF 0xBB 0xBF`) ให้ `scripts/*.ps1` ทุกไฟล์ และบังคับตรวจ/เติม BOM อัตโนมัติใน `scripts/pack-windows-booth.mjs`**
+    - สร้าง `src/bridge/ota-runner.mjs` แทนการ `spawn('powershell.exe', ..., { stdio: 'ignore' })` แบบเดิม: ระบุพาธ `System32\WindowsPowerShell\v1.0\powershell.exe`, บันทึก stdout/stderr ลง `logs/ota-updater.log`, ดัก `error`/`exit` พร้อมส่ง telemetry `ota/ota_updater_failed` + รายงาน `POST /releases/status` (`failed`) ขึ้น Admin ทันทีเมื่อพัง, และใช้ Exponential Backoff (`2m -> 5m -> 15m -> 30m -> 60m`) หยุดอาการวนลูปทุก 2 นาที
+  - แก้บั๊กเรียก `Invoke-Start` ที่ไม่มีอยู่จริงใน `windows-bootstrap.ps1` เป็น `Invoke-StartKiosk`, ปิด Kiosk Browser **ก่อน** ปิด Bridge ใน `Invoke-StopAll` เพื่อไม่ให้ชนกับ watchdog loop, กัน `Read-Host` ใน `Ensure-Node22` เมื่อรัน `-NonInteractive`, รองรับ `$env:ENV_AGENT_PATH`, พร้อมรายงานความคืบหน้า (`Send-OtaProgress`) และสตาร์ต Kiosk กลับอัตโนมัติแม้เกิด Rollback
+  - เปลี่ยนค่าเริ่มต้น `AUTO_OTA_UPDATE=true` ใน `env-store.mjs` และ `install-from-domain.ps1` (รองรับ opt-out ด้วย `false` แต่ Super Admin ยังสั่ง Emergency Push ทะลุได้เมื่อตู้ว่าง)
+  - ตรวจหน้าจอจริงของ Kiosk ผ่าน `GET /api/readiness?screen=<screen>` เพื่อรับประกันว่าจะอัปเดตเฉพาะตอนตู้ว่าง (`welcome` และไม่มี `activeOrderId`)
+- **Admin Dashboard & Kiosk UI (`web/shared/types.ts`, `web/admin/src/components/ReleasesTab.tsx`, `web/kiosk/src/App.tsx`, `web/kiosk/src/components/LocalSetupModal.tsx`)**:
+  - เพิ่ม **ศูนย์ควบคุมฉุกเฉิน (Emergency Payment Pause Card)**, **แถบ Fleet OTA Push / Rollback ทั้งระบบ**, และตารางสถานะ OTA แบบเรียลไทม์ (`รอคิวฉุกเฉิน`, `กำลังดาวน์โหลด ZIP`, `อัปเดตสำเร็จ`, `Rollback อัตโนมัติ` พร้อมข้อความ error และปุ่มสลับเวอร์ชัน/พักตู้รายเครื่อง)
+- **Tests & Browser QA**:
+  - เพิ่มชุดทดสอบครบใน `tests/server.test.mjs` และ `tests/pricing-and-bridge.test.mjs` (รวม UTF-8 BOM guard สำหรับ `.ps1` และ unit tests ของ `ota-runner.mjs` ครบทุกกรณี) รวม **32 / 32 ผ่านทั้งหมด**
+  - ตรวจสอบหน้า `ReleasesTab` จริงใน Headless Chrome บน Desktop (`1280×800`) และ iPhone (`390×844`): **0 console/network errors, `overflowX === false`**
 
 ### 2026-12-07 — `v1.2.4` Auto Hardware Diagnostics, Camera-Conflict Detection & Zero-PowerShell UI (Deployed on VPS + Windows OTA Published)
 **หัวข้อ:** สแกนกล้อง เครื่องพิมพ์ และโปรแกรมแย่งกล้องอัตโนมัติพร้อมบันทึก Log ทุกครั้งที่เปิดเครื่อง/หลังอัปเดต OTA และแสดงผลภาษาไทยอ่านง่ายใน Admin & Kiosk (ผู้ใช้ไม่ต้องเปิด PowerShell เอง)

@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { assertSafeCentralUrl, createCentralClient } from './central-client.mjs';
@@ -11,6 +10,7 @@ import { createAssetCache } from './asset-cache.mjs';
 import { createEnvStore } from './env-store.mjs';
 import { createBoothTelemetry } from './telemetry.mjs';
 import { createHardwareDiagnostics } from './diagnostics.mjs';
+import { createWindowsOtaRunner } from './ota-runner.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
@@ -105,9 +105,52 @@ let activeOrderId = null;
 let activeOrderStartedAt = 0;
 let pendingUpdate = false;
 let targetReleaseId = null;
+let emergencyUpdate = false;
+let centralMaintenance = { paused: false, pausePaymentsOnly: true, message: '', scope: 'none' };
+let kioskScreen = 'welcome';
+let lastKioskScreenAt = 0;
 let latestReleaseInfo = null;
 let lastOtaCheckAt = null;
-let otaUpdateInFlight = false;
+const otaRunner = createWindowsOtaRunner({
+  repoRoot,
+  onFailure: ({
+    targetReleaseId: failedTargetId,
+    exitCode,
+    error,
+    logTail,
+    consecutiveFailures,
+    nextRetryAt,
+    nonFatal,
+  }) => {
+    telemetry.record({
+      category: 'ota',
+      severity: nonFatal ? 'warn' : 'error',
+      code: 'ota_updater_failed',
+      message: error,
+      metadata: {
+        targetReleaseId: failedTargetId || targetReleaseId || null,
+        exitCode,
+        consecutiveFailures,
+        nextRetryAt,
+        logTail,
+      },
+    });
+    void telemetry.flush().catch(() => {});
+    if (!nonFatal && centralClient) {
+      void centralClient
+        .request(centralClient.boothPath('/releases/status'), {
+          method: 'POST',
+          body: {
+            status: 'failed',
+            releaseId: failedTargetId || targetReleaseId || undefined,
+            error: String(error || 'PowerShell OTA updater failed').slice(0, 500),
+          },
+          timeoutMs: 8000,
+        })
+        .catch(() => {});
+    }
+  },
+});
 let latestPrinterHealth = null;
 let latestHardwareReport = null;
 let lastHardwareSignature = '';
@@ -281,32 +324,11 @@ async function checkOtaManifest() {
   }
 }
 
-function spawnWindowsOtaUpdater() {
-  if (process.platform !== 'win32') {
-    return { ok: false, error: 'ota_auto_apply_supported_on_windows_only' };
-  }
-  const scriptPath = path.join(repoRoot, 'scripts', 'windows-bootstrap.ps1');
-  if (!fs.existsSync(scriptPath)) {
-    return { ok: false, error: 'bootstrap_script_missing' };
-  }
-  if (otaUpdateInFlight) {
-    return { ok: false, error: 'ota_already_in_progress' };
-  }
-  otaUpdateInFlight = true;
-  const child = spawn(
-    'powershell.exe',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-Action', 'Update', '-NonInteractive'],
-    {
-      cwd: repoRoot,
-      detached: true,
-      stdio: 'ignore',
-    },
-  );
-  child.unref();
-  setTimeout(() => {
-    otaUpdateInFlight = false;
-  }, 120_000).unref();
-  return { ok: true, started: true };
+function spawnWindowsOtaUpdater({ manual = false } = {}) {
+  return otaRunner.start({
+    targetReleaseId,
+    manual,
+  });
 }
 
 let listenPort = port;
@@ -355,7 +377,8 @@ app.get('/api/local/status', (_req, res) => {
     latestRelease: latestReleaseInfo,
     updateAvailable: computeUpdateAvailable(latestReleaseInfo),
     lastOtaCheckAt,
-    autoOtaUpdate: runtimeEnv.AUTO_OTA_UPDATE === 'true',
+    autoOtaUpdate: runtimeEnv.AUTO_OTA_UPDATE !== 'false',
+    otaState: otaRunner.getState(),
   });
 });
 
@@ -451,7 +474,7 @@ app.post('/api/local/ota/apply', requireSetupUnlock, (_req, res) => {
   if (activeOrderId) {
     return res.status(409).json({ error: 'session_in_progress' });
   }
-  const result = spawnWindowsOtaUpdater();
+  const result = spawnWindowsOtaUpdater({ manual: true });
   if (!result.ok) {
     return res.status(400).json(result);
   }
@@ -555,8 +578,23 @@ app.post('/api/local/printer/clear-queue', requireSetupUnlock, async (_req, res)
 });
 
 // Preflight readiness check before Kiosk accepts payment (warn_only policy for printer hardware)
-app.get('/api/readiness', async (_req, res) => {
+const VALID_KIOSK_SCREENS = new Set([
+  'welcome',
+  'tutorial',
+  'select-frame',
+  'payment',
+  'capture',
+  'review',
+  'result',
+]);
+
+app.get('/api/readiness', async (req, res) => {
   clearStaleActiveOrder();
+  const reportedScreen = typeof req.query?.screen === 'string' ? req.query.screen.trim().toLowerCase() : '';
+  if (VALID_KIOSK_SCREENS.has(reportedScreen)) {
+    kioskScreen = reportedScreen;
+    lastKioskScreenAt = Date.now();
+  }
   const configured = isConfiguredEnv(runtimeEnv);
   const cameraMode = latestBootstrap?.config?.studio?.cameraMode || 'webrtc';
   const dslrStatus = cameraMode === 'webrtc' ? { ready: true } : await dslrAdapter.checkReady();
@@ -582,14 +620,24 @@ app.get('/api/readiness', async (_req, res) => {
     });
   }
 
+  const maintenancePaused = Boolean(centralMaintenance?.paused);
   let reason = null;
   if (!configured) reason = 'ยังไม่ได้ตั้งค่าการเชื่อมต่อเครื่องตู้ (BOOTH_ID / BOOTH_TOKEN)';
   else if (!centralReachable) reason = 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์กลางได้ กรุณาตรวจสอบอินเทอร์เน็ต';
+  else if (maintenancePaused) reason = centralMaintenance.message || 'ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่';
   else if (cameraMode === 'dslr' && !dslrStatus.ready) reason = 'กล้อง DSLR ไม่พร้อมใช้งาน';
 
+  const kioskIdle =
+    !activeOrderId &&
+    (kioskScreen === 'welcome' || !lastKioskScreenAt || Date.now() - lastKioskScreenAt > 60_000);
+
   return res.json({
-    ready: configured && centralReachable && (cameraMode !== 'dslr' || dslrStatus.ready),
+    ready:
+      configured && centralReachable && !maintenancePaused && (cameraMode !== 'dslr' || dslrStatus.ready),
     setupRequired: !configured,
+    maintenancePaused,
+    maintenanceMessage: maintenancePaused ? centralMaintenance.message || '' : null,
+    kioskIdle,
     centralReachable,
     dslrReachable: dslrStatus.ready,
     printerConfigured,
@@ -601,6 +649,7 @@ app.get('/api/readiness', async (_req, res) => {
     bridgeVersion: buildInfo.version,
     commit: buildInfo.commit,
     pendingUpdate,
+    emergencyUpdate,
     targetReleaseId,
     updateAvailable: computeUpdateAvailable(latestReleaseInfo),
     latestReleaseVersion: latestReleaseInfo?.version || null,
@@ -979,27 +1028,36 @@ async function syncHeartbeat() {
     });
     pendingUpdate = Boolean(hb?.pendingUpdate);
     targetReleaseId = hb?.targetReleaseId || null;
+    emergencyUpdate = Boolean(hb?.emergencyUpdate);
+    if (hb?.maintenance && typeof hb.maintenance === 'object') {
+      centralMaintenance = {
+        paused: Boolean(hb.maintenance.paused),
+        pausePaymentsOnly: hb.maintenance.pausePaymentsOnly !== false,
+        message: typeof hb.maintenance.message === 'string' ? hb.maintenance.message : '',
+        scope: typeof hb.maintenance.scope === 'string' ? hb.maintenance.scope : 'none',
+      };
+    }
     centralReachable = true;
     await telemetry.flush();
     await centralClient.flushQueue();
 
-    // Auto-apply OTA cleanly when enabled, triggered by admin/owner, and booth is completely idle
+    // Auto-apply OTA cleanly when pushed from central (or emergency override) and booth is completely idle
     clearStaleActiveOrder();
-    if (
-      runtimeEnv.AUTO_OTA_UPDATE === 'true' &&
-      pendingUpdate &&
+    const isKioskIdle =
       !activeOrderId &&
-      !otaUpdateInFlight &&
-      process.platform === 'win32'
-    ) {
-      telemetry.record({
-        category: 'ota',
-        severity: 'info',
-        code: 'auto_ota_triggered',
-        message: `เริ่มอัปเดต OTA อัตโนมัติตอนตู้ว่าง (target ${targetReleaseId || 'latest'})`,
-      });
-      console.log(JSON.stringify({ event: 'auto_ota_triggered', targetReleaseId }));
-      spawnWindowsOtaUpdater();
+      (kioskScreen === 'welcome' || !lastKioskScreenAt || Date.now() - lastKioskScreenAt > 60_000);
+    const autoOtaAllowed = runtimeEnv.AUTO_OTA_UPDATE !== 'false' || emergencyUpdate;
+    if (autoOtaAllowed && pendingUpdate && isKioskIdle && process.platform === 'win32') {
+      const otaResult = spawnWindowsOtaUpdater({ manual: false });
+      if (otaResult.ok) {
+        telemetry.record({
+          category: 'ota',
+          severity: 'info',
+          code: 'auto_ota_triggered',
+          message: `เริ่มอัปเดต OTA${emergencyUpdate ? ' (ฉุกเฉิน)' : ''} อัตโนมัติตอนตู้ว่าง (target ${targetReleaseId || 'latest'})`,
+        });
+        console.log(JSON.stringify({ event: 'auto_ota_triggered', targetReleaseId, emergencyUpdate }));
+      }
     }
   } catch (err) {
     centralReachable = false;
@@ -1068,6 +1126,7 @@ function shutdown(signal) {
   clearInterval(heartbeatTimer);
   clearInterval(otaCheckTimer);
   clearInterval(hardwareScanTimer);
+  otaRunner.stop();
   telemetry.stop();
   activeOrderId = null;
   console.log(JSON.stringify({ event: 'bridge_shutdown', signal }));

@@ -837,6 +837,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       ? db
           .prepare(
             `SELECT b.id, b.name, COALESCE(b.location, '') AS location, b.enabled, b.config_json, b.status_json, b.release_channel, b.target_release_id,
+                    b.target_release_emergency, b.ota_status, b.ota_error, b.ota_updated_at,
                     b.owner_id, b.last_seen_at, b.created_at, o.display_name AS owner_name, o.email AS owner_email
              FROM booths b
              LEFT JOIN owners o ON o.id = b.owner_id
@@ -847,6 +848,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       : db
           .prepare(
             `SELECT b.id, b.name, COALESCE(b.location, '') AS location, b.enabled, b.config_json, b.status_json, b.release_channel, b.target_release_id,
+                    b.target_release_emergency, b.ota_status, b.ota_error, b.ota_updated_at,
                     b.owner_id, b.last_seen_at, b.created_at, o.display_name AS owner_name, o.email AS owner_email
              FROM booths b
              LEFT JOIN owners o ON o.id = b.owner_id
@@ -863,6 +865,11 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
         enabled: Boolean(b.enabled),
         releaseChannel: b.release_channel || 'stable',
         targetReleaseId: b.target_release_id || null,
+        targetReleaseEmergency: Boolean(b.target_release_emergency),
+        otaStatus: b.ota_status || 'idle',
+        otaError: b.ota_error || '',
+        otaUpdatedAt: b.ota_updated_at || null,
+        maintenance: override?.maintenance || null,
         ownerId: b.owner_id || null,
         ownerName: b.owner_name || null,
         ownerEmail: b.owner_email || null,

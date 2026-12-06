@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import {
   calculateOrderPricing,
   validateTicketUsability,
@@ -13,6 +14,11 @@ import {
 import { assertSafeCentralUrl, createCentralClient } from '../src/bridge/central-client.mjs';
 import { createDslrAdapter } from '../src/bridge/camera-dslr.mjs';
 import { createEnvStore } from '../src/bridge/env-store.mjs';
+import {
+  computeBackoffMs,
+  createWindowsOtaRunner,
+  resolveWindowsPowerShell,
+} from '../src/bridge/ota-runner.mjs';
 import { openDatabase } from '../src/server/db.mjs';
 import { createMediaStore } from '../src/server/storage.mjs';
 import { createApp } from '../src/server/app.mjs';
@@ -260,11 +266,19 @@ test('live Booth Bridge process enforces DNS-rebinding Host guard, caches assets
   const cachedAssetRes = await fetch(`${bridgeUrl}${boot.frames[0].overlayUrl}`);
   assert.equal(cachedAssetRes.status, 200);
 
-  // 3. Readiness is green after bootstrap/heartbeat
-  const readyRes = await fetch(`${bridgeUrl}/api/readiness`);
+  // 3. Readiness is green after bootstrap/heartbeat, and tracks kioskIdle from ?screen=
+  const readyRes = await fetch(`${bridgeUrl}/api/readiness?screen=welcome`);
   const ready = await readyRes.json();
   assert.equal(ready.ready, true);
   assert.equal(ready.centralReachable, true);
+  assert.equal(ready.kioskIdle, true);
+
+  const busyRes = await fetch(`${bridgeUrl}/api/readiness?screen=payment`);
+  const busyState = await busyRes.json();
+  assert.equal(busyState.kioskIdle, false);
+
+  const backIdleRes = await fetch(`${bridgeUrl}/api/readiness?screen=welcome`);
+  assert.equal((await backIdleRes.json()).kioskIdle, true);
 
   // 4. Create free voucher order & upload session through Bridge
   const ordRes = await fetch(`${bridgeUrl}/api/orders`, {
@@ -404,10 +418,160 @@ test('bridge env-store validates URLs, rejects non-loopback DSLR, and preserves 
       kioskScaleFactor: '1.1',
     });
     assert.equal(saved.env.BOOTH_ID, 'booth-clean');
-    // Second save without boothToken preserves existing secret
-    const saved2 = store.validateAndSave({ printerName: 'DNP DS620' });
+    // Default AUTO_OTA_UPDATE is true (central safe-idle patching enabled by default)
+    assert.equal(saved.env.AUTO_OTA_UPDATE, 'true');
+    assert.equal(store.toPublicConfig(saved.env).autoOtaUpdate, true);
+    // Second save without boothToken preserves existing secret and honors explicit opt-out
+    const saved2 = store.validateAndSave({ printerName: 'DNP DS620', autoOtaUpdate: false });
     assert.equal(saved2.env.BOOTH_TOKEN, 'super_secret_booth_token_123456');
     assert.equal(saved2.env.PRINTER_NAME, 'DNP DS620');
+    assert.equal(saved2.env.AUTO_OTA_UPDATE, 'false');
+    assert.equal(store.toPublicConfig(saved2.env).autoOtaUpdate, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('all Windows PowerShell scripts include UTF-8 BOM and safe non-interactive OTA invariants', () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const psFiles = [
+    'scripts/windows-bootstrap.ps1',
+    'scripts/install-from-domain.ps1',
+    'scripts/start-kiosk.ps1',
+  ];
+  for (const rel of psFiles) {
+    const raw = fs.readFileSync(path.join(repoRoot, rel));
+    assert.equal(raw[0], 0xef, `${rel} must start with UTF-8 BOM (0xEF) for Windows PowerShell 5.1`);
+    assert.equal(raw[1], 0xbb, `${rel} must start with UTF-8 BOM (0xBB) for Windows PowerShell 5.1`);
+    assert.equal(raw[2], 0xbf, `${rel} must start with UTF-8 BOM (0xBF) for Windows PowerShell 5.1`);
+  }
+
+  const bootstrap = fs.readFileSync(path.join(repoRoot, 'scripts/windows-bootstrap.ps1'), 'utf8');
+  // Never call non-existent Invoke-Start (must call Invoke-StartKiosk)
+  assert.ok(!/^\s*Invoke-Start\s*$/m.test(bootstrap), 'windows-bootstrap.ps1 must call Invoke-StartKiosk');
+  assert.match(bootstrap, /Invoke-StartKiosk/);
+  // Stop Kiosk browser BEFORE stopping Bridge to avoid race with Start-PhotoBooth watchdog
+  const stopFnStart = bootstrap.indexOf('function Invoke-StopAll');
+  const stopFnEnd = bootstrap.indexOf('function Invoke-InstallAutoStart', stopFnStart);
+  const stopFnBody = bootstrap.slice(stopFnStart, stopFnEnd);
+  assert.ok(
+    stopFnBody.indexOf('kiosk-browser-profile') < stopFnBody.indexOf('Stop-StaleBridgeOnPort'),
+    'Invoke-StopAll must close Kiosk browser before stopping Bridge',
+  );
+  // Ensure-Node22 must guard Read-Host when -NonInteractive is set
+  const nodeFnStart = bootstrap.indexOf('function Ensure-Node22');
+  const nodeFnEnd = bootstrap.indexOf('function Parse-EnvFile', nodeFnStart);
+  const nodeFnBody = bootstrap.slice(nodeFnStart, nodeFnEnd);
+  assert.ok(
+    nodeFnBody.indexOf('if ($NonInteractive)') !== -1 &&
+      nodeFnBody.indexOf('if ($NonInteractive)') < nodeFnBody.indexOf('Read-Host'),
+    'Ensure-Node22 must not block on Read-Host in -NonInteractive mode',
+  );
+});
+
+test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and enforces backoff', () => {
+  // 1. resolveWindowsPowerShell prefers full System32 path if present
+  assert.equal(
+    resolveWindowsPowerShell({
+      env: { SystemRoot: 'C:\\Windows' },
+      existsSync: (p) => p === 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    }),
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+  );
+  assert.equal(resolveWindowsPowerShell({ env: {}, existsSync: () => false }), 'powershell.exe');
+  assert.equal(computeBackoffMs(1), 120_000);
+  assert.equal(computeBackoffMs(2), 300_000);
+  assert.equal(computeBackoffMs(99), 3_600_000);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-ota-runner-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'scripts', 'windows-bootstrap.ps1'), '# stub\n', 'utf8');
+
+    // Non-Windows rejected cleanly
+    const macRunner = createWindowsOtaRunner({ repoRoot: tmpDir, platform: 'darwin' });
+    assert.deepEqual(macRunner.start({ targetReleaseId: 'rel-1' }), {
+      ok: false,
+      error: 'ota_auto_apply_supported_on_windows_only',
+    });
+
+    // Simulated Windows with controllable clock and fake child process
+    let fakeNow = 1_700_000_000_000;
+    const spawnedCalls = [];
+    const failures = [];
+    const children = [];
+
+    const winRunner = createWindowsOtaRunner({
+      repoRoot: tmpDir,
+      platform: 'win32',
+      now: () => fakeNow,
+      backoffScheduleMs: [60_000, 180_000],
+      onFailure: (info) => failures.push(info),
+      spawnImpl: (exe, args, opts) => {
+        spawnedCalls.push({ exe, args, opts });
+        const child = new EventEmitter();
+        child.unref = () => {};
+        children.push(child);
+        // Simulate updater writing an error line to log file
+        fs.appendFileSync(
+          path.join(tmpDir, 'logs', 'ota-updater.log'),
+          'ParserError: simulated PowerShell error\n',
+          'utf8',
+        );
+        return child;
+      },
+    });
+
+    // First attempt starts cleanly with hidden window & file-backed stdio (not 'ignore')
+    const r1 = winRunner.start({ targetReleaseId: 'rel-1' });
+    assert.equal(r1.ok, true);
+    assert.equal(spawnedCalls.length, 1);
+    assert.equal(spawnedCalls[0].opts.detached, true);
+    assert.equal(spawnedCalls[0].opts.windowsHide, true);
+    assert.ok(Array.isArray(spawnedCalls[0].opts.stdio), 'stdio must redirect to ota-updater.log fd');
+    assert.equal(spawnedCalls[0].opts.stdio[0], 'ignore');
+    assert.equal(typeof spawnedCalls[0].opts.stdio[1], 'number');
+
+    // Concurrent attempt blocked while in-flight
+    assert.equal(winRunner.start({ targetReleaseId: 'rel-1' }).error, 'ota_already_in_progress');
+
+    // Simulate non-zero crash -> records failure, captures log tail, enables backoff
+    children[0].emit('exit', 1, null);
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].exitCode, 1);
+    assert.match(failures[0].logTail, /ParserError: simulated PowerShell error/);
+    assert.equal(failures[0].consecutiveFailures, 1);
+
+    // Immediate retry for same target is blocked by exponential backoff (no 2-minute spam loop!)
+    const r2 = winRunner.start({ targetReleaseId: 'rel-1' });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.error, 'ota_retry_backoff');
+
+    // Manual trigger bypasses backoff immediately
+    const rManual = winRunner.start({ targetReleaseId: 'rel-1', manual: true });
+    assert.equal(rManual.ok, true);
+    assert.equal(spawnedCalls.length, 2);
+
+    // Simulate spawn error (e.g. ENOENT)
+    children[1].emit('error', new Error('spawn powershell.exe ENOENT'));
+    assert.equal(failures.length, 2);
+    assert.match(failures[1].error, /ENOENT/);
+
+    // Switching to a NEW targetReleaseId resets backoff immediately
+    const rNewTarget = winRunner.start({ targetReleaseId: 'rel-2' });
+    assert.equal(rNewTarget.ok, true);
+    assert.equal(spawnedCalls.length, 3);
+
+    // After backoff expires, retry is allowed again
+    children[2].emit('exit', 0, null);
+    assert.equal(failures.length, 3);
+    assert.equal(failures[2].nonFatal, true);
+    assert.equal(winRunner.start({ targetReleaseId: 'rel-2' }).error, 'ota_retry_backoff');
+    fakeNow += 61_000;
+    const rAfterBackoff = winRunner.start({ targetReleaseId: 'rel-2' });
+    assert.equal(rAfterBackoff.ok, true);
+
+    winRunner.stop();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
