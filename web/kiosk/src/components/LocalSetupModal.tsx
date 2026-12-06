@@ -1,5 +1,18 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react';
-import { Camera, CheckCircle2, Download, Lock, Printer, RefreshCw, Save, Settings, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  Cpu,
+  Download,
+  Lock,
+  Printer,
+  RefreshCw,
+  Save,
+  Settings,
+  X,
+} from 'lucide-react';
+import type { HardwareInventoryReport } from '../../../shared/types';
 
 interface LocalStatus {
   configured: boolean;
@@ -104,6 +117,8 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
 
   // Diagnostics & local logs state
   const [diagLoading, setDiagLoading] = useState(false);
+  const [scanBusy, setScanBusy] = useState(false);
+  const [hardwareReport, setHardwareReport] = useState<HardwareInventoryReport | null>(null);
   const [printerHealth, setPrinterHealth] = useState<{
     ok: boolean;
     code: string;
@@ -137,9 +152,13 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
           message: string;
         }>;
         printerHealth: NonNullable<typeof printerHealth>;
+        hardwareReport?: HardwareInventoryReport | null;
       }>('/api/local/logs?limit=50', tok);
       setLocalLogs(res.logs || []);
       setPrinterHealth(res.printerHealth || null);
+      if (res.hardwareReport) {
+        setHardwareReport(res.hardwareReport);
+      }
       if (res.printerHealth?.paper?.rollCapacity) {
         setRollCapInput(String(res.printerHealth.paper.rollCapacity));
       }
@@ -149,6 +168,45 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
       setDiagLoading(false);
     }
   }, []);
+
+  async function handleFullHardwareScan() {
+    setScanBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const browserCameras: Array<{ name: string; deviceId?: string }> = [];
+      if (navigator.mediaDevices?.enumerateDevices) {
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          devices
+            .filter((d) => d.kind === 'videoinput')
+            .forEach((d, idx) => {
+              browserCameras.push({
+                name: d.label || `Browser Video Camera #${idx + 1}`,
+                deviceId: d.deviceId || '',
+              });
+            });
+        } catch {
+          // ignore media device permission errors during passive scan
+        }
+      }
+      const res = await localApi<{ ok: boolean; report: HardwareInventoryReport }>(
+        '/api/local/diagnostics/scan',
+        setupToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({ browserCameras }),
+        },
+      );
+      setHardwareReport(res.report);
+      setNotice(`สแกนอุปกรณ์เสร็จแล้วและบันทึก Log เรียบร้อย: ${res.report.summaryLine}`);
+      await loadDiagnostics(setupToken);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'สแกนอุปกรณ์ไม่สำเร็จ');
+    } finally {
+      setScanBusy(false);
+    }
+  }
 
   const hydrateForm = useCallback((res: LocalConfigResponse) => {
     setCfgData(res);
@@ -794,23 +852,251 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
+                  flexWrap: 'wrap',
                   marginBottom: 10,
                   gap: 8,
                 }}
               >
                 <h3 style={{ margin: 0, fontSize: 15, color: '#38bdf8' }}>
-                  4. ตรวจสุขภาพเครื่องพิมพ์ ตัวนับกระดาษ และ Log หน้าเครื่อง
+                  4. ตรวจกล้อง เครื่องพิมพ์ โปรแกรมแย่งกล้อง และ Log หน้าเครื่อง
                 </h3>
-                <button
-                  type="button"
-                  className="btn secondary"
-                  onClick={() => void loadDiagnostics(setupToken)}
-                  disabled={diagLoading}
-                  style={{ padding: '6px 12px', minHeight: 'auto', fontSize: 12 }}
-                >
-                  <RefreshCw size={13} /> {diagLoading ? 'กำลังโหลด...' : 'รีเฟรช'}
-                </button>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleFullHardwareScan()}
+                    disabled={scanBusy || diagLoading}
+                    style={{ padding: '6px 12px', minHeight: 'auto', fontSize: 12 }}
+                  >
+                    <Cpu size={13} /> {scanBusy ? 'กำลังสแกน...' : 'สแกนกล้อง & เครื่องพิมพ์ทั้งหมด'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={() => void loadDiagnostics(setupToken)}
+                    disabled={diagLoading || scanBusy}
+                    style={{ padding: '6px 12px', minHeight: 'auto', fontSize: 12 }}
+                  >
+                    <RefreshCw size={13} /> {diagLoading ? 'กำลังโหลด...' : 'รีเฟรช'}
+                  </button>
+                </div>
               </div>
+
+              {hardwareReport && (
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    background: 'rgba(15,23,42,0.85)',
+                    border: '1px solid rgba(148,163,184,0.2)',
+                    marginBottom: 12,
+                    display: 'grid',
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
+                      gap: 8,
+                    }}
+                  >
+                    <div
+                      style={{
+                        background: 'rgba(30,41,59,0.85)',
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ opacity: 0.7 }}>กล้อง Webcam</div>
+                      <strong
+                        style={{
+                          fontSize: 16,
+                          color: hardwareReport.cameras.webcamCount > 0 ? '#34d399' : '#fbbf24',
+                        }}
+                      >
+                        {hardwareReport.cameras.webcamCount} ตัว
+                      </strong>
+                    </div>
+                    <div
+                      style={{
+                        background: 'rgba(30,41,59,0.85)',
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ opacity: 0.7 }}>กล้อง DSLR / USB</div>
+                      <strong
+                        style={{
+                          fontSize: 16,
+                          color: hardwareReport.cameras.imagingCount > 0 ? '#38bdf8' : '#cbd5e1',
+                        }}
+                      >
+                        {hardwareReport.cameras.imagingCount} ตัว
+                      </strong>
+                    </div>
+                    <div
+                      style={{
+                        background: 'rgba(30,41,59,0.85)',
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ opacity: 0.7 }}>เครื่องพิมพ์จริง</div>
+                      <strong
+                        style={{
+                          fontSize: 16,
+                          color: hardwareReport.printers.physicalCount > 0 ? '#34d399' : '#f87171',
+                        }}
+                      >
+                        {hardwareReport.printers.physicalCount} เครื่อง
+                      </strong>
+                    </div>
+                    <div
+                      style={{
+                        background: 'rgba(30,41,59,0.85)',
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ opacity: 0.7 }}>โปรแกรมแย่งกล้อง</div>
+                      <strong
+                        style={{
+                          fontSize: 16,
+                          color: hardwareReport.conflictProcesses.length > 0 ? '#f87171' : '#34d399',
+                        }}
+                      >
+                        {hardwareReport.conflictProcesses.length} โปรแกรม
+                      </strong>
+                    </div>
+                  </div>
+
+                  {/* Plain-Thai Diagnosis Cards */}
+                  {hardwareReport.diagnosis.map((item, idx) => {
+                    const isErr = item.severity === 'error' || item.severity === 'critical';
+                    const isWarn = item.severity === 'warn';
+                    return (
+                      <div
+                        key={`${item.code}-${idx}`}
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          background: isErr
+                            ? 'rgba(239,68,68,0.16)'
+                            : isWarn
+                              ? 'rgba(245,158,11,0.16)'
+                              : 'rgba(16,185,129,0.14)',
+                          border: `1px solid ${
+                            isErr ? '#ef4444' : isWarn ? '#f59e0b' : 'rgba(52,211,153,0.45)'
+                          }`,
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {isErr || isWarn ? (
+                            <AlertTriangle size={14} color={isErr ? '#f87171' : '#fbbf24'} />
+                          ) : (
+                            <CheckCircle2 size={14} color="#34d399" />
+                          )}
+                          <span>{item.title}</span>
+                        </div>
+                        <div style={{ opacity: 0.9, marginTop: 3 }}>{item.detail}</div>
+                        {item.fixHint && (
+                          <div style={{ marginTop: 4, color: '#bae6fd' }}>
+                            <strong>วิธีแก้:</strong> {item.fixHint}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* Detected Devices Details */}
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                      gap: 10,
+                      fontSize: 12,
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600, marginBottom: 4, color: '#94a3b8' }}>
+                        กล้องที่ตรวจพบ (โหมด {hardwareReport.cameraMode})
+                      </div>
+                      {hardwareReport.cameras.webcams.length === 0 &&
+                      hardwareReport.cameras.imagingDevices.length === 0 &&
+                      hardwareReport.cameras.browserCameras.length === 0 ? (
+                        <div style={{ opacity: 0.65 }}>ไม่พบกล้องในระบบ</div>
+                      ) : (
+                        <ul style={{ margin: 0, paddingLeft: 16, display: 'grid', gap: 2 }}>
+                          {hardwareReport.cameras.webcams.map((c, i) => (
+                            <li key={`wc-${i}`}>[Webcam] {c.name}</li>
+                          ))}
+                          {hardwareReport.cameras.imagingDevices.map((c, i) => (
+                            <li key={`im-${i}`} style={{ color: '#7dd3fc' }}>
+                              [DSLR/USB] {c.name}
+                            </li>
+                          ))}
+                          {hardwareReport.cameras.browserCameras.map((c, i) => (
+                            <li key={`br-${i}`} style={{ color: '#a7f3d0' }}>
+                              [Chrome] {c.name}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                    <div>
+                      <div style={{ fontWeight: 600, marginBottom: 4, color: '#94a3b8' }}>
+                        เครื่องพิมพ์ที่ตรวจพบ ({hardwareReport.printers.totalCount})
+                      </div>
+                      {hardwareReport.printers.list.length === 0 ? (
+                        <div style={{ opacity: 0.65 }}>ไม่พบเครื่องพิมพ์</div>
+                      ) : (
+                        <ul style={{ margin: 0, paddingLeft: 16, display: 'grid', gap: 2 }}>
+                          {hardwareReport.printers.list.map((p, i) => (
+                            <li key={`pr-${i}`} style={{ opacity: p.isVirtual ? 0.55 : 1 }}>
+                              {p.name}
+                              {p.isDefault ? ' (Default)' : ''}
+                              {p.isVirtual ? ' [เสมือน/PDF]' : ''}
+                              {p.workOffline ? ' [ออฟไลน์]' : ''}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+
+                  {hardwareReport.conflictProcesses.length > 0 && (
+                    <div
+                      style={{
+                        background: 'rgba(239,68,68,0.12)',
+                        borderRadius: 8,
+                        padding: '8px 10px',
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, color: '#fca5a5', marginBottom: 4 }}>
+                        โปรแกรมที่กำลังเปิดอยู่และอาจแย่งใช้กล้อง:
+                      </div>
+                      {hardwareReport.conflictProcesses.map((p, i) => (
+                        <div key={`cf-${i}`}>
+                          • <strong>{p.appLabel}</strong> ({p.processName}
+                          {p.pid ? `, PID ${p.pid}` : ''}) — {p.reason}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div style={{ fontSize: 11, opacity: 0.65 }}>
+                    สแกนล่าสุด: {new Date(hardwareReport.scannedAt).toLocaleString('th-TH')} · Bridge v
+                    {hardwareReport.bridgeVersion || status?.bridgeVersion || '1.0.0'}
+                  </div>
+                </div>
+              )}
 
               {printerHealth && (
                 <div

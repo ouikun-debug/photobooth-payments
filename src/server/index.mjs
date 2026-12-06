@@ -1,3 +1,4 @@
+import https from 'node:https';
 import path from 'node:path';
 import Stripe from 'stripe';
 import { openDatabase } from './db.mjs';
@@ -49,7 +50,17 @@ const alertEngine = createAlertEngine({
     vapidSubject: process.env.VAPID_SUBJECT,
   },
 });
-const stripe = new Stripe(stripeKey);
+const stripeHttpAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 20,
+  family: 4,
+});
+const stripe = new Stripe(stripeKey, {
+  httpAgent: stripeHttpAgent,
+  timeout: 12_000,
+  maxNetworkRetries: 1,
+});
 const mailer = createMailer({
   smtpUrl: process.env.SMTP_URL,
   resendApiKey: process.env.RESEND_API_KEY,
@@ -105,6 +116,7 @@ function shutdown(signal) {
   app.closeRateLimiters();
   server.close(() => {
     try {
+      stripeHttpAgent.destroy();
       mailer.close();
       db.close();
     } catch (err) {

@@ -10,22 +10,52 @@
 
 ## 1. สถานะระบบปัจจุบัน (Current System Status)
 
-อัปเดตล่าสุด: **6 ธันวาคม 2026 (UTC+7)**
+อัปเดตล่าสุด: **7 ธันวาคม 2026 (UTC+7)**
 
 | รายการ | สถานะปัจจุบัน | รายละเอียด |
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.3`** (ฝัง `BUILD_COMMIT` ใน `/health`) | Branch `main` ซิงก์ตรงกับ `origin/main` และ Deploy บน `bsm` แล้ว |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.4`** (ฝัง `BUILD_COMMIT` ใน `/health`) | Branch `main` ซิงก์ตรงกับ `origin/main` และ Deploy บน `bsm` แล้ว |
 | **SQLite Schema Version** | **`PRAGMA user_version = 5`** | WAL mode, Foreign Keys ON, Migration v5 (เพิ่ม `booths.location`, `sessions` download analytics, ตาราง `security_snapshots`) |
-| **Automated Test Suite** | 🟢 **26 / 26 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (26 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **29 / 29 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (29 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.3` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum เรียบร้อย ตู้ Windows กด `Update-PhotoBooth.bat` หรือรับ Auto-OTA ได้ทันที |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.4` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum เรียบร้อย ตู้ Windows กด `Update-PhotoBooth.bat` หรือรับ Auto-OTA ได้ทันที |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-07 — `v1.2.4` Auto Hardware Diagnostics, Camera-Conflict Detection & Zero-PowerShell UI (Deployed on VPS + Windows OTA Published)
+**หัวข้อ:** สแกนกล้อง เครื่องพิมพ์ และโปรแกรมแย่งกล้องอัตโนมัติพร้อมบันทึก Log ทุกครั้งที่เปิดเครื่อง/หลังอัปเดต OTA และแสดงผลภาษาไทยอ่านง่ายใน Admin & Kiosk (ผู้ใช้ไม่ต้องเปิด PowerShell เอง)
+- **Bridge Hardware Scanner Engine (`src/bridge/diagnostics.mjs`, `src/bridge/index.mjs`)**:
+  - สร้าง `createHardwareDiagnostics` + ฟังก์ชัน pure ที่ทดสอบได้ (`isVirtualPrinterName`, `identifyCameraConflictProcesses`, `analyzeHardwareSnapshot`) ไม่ใช้ native C++ addon
+  - สแกนกล้อง **Webcam**, **DSLR / USB Imaging Devices** (แยกชัดเจนกรณีเสียบ Canon/Nikon USB แต่ยังไม่มี EOS Webcam Utility), **Browser Chrome Cameras**, **เครื่องพิมพ์จริง vs เครื่องพิมพ์จำลอง/PDF**, และ **โปรแกรมที่กำลังเปิดแย่งพอร์ตกล้อง** (`EOSUtility`, `digiCamControl`/`CameraControl` ตาม `cameraMode`, `OBS`, `Zoom`, `Teams`, `WindowsCamera`, `ImagingEdge`, `Lightroom`, `CaptureOne` ฯลฯ)
+  - บันทึก Log อัตโนมัติ (`system/hardware_scan`) ลงไฟล์ JSONL หน้าเครื่อง + ซิงก์ขึ้นเซิร์ฟเวอร์กลางทุกครั้งที่: **เปิดเครื่อง / หลังอัปเดต OTA**, **ทุก 15 นาทีเมื่ออุปกรณ์เปลี่ยนแปลง**, **ทันทีเมื่อเกิด Error กล้อง (`camera_lost`/`dslr_capture_failed`)**, และเมื่อกดสแกนเอง (`POST /api/local/diagnostics/scan`)
+  - แนบ `hardwareInventory` ไปกับ `POST /api/booths/:boothId/heartbeat` อัตโนมัติ และแจ้งเหตุ `camera_in_use_conflict` / auto-resolve `camera_recovered`
+- **Central Alerts & Heartbeat Persistence (`src/server/alerts.mjs`, `src/server/routes/booth.mjs`)**:
+  - เพิ่ม incident `camera_in_use_conflict` และ `dslr_usb_only_in_webrtc_mode` พร้อม auto-recovery ใน `RECOVERY_MAP.camera_recovered`
+  - sanitize และเก็บ `hardwareInventory` ใน `booths.status_json` ผ่าน `POST /heartbeat` (ไม่ต้องทำ DB migration ใหม่ และคงสิทธิ์ Multi-tenant RBAC เต็มรูปแบบ)
+- **Zero-PowerShell UI (`web/shared/types.ts`, `web/kiosk/src/components/LocalSetupModal.tsx`, `web/admin/src/components/AlertsLogsTab.tsx`)**:
+  - **หน้าตู้ Kiosk (Local Setup Modal → ข้อ 4)**: เพิ่มปุ่ม 1-Click **"สแกนกล้อง & เครื่องพิมพ์ทั้งหมด"** (สแกนทั้งระดับ Windows/macOS และกล้องใน Chrome `enumerateDevices()`) แสดงการ์ดสรุป 4 ตัวเลข + กล่องวินิจฉัยภาษาไทยพร้อม `วิธีแก้` ทีละข้อ + รายชื่อกล้อง/เครื่องพิมพ์/โปรแกรมแย่งกล้อง
+  - **หน้า Admin Dashboard (แจ้งเตือน & Log → แท็บ "ฮาร์ดแวร์ & กล้อง")**: ดูจำนวนและรายชื่อกล้อง/เครื่องพิมพ์จริง/โปรแกรมแย่งกล้อง/เวอร์ชัน Bridge และคำแนะนำวิธีแก้ของทุกตู้แบบเรียลไทม์ พร้อมแสดงรายละเอียดอุปกรณ์ของ `hardware_scan` ในตารางประวัติ Log ย้อนหลัง
+- **Tests & Browser Verification**:
+  - เพิ่มชุดทดสอบ 2 suites ใน `tests/telemetry-alerts.test.mjs` (unit tests สำหรับ virtual printers, conflict processes โหมด `webrtc` vs `dslr`, ทุกกรณี diagnosis + integration tests สำหรับ `POST /heartbeat`, Multi-tenant RBAC isolation, และ `camera_in_use_conflict` auto-recovery) รวม **29/29 ผ่านทั้งหมด**
+  - ตรวจสอบจริงใน Headless Chrome ทั้ง Desktop (`1280×800`) และ iPhone (`390×844`) สำหรับทั้ง Admin Dashboard (`ฮาร์ดแวร์ & กล้อง` + `ประวัติ Log`) และ Kiosk Local Setup Modal: **0 console errors, 0 network errors, `overflowX === false`**
+
+### 2026-12-06 — PromptPay Ultra-Fast QR & Instant Payment Verification (Included in `v1.2.4`)
+**หัวข้อ:** เร่งความเร็วการสร้าง PromptPay QR และปลดล็อกหลังสแกนจ่ายจาก > 2 นาที เหลือ ~1–3 วินาที พร้อมแก้บั๊กค้างล็อกเครื่องหลังจบเซสชัน
+- **Stripe Keep-Alive + Fast Failover (`src/server/index.mjs`)**:
+  - ตั้งค่า `https.Agent({ keepAlive: true, family: 4 })`, `timeout: 12_000`, `maxNetworkRetries: 1` (แทนค่า default 80s ที่อาจค้าง 2–4 นาทีเมื่อแพ็กเก็ตตก) และ `stripeHttpAgent.destroy()` ตอน graceful shutdown
+- **Zero-CDN Instant PromptPay QR + Server-Side Stripe Reconciliation (`src/server/routes/booth.mjs`)**:
+  - สร้าง `data:image/png;base64,...` ฝั่งเซิร์ฟเวอร์ทันทีจาก `qr.data` (~3ms) ส่งใน `qr.imageUrlPng` ทำให้หน้าตู้ (รวมถึงตู้ Windows เดิม) แสดง QR ทันที 0ms โดยไม่ต้องโหลด PNG ข้ามเน็ตจาก `payments.stripe.com`
+  - เพิ่ม `syncPendingPromptPayOrder` แบบ throttled + deduplicated บน `GET /api/booths/:boothId/orders/:orderId` ตรวจสอบสถานะจาก Stripe โดยตรงฝั่งเซิร์ฟเวอร์ทุก ~2 วินาที (หรือกดเช็กทันที `?sync=1`) พร้อมตรวจความถูกต้องของ `amount`, `currency`, `order_id`, `booth_id` และคืนสิทธิ์คูปองเมื่อ PI ถูกยกเลิก (และยังคงรองรับ Stripe Webhook แบบ idempotent 100%)
+- **แก้บั๊ก Kiosk ล็อกเครื่อง & Polling (`web/kiosk/src/App.tsx`, `src/bridge/index.mjs`)**:
+  - แก้ `startCaptureForOrder` ให้อัปเดต `activeOrder.paymentStatus = 'paid'` ทันที ป้องกันการยิง `DELETE /orders/:id` (`409`) และล็อก `activeOrderId` บน Bridge ค้าง 15 นาที
+  - แก้ `DELETE /api/orders/:orderId` ใน Bridge ให้ปลดล็อก `activeOrderId` เมื่อเซิร์ฟเวอร์ตอบ `404`/`409` และส่งต่อ `?sync=1`
+  - เปลี่ยน Polling เป็น sequential `setTimeout(1200ms)`, เพิ่มปุ่ม **"โอนแล้ว? ตรวจสอบทันที"**, และแก้แถบเวลานับถอยหลัง QR ให้ตรง 10 นาที (`600s`)
+- **Tests ที่เพิ่ม**: เพิ่มชุดทดสอบ PromptPay inline QR, server-side Stripe reconciliation, throttling, tamper guard, late idempotent webhook และการคืนสิทธิ์คูปองใน `tests/server.test.mjs` รวม **27/27 ผ่านทั้งหมด**
 
 ### 2026-12-06 — dslrBooth × Gen Z Customizable Kiosk UI & 2-Column Split Layout (Deployed on VPS)
 **หัวข้อ:** ยกเครื่อง Kiosk UI สไตล์ dslrBooth สำหรับ Gen Z พร้อมตัวปรับแต่ง 1-Click Preset & Live Preview ใน Admin

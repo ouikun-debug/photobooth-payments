@@ -2450,3 +2450,157 @@ test('dslrBooth Gen Z kioskUi config: korean-cream defaults, global update, per-
   assert.equal(boot2.config.kioskUi.soundEnabled, false);
   assert.equal(boot2.config.kioskUi.dateStampDefault, false);
 });
+
+test('PromptPay fast QR inline dataUrl, throttled server-side Stripe reconciliation, tamper guards, and idempotent late webhook', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Provision booth, category, frame, and a fixed-discount voucher
+  const booth = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-fastpay', name: 'Fast Pay Booth' }),
+    })
+  ).json();
+  const boothHeaders = {
+    Authorization: `Bearer ${booth.deviceToken}`,
+    'Content-Type': 'application/json',
+  };
+  const cat = await (
+    await fetch(`${env.baseUrl}/api/admin/categories`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ name: 'Fast Strip', priceSatang: 10000 }),
+    })
+  ).json();
+  const frm = await (
+    await fetch(`${env.baseUrl}/api/admin/frames`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        categoryId: cat.id,
+        name: 'Fast 4-Cut',
+        canvasWidth: 600,
+        canvasHeight: 1800,
+        slots: [{ x: 40, y: 60, width: 520, height: 370, rotation: 0 }],
+      }),
+    })
+  ).json();
+  const vCreate = await fetch(`${env.baseUrl}/api/admin/vouchers`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ code: 'DISC20', discountType: 'fixed', discountValue: 2000, maxUses: 5 }),
+  });
+  assert.equal(vCreate.status, 201);
+
+  // Track retrieve calls to verify throttling
+  let retrieveCalls = 0;
+  const origRetrieve = env.stripe.paymentIntents.retrieve.bind(env.stripe.paymentIntents);
+  env.stripe.paymentIntents.retrieve = async (id) => {
+    retrieveCalls += 1;
+    return origRetrieve(id);
+  };
+
+  // 1. Create PromptPay order -> returns instant local data:image/png QR dataUrl (zero CDN wait)
+  const order1 = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-fastpay/orders`, {
+      method: 'POST',
+      headers: boothHeaders,
+      body: JSON.stringify({ frameId: frm.id, extraPrints: 0 }),
+    })
+  ).json();
+  assert.ok(order1.qr.imageUrlPng.startsWith('data:image/png;base64,'));
+  assert.equal(order1.qr.remoteImageUrlPng, `https://stripe.test/qr/${order1.paymentIntentId}.png`);
+  assert.ok(order1.qr.data);
+
+  // 2. Rapid consecutive GET /orders polls within 2s are throttled (only 1 Stripe retrieve)
+  const pollA = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-fastpay/orders/${order1.orderId}`, {
+      headers: boothHeaders,
+    })
+  ).json();
+  assert.equal(pollA.payment_status, 'pending');
+  assert.equal(retrieveCalls, 1);
+
+  const pollB = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-fastpay/orders/${order1.orderId}`, {
+      headers: boothHeaders,
+    })
+  ).json();
+  assert.equal(pollB.payment_status, 'pending');
+  assert.equal(retrieveCalls, 1);
+
+  // 3. Stripe settles PaymentIntent BEFORE webhook arrives -> ?sync=1 / next poll reconciles to paid immediately
+  const pi1 = env.stripe.intents.get(order1.paymentIntentId);
+  pi1.status = 'succeeded';
+  // Wait 1.05s to pass the 1000ms force-sync throttle window
+  await new Promise((r) => setTimeout(r, 1050));
+  const pollPaid = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-fastpay/orders/${order1.orderId}?sync=1`, {
+      headers: boothHeaders,
+    })
+  ).json();
+  assert.equal(pollPaid.payment_status, 'paid');
+  assert.equal(pollPaid.fulfillment_status, 'ready');
+  assert.ok(pollPaid.paid_at);
+  assert.equal(retrieveCalls, 2);
+
+  // 4. Delayed Stripe webhook arrives AFTER server-side sync -> returns 200 idempotently, never flags paid_after_cancel
+  const lateWebhook = await fetch(`${env.baseUrl}/webhooks/stripe`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'stripe-signature': `valid:${WEBHOOK_SECRET}`,
+    },
+    body: JSON.stringify({
+      id: 'evt_late_after_sync',
+      type: 'payment_intent.succeeded',
+      data: { object: pi1 },
+    }),
+  });
+  assert.equal(lateWebhook.status, 200);
+  const row1 = env.db.prepare(`SELECT payment_status FROM orders WHERE id = ?`).get(order1.orderId);
+  assert.equal(row1.payment_status, 'paid');
+
+  // 5. Tamper guard: mismatched amount on Stripe retrieve MUST NOT mark order paid
+  const order2 = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-fastpay/orders`, {
+      method: 'POST',
+      headers: boothHeaders,
+      body: JSON.stringify({ frameId: frm.id, extraPrints: 0 }),
+    })
+  ).json();
+  const pi2 = env.stripe.intents.get(order2.paymentIntentId);
+  pi2.status = 'succeeded';
+  pi2.amount = 100; // tampered!
+  const pollTampered = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-fastpay/orders/${order2.orderId}?sync=1`, {
+      headers: boothHeaders,
+    })
+  ).json();
+  assert.equal(pollTampered.payment_status, 'pending');
+
+  // 6. Canceled PI reconciliation releases voucher usage cleanly
+  const order3 = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-fastpay/orders`, {
+      method: 'POST',
+      headers: boothHeaders,
+      body: JSON.stringify({ frameId: frm.id, extraPrints: 0, voucherCode: 'DISC20' }),
+    })
+  ).json();
+  assert.equal(env.db.prepare(`SELECT used_count FROM vouchers WHERE code = 'DISC20'`).get().used_count, 1);
+  env.stripe.intents.get(order3.paymentIntentId).status = 'canceled';
+  const pollCanceled = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-fastpay/orders/${order3.orderId}?sync=1`, {
+      headers: boothHeaders,
+    })
+  ).json();
+  assert.equal(pollCanceled.payment_status, 'expired');
+  assert.equal(env.db.prepare(`SELECT used_count FROM vouchers WHERE code = 'DISC20'`).get().used_count, 0);
+});

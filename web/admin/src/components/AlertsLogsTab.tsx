@@ -2,8 +2,11 @@ import { FormEvent, useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
+  Camera,
   CheckCircle2,
+  Cpu,
   Download,
+  Printer,
   RefreshCw,
   Send,
   Smartphone,
@@ -16,6 +19,7 @@ import type {
   BoothEventRecord,
   BoothIncident,
   FunnelSummary,
+  HardwareInventoryReport,
 } from '../../../shared/types';
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
@@ -40,10 +44,21 @@ function severityBadgeStyle(sev: string) {
 interface BoothSimple {
   id: string;
   name: string;
+  location?: string;
+  online?: boolean;
+  last_seen_at?: string | null;
+  hardwareStatus?: {
+    cameraReady?: boolean;
+    printerReady?: boolean;
+    bridgeVersion?: string;
+    hardwareInventory?: HardwareInventoryReport;
+  } | null;
 }
 
 export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: number) => void }) {
-  const [subView, setSubView] = useState<'incidents' | 'logs' | 'funnel' | 'channels'>('incidents');
+  const [subView, setSubView] = useState<'incidents' | 'hardware' | 'logs' | 'funnel' | 'channels'>(
+    'incidents',
+  );
   const [booths, setBooths] = useState<BoothSimple[]>([]);
   const [selectedBoothId, setSelectedBoothId] = useState('');
   const [fromDate, setFromDate] = useState(() => localDateInputValue(-6));
@@ -148,13 +163,13 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
     setLoading(true);
     setError(null);
     try {
-      await Promise.all([loadIncidents(), loadEvents(), loadFunnel(), loadAlertConfig()]);
+      await Promise.all([loadBooths(), loadIncidents(), loadEvents(), loadFunnel(), loadAlertConfig()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'โหลดข้อมูลแจ้งเตือนไม่สำเร็จ');
     } finally {
       setLoading(false);
     }
-  }, [loadIncidents, loadEvents, loadFunnel, loadAlertConfig]);
+  }, [loadBooths, loadIncidents, loadEvents, loadFunnel, loadAlertConfig]);
 
   useEffect(() => {
     void loadBooths();
@@ -337,6 +352,13 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
             </button>
             <button
               type="button"
+              className={subView === 'hardware' ? '' : 'secondary'}
+              onClick={() => setSubView('hardware')}
+            >
+              <Cpu size={14} /> ฮาร์ดแวร์ &amp; กล้อง
+            </button>
+            <button
+              type="button"
               className={subView === 'logs' ? '' : 'secondary'}
               onClick={() => setSubView('logs')}
             >
@@ -497,6 +519,250 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
         </div>
       )}
 
+      {/* VIEW 1.5: HARDWARE INVENTORY & CAMERA-CONFLICT DIAGNOSTICS */}
+      {subView === 'hardware' && (
+        <div className="stack">
+          <div className="card">
+            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <div>
+                <h3 style={{ margin: 0 }}>สถานะกล้อง เครื่องพิมพ์ และโปรแกรมแย่งกล้องของแต่ละตู้</h3>
+                <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
+                  ระบบสแกนอัตโนมัติทุกครั้งที่เปิดเครื่อง หลังอัปเดต OTA ทุก 15 นาที และเมื่อเกิด Error กล้อง — ไม่ต้องเปิด
+                  PowerShell เอง
+                </p>
+              </div>
+              <button
+                type="button"
+                className="secondary sm"
+                onClick={() => {
+                  setCatFilter('system');
+                  setSearchText('hardware_scan');
+                  setSubView('logs');
+                }}
+              >
+                <Wrench size={14} /> ดูประวัติ Log สแกนย้อนหลัง
+              </button>
+            </div>
+          </div>
+
+          {booths
+            .filter((b) => !selectedBoothId || b.id === selectedBoothId)
+            .map((booth) => {
+              const inv = booth.hardwareStatus?.hardwareInventory;
+              const conflicts = inv?.conflictProcesses || [];
+              const diagnosis = inv?.diagnosis || [];
+              const lastSeenMs = booth.last_seen_at ? Date.parse(booth.last_seen_at) : 0;
+              const isOnline =
+                Boolean(booth.online) ||
+                (Number.isFinite(lastSeenMs) && lastSeenMs > 0 && Date.now() - lastSeenMs < 120_000);
+              return (
+                <div key={booth.id} className="card stack">
+                  <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                    <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 16 }}>{booth.name}</strong>
+                      <code style={{ fontSize: 12 }}>{booth.id}</code>
+                      {booth.location && (
+                        <span className="muted" style={{ fontSize: 13 }}>
+                          · {booth.location}
+                        </span>
+                      )}
+                      <span
+                        className="badge"
+                        style={
+                          isOnline
+                            ? { background: '#dcfce7', color: '#166534', borderColor: '#86efac' }
+                            : { background: '#f1f5f9', color: '#475569', borderColor: '#cbd5e1' }
+                        }
+                      >
+                        {isOnline ? 'ออนไลน์' : 'ออฟไลน์'}
+                      </span>
+                      {booth.hardwareStatus?.bridgeVersion && (
+                        <span className="badge">Bridge v{booth.hardwareStatus.bridgeVersion}</span>
+                      )}
+                    </div>
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      {inv?.scannedAt
+                        ? `สแกนล่าสุด: ${formatDateTimeTh(inv.scannedAt)}`
+                        : 'ยังไม่ได้รับผลสแกนจากตู้นี้ (รออัปเดต/รีสตาร์ท Bridge)'}
+                    </span>
+                  </div>
+
+                  {!inv ? (
+                    <div className="muted" style={{ fontSize: 13 }}>
+                      ตู้บูธนี้ยังไม่มีรายงานสแกนฮาร์ดแวร์ (จะส่งมาอัตโนมัติหลังอัปเดตเป็น Bridge เวอร์ชันล่าสุดและเปิดเครื่อง)
+                    </div>
+                  ) : (
+                    <>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                          gap: 10,
+                        }}
+                      >
+                        <div
+                          style={{
+                            border: '1px solid var(--border)',
+                            borderRadius: 10,
+                            padding: '10px 12px',
+                          }}
+                        >
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            <Camera size={12} style={{ verticalAlign: 'middle' }} /> กล้อง Webcam
+                          </div>
+                          <div style={{ fontSize: 20, fontWeight: 700 }}>{inv.cameras.webcamCount} ตัว</div>
+                        </div>
+                        <div
+                          style={{
+                            border: '1px solid var(--border)',
+                            borderRadius: 10,
+                            padding: '10px 12px',
+                          }}
+                        >
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            <Camera size={12} style={{ verticalAlign: 'middle' }} /> กล้อง DSLR / USB
+                          </div>
+                          <div style={{ fontSize: 20, fontWeight: 700 }}>{inv.cameras.imagingCount} ตัว</div>
+                        </div>
+                        <div
+                          style={{
+                            border: '1px solid var(--border)',
+                            borderRadius: 10,
+                            padding: '10px 12px',
+                          }}
+                        >
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            <Printer size={12} style={{ verticalAlign: 'middle' }} /> เครื่องพิมพ์จริง
+                          </div>
+                          <div style={{ fontSize: 20, fontWeight: 700 }}>
+                            {inv.printers.physicalCount} เครื่อง
+                            <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}>
+                              {' '}
+                              (ทั้งหมด {inv.printers.totalCount})
+                            </span>
+                          </div>
+                        </div>
+                        <div
+                          style={{
+                            border: `1px solid ${conflicts.length > 0 ? '#fca5a5' : 'var(--border)'}`,
+                            background: conflicts.length > 0 ? '#fef2f2' : 'transparent',
+                            borderRadius: 10,
+                            padding: '10px 12px',
+                          }}
+                        >
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            <AlertTriangle size={12} style={{ verticalAlign: 'middle' }} /> โปรแกรมแย่งกล้อง
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 20,
+                              fontWeight: 700,
+                              color: conflicts.length > 0 ? '#b91c1c' : '#15803d',
+                            }}
+                          >
+                            {conflicts.length} โปรแกรม
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Plain-Thai Diagnosis Callouts */}
+                      {diagnosis.length > 0 && (
+                        <div className="stack" style={{ gap: 8 }}>
+                          {diagnosis.map((d, idx) => (
+                            <div
+                              key={`${d.code}-${idx}`}
+                              style={{
+                                border: '1px solid',
+                                borderRadius: 10,
+                                padding: '10px 12px',
+                                fontSize: 13,
+                                ...severityBadgeStyle(d.severity),
+                              }}
+                            >
+                              <div style={{ fontWeight: 700 }}>{d.title}</div>
+                              <div style={{ marginTop: 2 }}>{d.detail}</div>
+                              {d.fixHint && (
+                                <div style={{ marginTop: 4 }}>
+                                  <strong>วิธีแก้:</strong> {d.fixHint}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Device Breakdown */}
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                          gap: 12,
+                          fontSize: 13,
+                        }}
+                      >
+                        <div>
+                          <strong>รายการกล้อง (โหมด {inv.cameraMode})</strong>
+                          {inv.cameras.webcams.length === 0 &&
+                          inv.cameras.imagingDevices.length === 0 &&
+                          inv.cameras.browserCameras.length === 0 ? (
+                            <div className="muted" style={{ marginTop: 4 }}>
+                              ไม่พบอุปกรณ์กล้องในเครื่องนี้
+                            </div>
+                          ) : (
+                            <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                              {inv.cameras.webcams.map((c, i) => (
+                                <li key={`w-${i}`}>[Webcam] {c.name}</li>
+                              ))}
+                              {inv.cameras.imagingDevices.map((c, i) => (
+                                <li key={`i-${i}`}>[DSLR/USB] {c.name}</li>
+                              ))}
+                              {inv.cameras.browserCameras.map((c, i) => (
+                                <li key={`b-${i}`}>[Chrome] {c.name}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                        <div>
+                          <strong>รายการเครื่องพิมพ์</strong>
+                          {inv.printers.list.length === 0 ? (
+                            <div className="muted" style={{ marginTop: 4 }}>
+                              ไม่พบเครื่องพิมพ์
+                            </div>
+                          ) : (
+                            <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                              {inv.printers.list.map((p, i) => (
+                                <li key={`p-${i}`} style={{ opacity: p.isVirtual ? 0.6 : 1 }}>
+                                  {p.name}
+                                  {p.isDefault ? ' (Default)' : ''}
+                                  {p.isVirtual ? ' [เสมือน/PDF]' : ''}
+                                  {p.workOffline ? ' [ออฟไลน์]' : ''}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                        {conflicts.length > 0 && (
+                          <div>
+                            <strong style={{ color: '#b91c1c' }}>โปรแกรมที่อาจแย่งใช้กล้อง</strong>
+                            <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                              {conflicts.map((p, i) => (
+                                <li key={`c-${i}`}>
+                                  <strong>{p.appLabel}</strong> ({p.processName}
+                                  {p.pid ? `, PID ${p.pid}` : ''}) — {p.reason}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+        </div>
+      )}
+
       {/* VIEW 2: FILTERABLE EVENT LOGS + EXPORT */}
       {subView === 'logs' && (
         <div className="card stack">
@@ -571,7 +837,27 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
                           {ev.severity}
                         </span>
                       </td>
-                      <td style={{ fontSize: 13 }}>{ev.message || '—'}</td>
+                      <td style={{ fontSize: 13 }}>
+                        <div>{ev.message || '—'}</div>
+                        {ev.code === 'hardware_scan' && ev.metadata && (
+                          <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
+                            {ev.metadata.bridgeVersion ? `v${String(ev.metadata.bridgeVersion)} · ` : ''}
+                            {Array.isArray(ev.metadata.webcamNames) && ev.metadata.webcamNames.length > 0
+                              ? `Webcam: ${(ev.metadata.webcamNames as string[]).join(', ')} · `
+                              : ''}
+                            {Array.isArray(ev.metadata.imagingNames) && ev.metadata.imagingNames.length > 0
+                              ? `DSLR/USB: ${(ev.metadata.imagingNames as string[]).join(', ')} · `
+                              : ''}
+                            {Array.isArray(ev.metadata.printerNames) && ev.metadata.printerNames.length > 0
+                              ? `Printer: ${(ev.metadata.printerNames as string[]).join(', ')}`
+                              : ''}
+                            {Array.isArray(ev.metadata.conflictProcesses) &&
+                            ev.metadata.conflictProcesses.length > 0
+                              ? ` · แย่งกล้อง: ${(ev.metadata.conflictProcesses as string[]).join(', ')}`
+                              : ''}
+                          </div>
+                        )}
+                      </td>
                     </tr>
                   ))
                 )}

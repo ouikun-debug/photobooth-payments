@@ -12,6 +12,11 @@ import { createApp } from '../src/server/app.mjs';
 import { sha256 } from '../src/server/auth.mjs';
 import { classifyWindowsPrinterState, createPrinter } from '../src/bridge/printer.mjs';
 import { createBoothTelemetry } from '../src/bridge/telemetry.mjs';
+import {
+  isVirtualPrinterName,
+  identifyCameraConflictProcesses,
+  analyzeHardwareSnapshot,
+} from '../src/bridge/diagnostics.mjs';
 
 const ADMIN_TOKEN = 'telemetry-test-admin-token-0123456789abcdef';
 
@@ -350,6 +355,304 @@ test('central telemetry, incident dedupe/recovery, LINE + iOS Web Push dispatch,
     // Prune old events works cleanly
     const pruned = pruneOldBoothEvents(db, 90);
     assert.equal(pruned, 0);
+  } finally {
+    app.closeRateLimiters();
+    server.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('hardware diagnostics detects virtual printers, camera-locking processes, and generates plain-Thai diagnosis', () => {
+  // Virtual vs physical printer detection
+  assert.equal(isVirtualPrinterName('Microsoft Print to PDF'), true);
+  assert.equal(isVirtualPrinterName('Microsoft XPS Document Writer'), true);
+  assert.equal(isVirtualPrinterName('OneNote (Desktop)'), true);
+  assert.equal(isVirtualPrinterName('Fax'), true);
+  assert.equal(isVirtualPrinterName('DNP DS-RX1HS'), false);
+  assert.equal(isVirtualPrinterName('Canon SELPHY CP1500'), false);
+
+  // Camera conflict process identification respects cameraMode
+  const sampleProcs = [
+    { name: 'chrome', pid: 101 },
+    { name: 'node', pid: 102 },
+    { name: 'EOSUtility3', pid: 201 },
+    { name: 'CameraControl', pid: 202 },
+    { name: 'obs64', pid: 203 },
+    { name: 'WindowsCamera', pid: 204 },
+  ];
+  const webrtcConflicts = identifyCameraConflictProcesses(sampleProcs, 'webrtc');
+  assert.equal(webrtcConflicts.length, 4);
+  assert.ok(webrtcConflicts.some((c) => c.processName === 'EOSUtility3'));
+  assert.ok(webrtcConflicts.some((c) => c.processName === 'CameraControl'));
+
+  // In dslr/hybrid mode, digiCamControl (CameraControl) is allowed while EOSUtility/OBS/WindowsCamera are still flagged
+  const dslrConflicts = identifyCameraConflictProcesses(sampleProcs, 'dslr');
+  assert.equal(dslrConflicts.length, 3);
+  assert.ok(!dslrConflicts.some((c) => c.processName === 'CameraControl'));
+  assert.ok(dslrConflicts.some((c) => c.processName === 'EOSUtility3'));
+
+  // Scenario 1: DSLR USB detected without Webcam driver in webrtc mode + conflicting app + only virtual printer
+  const report1 = analyzeHardwareSnapshot({
+    cameraMode: 'webrtc',
+    configuredPrinterName: 'DNP DS-RX1HS',
+    bridgeVersion: '1.2.4+testsha',
+    webcams: [],
+    imagingDevices: [{ name: 'Canon EOS R50', status: 'OK' }],
+    printers: [{ name: 'Microsoft Print to PDF', isDefault: true, workOffline: false }],
+    processes: [{ name: 'EOSUtility3', pid: 4512 }],
+    dslrStatus: { ready: false, mode: 'none' },
+  });
+  assert.equal(report1.cameras.webcamCount, 0);
+  assert.equal(report1.cameras.imagingCount, 1);
+  assert.equal(report1.printers.physicalCount, 0);
+  assert.equal(report1.printers.totalCount, 1);
+  assert.equal(report1.conflictProcesses.length, 1);
+  assert.equal(report1.severity, 'error');
+  const codes1 = report1.diagnosis.map((d) => d.code);
+  assert.ok(codes1.includes('camera_in_use_conflict'));
+  assert.ok(codes1.includes('dslr_usb_only_in_webrtc_mode'));
+  assert.ok(codes1.includes('no_physical_printer'));
+  assert.ok(report1.summaryLine.includes('Webcam 0'));
+  assert.ok(report1.summaryLine.includes('DSLR/Imaging USB 1'));
+
+  // Scenario 1b: Another physical printer exists, but configuredPrinterName is missing / offline
+  const report1b = analyzeHardwareSnapshot({
+    cameraMode: 'webrtc',
+    configuredPrinterName: 'DNP DS-RX1HS',
+    webcams: [{ name: 'Logitech BRIO', status: 'OK' }],
+    printers: [{ name: 'Canon SELPHY CP1500', isDefault: true, workOffline: false }],
+    processes: [],
+  });
+  assert.ok(report1b.diagnosis.some((d) => d.code === 'configured_printer_missing'));
+
+  const report1c = analyzeHardwareSnapshot({
+    cameraMode: 'webrtc',
+    configuredPrinterName: 'DNP DS-RX1HS',
+    webcams: [{ name: 'Logitech BRIO', status: 'OK' }],
+    printers: [{ name: 'DNP DS-RX1HS', isDefault: true, workOffline: true }],
+    processes: [],
+  });
+  assert.ok(report1c.diagnosis.some((d) => d.code === 'printer_offline'));
+
+  // Scenario 2: No camera at all -> critical
+  const report2 = analyzeHardwareSnapshot({
+    cameraMode: 'webrtc',
+    webcams: [],
+    imagingDevices: [],
+    browserCameras: [],
+    printers: [{ name: 'DNP DS-RX1HS', isDefault: true, workOffline: false }],
+    processes: [],
+  });
+  assert.equal(report2.severity, 'critical');
+  assert.ok(report2.diagnosis.some((d) => d.code === 'no_camera_detected'));
+
+  // Scenario 3: Healthy setup -> hardware_ok
+  const report3 = analyzeHardwareSnapshot({
+    cameraMode: 'webrtc',
+    configuredPrinterName: 'DNP DS-RX1HS',
+    webcams: [{ name: 'EOS Webcam Utility', status: 'OK' }],
+    imagingDevices: [{ name: 'Canon EOS R50', status: 'OK' }],
+    browserCameras: [{ name: 'EOS Webcam Utility', status: 'OK' }],
+    printers: [
+      { name: 'Microsoft Print to PDF', isDefault: false, workOffline: false },
+      { name: 'DNP DS-RX1HS', isDefault: true, workOffline: false },
+    ],
+    processes: [{ name: 'chrome', pid: 100 }],
+  });
+  assert.equal(report3.severity, 'info');
+  assert.equal(report3.printers.physicalCount, 1);
+  assert.equal(report3.printers.configuredPrinterFound, true);
+  assert.equal(report3.diagnosis[0].code, 'hardware_ok');
+});
+
+test('heartbeat persists sanitized hardwareInventory with RBAC isolation and camera_in_use_conflict auto-recovers', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-hwdiag-test-'));
+  const db = openDatabase(path.join(tmpDir, 'test.sqlite'));
+  const mediaStore = createMediaStore(path.join(tmpDir, 'media'));
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://photobooth.example.com',
+      webhookSecret: 'whsec_test',
+      adminToken: ADMIN_TOKEN,
+      trustCloudflare: false,
+      enableRateLimit: false,
+      secureCookie: false,
+    },
+  });
+  const { server, baseUrl } = await startServer(app);
+
+  try {
+    const loginRes = await fetch(`${baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: ADMIN_TOKEN }),
+    });
+    assert.equal(loginRes.status, 200);
+    const adminCookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+    // Register Owner A (booth-hw-a) and Owner B (booth-hw-b)
+    const codeA = await (
+      await fetch(`${baseUrl}/api/admin/activation-codes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ note: 'Owner HW A' }),
+      })
+    ).json();
+    const regARes = await fetch(`${baseUrl}/api/admin/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        activationCode: codeA.code,
+        email: 'hw-a@example.com',
+        password: 'Password1234!',
+        displayName: 'Owner HW A',
+        boothName: 'Booth HW A',
+        boothId: 'booth-hw-a',
+      }),
+    });
+    assert.equal(regARes.status, 201);
+    const regAData = await regARes.json();
+    const boothTokenA = regAData.booth.deviceToken;
+    const ownerACookie = regARes.headers.get('set-cookie').split(';')[0];
+
+    const codeB = await (
+      await fetch(`${baseUrl}/api/admin/activation-codes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ note: 'Owner HW B' }),
+      })
+    ).json();
+    const regBRes = await fetch(`${baseUrl}/api/admin/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        activationCode: codeB.code,
+        email: 'hw-b@example.com',
+        password: 'Password1234!',
+        displayName: 'Owner HW B',
+        boothName: 'Booth HW B',
+        boothId: 'booth-hw-b',
+      }),
+    });
+    assert.equal(regBRes.status, 201);
+    const ownerBCookie = regBRes.headers.get('set-cookie').split(';')[0];
+
+    const sampleInventory = analyzeHardwareSnapshot({
+      cameraMode: 'webrtc',
+      configuredPrinterName: 'DNP DS-RX1HS',
+      bridgeVersion: '1.2.4+abc1234',
+      webcams: [{ name: 'Logitech BRIO', status: 'OK' }],
+      imagingDevices: [{ name: 'Canon EOS R50', status: 'OK' }],
+      printers: [
+        { name: 'DNP DS-RX1HS', isDefault: true, workOffline: false },
+        { name: 'Microsoft Print to PDF', isDefault: false, workOffline: false },
+      ],
+      processes: [{ name: 'EOSUtility3', pid: 9911 }],
+    });
+
+    // 1. Booth heartbeat persists hardwareInventory
+    const hbRes = await fetch(`${baseUrl}/api/booths/booth-hw-a/heartbeat`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${boothTokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        cameraReady: true,
+        printerReady: true,
+        bridgeVersion: '1.2.4+abc1234',
+        hardwareInventory: sampleInventory,
+      }),
+    });
+    assert.equal(hbRes.status, 200);
+
+    // 2. Owner A sees sanitized hardwareInventory in GET /api/admin/booths
+    const ownerABoothsRes = await fetch(`${baseUrl}/api/admin/booths`, {
+      headers: { Cookie: ownerACookie },
+    });
+    assert.equal(ownerABoothsRes.status, 200);
+    const ownerABoothsPayload = await ownerABoothsRes.json();
+    const ownerAList = Array.isArray(ownerABoothsPayload) ? ownerABoothsPayload : ownerABoothsPayload.booths;
+    const target = ownerAList.find((b) => b.id === 'booth-hw-a');
+    assert.ok(target);
+    assert.equal(target.hardwareStatus.hardwareInventory.cameras.webcamCount, 1);
+    assert.equal(target.hardwareStatus.hardwareInventory.cameras.imagingCount, 1);
+    assert.equal(target.hardwareStatus.hardwareInventory.printers.physicalCount, 1);
+    assert.equal(target.hardwareStatus.hardwareInventory.conflictProcesses.length, 1);
+    assert.equal(target.hardwareStatus.hardwareInventory.conflictProcesses[0].processName, 'EOSUtility3');
+
+    // 2b. Multi-tenant isolation: Owner B must NOT see Booth A's hardwareInventory
+    const ownerBBoothsRes = await fetch(`${baseUrl}/api/admin/booths`, {
+      headers: { Cookie: ownerBCookie },
+    });
+    assert.equal(ownerBBoothsRes.status, 200);
+    const ownerBBoothsPayload = await ownerBBoothsRes.json();
+    const ownerBList = Array.isArray(ownerBBoothsPayload) ? ownerBBoothsPayload : ownerBBoothsPayload.booths;
+    assert.equal(
+      ownerBList.some((b) => b.id === 'booth-hw-a'),
+      false,
+    );
+
+    // 3. camera_in_use_conflict event opens incident & camera_recovered resolves it automatically
+    const ev1 = await fetch(`${baseUrl}/api/booths/booth-hw-a/telemetry`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${boothTokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            category: 'camera',
+            severity: 'error',
+            code: 'camera_in_use_conflict',
+            message: 'พบโปรแกรมอื่นกำลังเปิดใช้/แย่งพอร์ตกล้องอยู่: Canon EOS Utility',
+          },
+        ],
+      }),
+    });
+    assert.equal(ev1.status, 202);
+
+    const openInc = db
+      .prepare(
+        `SELECT status, title FROM booth_incidents WHERE booth_id = 'booth-hw-a' AND code = 'camera_in_use_conflict'`,
+      )
+      .get();
+    assert.equal(openInc.status, 'open');
+    assert.ok(openInc.title.includes('แย่งใช้งานกล้อง'));
+
+    const ev2 = await fetch(`${baseUrl}/api/booths/booth-hw-a/telemetry`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${boothTokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            category: 'camera',
+            severity: 'info',
+            code: 'camera_recovered',
+            message: 'ไม่พบโปรแกรมแย่งใช้งานกล้องแล้ว',
+          },
+        ],
+      }),
+    });
+    assert.equal(ev2.status, 202);
+
+    const resolvedInc = db
+      .prepare(
+        `SELECT status, resolved_by FROM booth_incidents WHERE booth_id = 'booth-hw-a' AND code = 'camera_in_use_conflict'`,
+      )
+      .get();
+    assert.equal(resolvedInc.status, 'resolved');
+    assert.equal(resolvedInc.resolved_by, 'auto_recovery');
   } finally {
     app.closeRateLimiters();
     server.close();

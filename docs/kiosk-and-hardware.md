@@ -61,3 +61,24 @@ The Booth Bridge + Kiosk support three configurable camera modes (`cameraMode` i
 - **Asset Cache**: Booth config, branding images, categories, and frame PNG overlays are cached on local disk (`BRIDGE_DATA_DIR/cache`) so the Kiosk remains responsive even on slow venue Wi-Fi.
 - **Upload & Status Retry Queue**: If the venue internet drops right after capture, the bridge persists the session payload and media files locally (`BRIDGE_DATA_DIR/queue`) and retries with exponential backoff until the Central Service confirms receipt.
 - **No Native C++ Build on Booth PCs**: `src/bridge/` has its own `package.json` without `better-sqlite3` or `stripe`, requiring only Node.js `>= 22.5` on Windows.
+
+---
+
+## Automated Hardware Diagnostics & Camera-Conflict Detection (`src/bridge/diagnostics.mjs`)
+
+Designed so non-technical operators never need to open PowerShell or Device Manager to debug cameras or printers:
+
+- **What it scans (read-only)**:
+  - **Webcams / Video Capture Devices** (Windows `Camera` PnP class / macOS `SPCameraDataType`)
+  - **USB DSLR / Imaging Devices** (Windows `Image`/`WPD` class — detects Canon/Nikon/Sony cameras plugged via USB even before a Webcam driver is installed)
+  - **Browser Cameras** (`navigator.mediaDevices.enumerateDevices()` labels sent on manual scan from Kiosk Local Setup Modal)
+  - **Physical vs Virtual Printers** (separates real photo printers like DNP/Hiti/Canon SELPHY/Epson from `Microsoft Print to PDF`, `Fax`, `OneNote`, `XPS`)
+  - **Conflicting Apps Holding Camera Handles**: Detects `EOSUtility`, `digiCamControl`/`CameraControl` (flagged in `webrtc` mode, allowed in `dslr`/`hybrid` mode), `OBS`, `Zoom`, `Teams`, `WindowsCamera`, `ImagingEdge`, `Lightroom`, `CaptureOne`, etc.
+- **When it runs & logs automatically**:
+  - Every Bridge startup (including right after every OTA update, tagged with `bridgeVersion`)
+  - Every 15 minutes while idle (logs a new `system/hardware_scan` entry whenever attached devices or conflicting processes change)
+  - Automatically whenever Kiosk reports `camera_lost`, `camera_error`, or `dslr_capture_failed`
+  - On-demand via the 1-Click **"สแกนกล้อง & เครื่องพิมพ์ทั้งหมด"** button (`POST /api/local/diagnostics/scan`, PIN-protected)
+- **Where operators see it**:
+  - **Kiosk Local Setup Modal → Section 4**: Summary metrics, plain-Thai diagnosis with actionable `fixHint`, device lists, and daily JSONL local log viewer (`BRIDGE_DATA_DIR/logs/booth-YYYY-MM-DD.jsonl`).
+  - **Admin Dashboard → แจ้งเตือน & Log → ฮาร์ดแวร์ & กล้อง**: Live fleet view synced via `POST /api/booths/:boothId/heartbeat` (`status_json.hardwareInventory`), plus historical `hardware_scan` entries in Event Logs and automatic `camera_in_use_conflict` / `camera_recovered` alerts.

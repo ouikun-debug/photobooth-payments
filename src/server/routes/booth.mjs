@@ -86,12 +86,89 @@ export function createBoothRouter({
           }
         : undefined;
 
+    const rawInv =
+      status.hardwareInventory && typeof status.hardwareInventory === 'object'
+        ? status.hardwareInventory
+        : null;
+    const hardwareInventory = rawInv
+      ? {
+          scannedAt: String(rawInv.scannedAt || nowIso()).slice(0, 40),
+          platform: String(rawInv.platform || '').slice(0, 24),
+          bridgeVersion: String(rawInv.bridgeVersion || '').slice(0, 48),
+          cameraMode: String(rawInv.cameraMode || 'webrtc').slice(0, 24),
+          severity: String(rawInv.severity || 'info').slice(0, 16),
+          summaryLine: String(rawInv.summaryLine || '').slice(0, 320),
+          cameras: {
+            webcamCount: Math.max(0, Number(rawInv.cameras?.webcamCount || 0) || 0),
+            imagingCount: Math.max(0, Number(rawInv.cameras?.imagingCount || 0) || 0),
+            browserCameraCount: Math.max(0, Number(rawInv.cameras?.browserCameraCount || 0) || 0),
+            totalCameraCount: Math.max(0, Number(rawInv.cameras?.totalCameraCount || 0) || 0),
+            dslrReady: Boolean(rawInv.cameras?.dslrReady),
+            dslrMode: String(rawInv.cameras?.dslrMode || 'none').slice(0, 24),
+            webcams: (Array.isArray(rawInv.cameras?.webcams) ? rawInv.cameras.webcams : [])
+              .slice(0, 15)
+              .map((c) => ({
+                name: String(c?.name || '').slice(0, 120),
+                status: String(c?.status || 'OK').slice(0, 24),
+              })),
+            imagingDevices: (Array.isArray(rawInv.cameras?.imagingDevices)
+              ? rawInv.cameras.imagingDevices
+              : []
+            )
+              .slice(0, 15)
+              .map((c) => ({
+                name: String(c?.name || '').slice(0, 120),
+                status: String(c?.status || 'OK').slice(0, 24),
+              })),
+            browserCameras: (Array.isArray(rawInv.cameras?.browserCameras)
+              ? rawInv.cameras.browserCameras
+              : []
+            )
+              .slice(0, 15)
+              .map((c) => ({
+                name: String(c?.name || '').slice(0, 120),
+                status: String(c?.status || 'OK').slice(0, 24),
+              })),
+          },
+          printers: {
+            totalCount: Math.max(0, Number(rawInv.printers?.totalCount || 0) || 0),
+            physicalCount: Math.max(0, Number(rawInv.printers?.physicalCount || 0) || 0),
+            configuredPrinterName: String(rawInv.printers?.configuredPrinterName || '').slice(0, 120),
+            configuredPrinterFound: Boolean(rawInv.printers?.configuredPrinterFound),
+            list: (Array.isArray(rawInv.printers?.list) ? rawInv.printers.list : [])
+              .slice(0, 20)
+              .map((p) => ({
+                name: String(p?.name || '').slice(0, 120),
+                isDefault: Boolean(p?.isDefault),
+                workOffline: Boolean(p?.workOffline),
+                isVirtual: Boolean(p?.isVirtual),
+              })),
+          },
+          conflictProcesses: (Array.isArray(rawInv.conflictProcesses) ? rawInv.conflictProcesses : [])
+            .slice(0, 15)
+            .map((p) => ({
+              processName: String(p?.processName || '').slice(0, 80),
+              appLabel: String(p?.appLabel || p?.processName || '').slice(0, 80),
+              pid: Number(p?.pid || 0) || null,
+              reason: String(p?.reason || '').slice(0, 200),
+            })),
+          diagnosis: (Array.isArray(rawInv.diagnosis) ? rawInv.diagnosis : []).slice(0, 10).map((d) => ({
+            severity: String(d?.severity || 'info').slice(0, 16),
+            code: String(d?.code || '').slice(0, 64),
+            title: String(d?.title || '').slice(0, 160),
+            detail: String(d?.detail || '').slice(0, 300),
+            fixHint: String(d?.fixHint || '').slice(0, 320),
+          })),
+        }
+      : undefined;
+
     boothAuth.touchLastSeen(req.booth.id, {
       cameraReady: Boolean(status.cameraReady),
       printerReady: Boolean(status.printerReady),
       activeOrderId: typeof status.activeOrderId === 'string' ? status.activeOrderId : null,
       bridgeVersion: typeof status.bridgeVersion === 'string' ? status.bridgeVersion.slice(0, 48) : '1.0.0',
       ...(hardwareHealth ? { hardwareHealth } : {}),
+      ...(hardwareInventory ? { hardwareInventory } : {}),
       updatedAt: nowIso(),
     });
 
@@ -407,6 +484,18 @@ export function createBoothRouter({
       db.prepare(`UPDATE orders SET payment_intent_id = ? WHERE id = ?`).run(pi.id, orderId);
 
       const qr = pi.next_action?.promptpay_display_qr_code || {};
+      let localQrDataUrl = null;
+      if (qr.data) {
+        try {
+          localQrDataUrl = await QRCode.toDataURL(qr.data, {
+            width: 360,
+            margin: 2,
+            errorCorrectionLevel: 'M',
+          });
+        } catch {
+          localQrDataUrl = null;
+        }
+      }
       const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
       return res.status(201).json({
@@ -417,8 +506,9 @@ export function createBoothRouter({
         paymentIntentId: pi.id,
         pricing,
         qr: {
-          imageUrlPng: qr.image_url_png || null,
+          imageUrlPng: localQrDataUrl || qr.image_url_png || null,
           imageUrlSvg: qr.image_url_svg || null,
+          remoteImageUrlPng: qr.image_url_png || null,
           data: qr.data || null,
           hostedInstructionsUrl: qr.hosted_instructions_url || null,
         },
@@ -439,23 +529,118 @@ export function createBoothRouter({
     }
   });
 
-  // --- Get Order Status ---
-  router.get('/orders/:orderId', (req, res) => {
-    const order = db
-      .prepare(
-        `SELECT o.id, o.booth_id, o.category_id, o.frame_id, o.base_amount, o.extra_prints,
-           o.extra_print_amount, o.discount_amount, o.amount, o.currency, o.payment_method,
-           o.payment_status, o.fulfillment_status, o.created_at, o.paid_at, o.started_at,
-           o.completed_at, o.error, s.id AS session_id, s.download_token
-         FROM orders o
-         LEFT JOIN sessions s ON s.order_id = o.id
-         WHERE o.id = ? AND o.booth_id = ?`,
-      )
-      .get(req.params.orderId, req.booth.id);
+  // Throttled, deduplicated server-side Stripe reconciliation for pending PromptPay orders
+  const lastStripeSyncAt = new Map();
+  const stripeSyncInFlight = new Map();
 
+  async function syncPendingPromptPayOrder(order, force = false) {
+    if (
+      !order ||
+      order.payment_status !== 'pending' ||
+      order.payment_method !== 'promptpay' ||
+      !order.payment_intent_id ||
+      typeof stripe?.paymentIntents?.retrieve !== 'function'
+    ) {
+      return;
+    }
+    const minIntervalMs = force ? 1000 : 2000;
+    const now = Date.now();
+    const lastAt = lastStripeSyncAt.get(order.id) || 0;
+    if (now - lastAt < minIntervalMs) {
+      const existing = stripeSyncInFlight.get(order.id);
+      if (existing) await existing;
+      return;
+    }
+
+    if (lastStripeSyncAt.size > 500) {
+      for (const [k, ts] of lastStripeSyncAt.entries()) {
+        if (now - ts > 15 * 60 * 1000) lastStripeSyncAt.delete(k);
+      }
+    }
+    lastStripeSyncAt.set(order.id, now);
+
+    const run = (async () => {
+      try {
+        const pi = await stripe.paymentIntents.retrieve(order.payment_intent_id);
+        if (!pi) return;
+
+        if (pi.status === 'succeeded') {
+          const valid =
+            (!pi.metadata?.order_id || pi.metadata.order_id === order.id) &&
+            (!pi.metadata?.booth_id || pi.metadata.booth_id === order.booth_id) &&
+            pi.amount === order.amount &&
+            pi.currency === order.currency;
+          if (!valid) {
+            console.error('Stripe sync mismatch for pending order', {
+              orderId: order.id,
+              paymentIntentId: pi.id,
+            });
+            return;
+          }
+          db.prepare(
+            `UPDATE orders
+             SET payment_status = 'paid',
+                 fulfillment_status = 'ready',
+                 paid_at = COALESCE(paid_at, ?),
+                 error = NULL
+             WHERE id = ? AND payment_status = 'pending'`,
+          ).run(nowIso(), order.id);
+          lastStripeSyncAt.delete(order.id);
+        } else if (pi.status === 'canceled') {
+          db.transaction(() => {
+            const info = db
+              .prepare(
+                `UPDATE orders SET payment_status = 'expired', fulfillment_status = 'not_started'
+                 WHERE id = ? AND payment_status = 'pending'`,
+              )
+              .run(order.id);
+            if (info.changes > 0 && order.voucher_id) {
+              db.prepare(`UPDATE vouchers SET used_count = MAX(0, used_count - 1) WHERE id = ?`).run(
+                order.voucher_id,
+              );
+            }
+          })();
+          lastStripeSyncAt.delete(order.id);
+        }
+      } catch {
+        // Keep returning DB state smoothly on transient Stripe errors
+      } finally {
+        stripeSyncInFlight.delete(order.id);
+      }
+    })();
+
+    stripeSyncInFlight.set(order.id, run);
+    await run;
+  }
+
+  const selectOrderForBooth = db.prepare(
+    `SELECT o.id, o.booth_id, o.category_id, o.frame_id, o.base_amount, o.extra_prints,
+       o.extra_print_amount, o.discount_amount, o.amount, o.currency, o.payment_method,
+       o.payment_status, o.fulfillment_status, o.payment_intent_id, o.voucher_id,
+       o.created_at, o.paid_at, o.started_at, o.completed_at, o.error,
+       s.id AS session_id, s.download_token
+     FROM orders o
+     LEFT JOIN sessions s ON s.order_id = o.id
+     WHERE o.id = ? AND o.booth_id = ?`,
+  );
+
+  // --- Get Order Status (with fast server-side Stripe reconciliation when pending) ---
+  router.get('/orders/:orderId', async (req, res) => {
+    let order = selectOrderForBooth.get(req.params.orderId, req.booth.id);
     if (!order) return res.status(404).json({ error: 'order_not_found' });
+
+    if (
+      order.payment_status === 'pending' &&
+      order.payment_method === 'promptpay' &&
+      order.payment_intent_id
+    ) {
+      await syncPendingPromptPayOrder(order, req.query.sync === '1');
+      order = selectOrderForBooth.get(req.params.orderId, req.booth.id) || order;
+    }
+
+    const { payment_intent_id: _pi, voucher_id: _vid, ...publicOrder } = order;
     return res.json({
-      ...order,
+      ...publicOrder,
       download_url: order.download_token ? `${publicBaseUrl}/d/${order.download_token}` : null,
     });
   });
@@ -498,6 +683,21 @@ export function createBoothRouter({
       try {
         const pi = await stripe.paymentIntents.retrieve(order.payment_intent_id);
         if (pi.status === 'succeeded') {
+          const valid =
+            (!pi.metadata?.order_id || pi.metadata.order_id === order.id) &&
+            (!pi.metadata?.booth_id || pi.metadata.booth_id === order.booth_id) &&
+            pi.amount === order.amount &&
+            pi.currency === order.currency;
+          if (valid) {
+            db.prepare(
+              `UPDATE orders
+               SET payment_status = 'paid',
+                   fulfillment_status = 'ready',
+                   paid_at = COALESCE(paid_at, ?),
+                   error = NULL
+               WHERE id = ? AND payment_status = 'pending'`,
+            ).run(nowIso(), order.id);
+          }
           return res.status(409).json({ error: 'order_already_paid' });
         }
         if (pi.status === 'canceled') {

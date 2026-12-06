@@ -10,6 +10,7 @@ import { createPrinter } from './printer.mjs';
 import { createAssetCache } from './asset-cache.mjs';
 import { createEnvStore } from './env-store.mjs';
 import { createBoothTelemetry } from './telemetry.mjs';
+import { createHardwareDiagnostics } from './diagnostics.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
@@ -52,6 +53,7 @@ let runtimeEnv = initialEnv;
 let centralClient = null;
 let dslrAdapter = null;
 let printer = null;
+let hardwareDiag = null;
 
 function isConfiguredEnv(envObj) {
   return Boolean(envObj.CENTRAL_API_URL && envObj.BOOTH_ID && envObj.BOOTH_TOKEN);
@@ -74,6 +76,7 @@ function reloadRuntimeAdapters(envObj) {
     console.error('DSLR adapter config warning:', err.message);
     dslrAdapter = createDslrAdapter({ dslrApiUrl: 'http://127.0.0.1:5513' });
   }
+  hardwareDiag = createHardwareDiagnostics({ dslrAdapter, printer });
 
   if (isConfiguredEnv(envObj)) {
     const safeUrl = assertSafeCentralUrl(envObj.CENTRAL_API_URL);
@@ -106,8 +109,91 @@ let latestReleaseInfo = null;
 let lastOtaCheckAt = null;
 let otaUpdateInFlight = false;
 let latestPrinterHealth = null;
+let latestHardwareReport = null;
+let lastHardwareSignature = '';
+let lastHadCameraConflict = false;
 let lastReportedPrinterCode = 'ok';
 let lastDslrReady = true;
+
+function hardwareReportSignature(report) {
+  if (!report) return '';
+  return JSON.stringify({
+    v: report.bridgeVersion,
+    m: report.cameraMode,
+    w: (report.cameras?.webcams || []).map((c) => c.name),
+    i: (report.cameras?.imagingDevices || []).map((c) => c.name),
+    b: (report.cameras?.browserCameras || []).map((c) => c.name),
+    d: report.cameras?.dslrReady,
+    p: (report.printers?.list || []).map((p) => `${p.name}:${p.workOffline ? 'off' : 'on'}`),
+    c: (report.conflictProcesses || []).map((p) => p.processName),
+  });
+}
+
+async function runHardwareScan({ reason = 'periodic', logAlways = false, browserCameras = [] } = {}) {
+  if (!hardwareDiag) return null;
+  const cameraMode = latestBootstrap?.config?.studio?.cameraMode || 'webrtc';
+  const configuredPrinterName =
+    latestBootstrap?.config?.printer?.printerName || runtimeEnv.PRINTER_NAME || '';
+  const versionStr = buildInfo.commit ? `${buildInfo.version}+${buildInfo.commit}` : buildInfo.version;
+
+  const report = await hardwareDiag.scan({
+    cameraMode,
+    configuredPrinterName,
+    bridgeVersion: versionStr,
+    browserCameras,
+  });
+  latestHardwareReport = report;
+
+  const sig = hardwareReportSignature(report);
+  const changed = sig !== lastHardwareSignature;
+  if (logAlways || changed) {
+    lastHardwareSignature = sig;
+    telemetry.record({
+      category: 'system',
+      severity: report.severity === 'critical' || report.severity === 'error' ? 'warn' : 'info',
+      code: 'hardware_scan',
+      message: `[${reason}] ${report.summaryLine}`,
+      metadata: {
+        reason,
+        bridgeVersion: report.bridgeVersion,
+        cameraMode: report.cameraMode,
+        webcamCount: report.cameras.webcamCount,
+        imagingCount: report.cameras.imagingCount,
+        browserCameraCount: report.cameras.browserCameraCount,
+        webcamNames: report.cameras.webcams.map((c) => c.name),
+        imagingNames: report.cameras.imagingDevices.map((c) => c.name),
+        browserCameraNames: report.cameras.browserCameras.map((c) => c.name),
+        dslrReady: report.cameras.dslrReady,
+        physicalPrinterCount: report.printers.physicalCount,
+        totalPrinterCount: report.printers.totalCount,
+        printerNames: report.printers.list.map((p) => p.name),
+        conflictProcesses: report.conflictProcesses.map((c) => `${c.processName}(${c.pid || '-'})`),
+        diagnosisCodes: report.diagnosis.map((d) => d.code),
+      },
+    });
+  }
+
+  const hasConflict = report.conflictProcesses.length > 0;
+  if (hasConflict && !lastHadCameraConflict) {
+    const names = [...new Set(report.conflictProcesses.map((c) => c.appLabel || c.processName))].join(', ');
+    telemetry.record({
+      category: 'camera',
+      severity: 'error',
+      code: 'camera_in_use_conflict',
+      message: `พบโปรแกรมอื่นกำลังเปิดใช้/แย่งพอร์ตกล้องอยู่: ${names}`,
+      metadata: { conflictProcesses: report.conflictProcesses, cameraMode: report.cameraMode },
+    });
+  } else if (!hasConflict && lastHadCameraConflict) {
+    telemetry.record({
+      category: 'camera',
+      severity: 'info',
+      code: 'camera_recovered',
+      message: 'ไม่พบโปรแกรมแย่งใช้งานกล้องแล้ว',
+    });
+  }
+  lastHadCameraConflict = hasConflict;
+  return report;
+}
 
 // Short-lived loopback Setup UI unlock tokens (30 min TTL)
 const setupTokens = new Map();
@@ -376,20 +462,44 @@ app.post('/api/local/ota/apply', requireSetupUnlock, (_req, res) => {
 app.post('/api/local/events', (req, res) => {
   const rawList = Array.isArray(req.body?.events) ? req.body.events : req.body ? [req.body] : [];
   let recorded = 0;
+  let shouldScanHardware = false;
   for (const item of rawList.slice(0, 30)) {
     if (!item || typeof item !== 'object') continue;
+    const cat = item.category || 'kiosk_ui';
+    const code = item.code || 'kiosk_event';
     telemetry.record({
-      category: item.category || 'kiosk_ui',
+      category: cat,
       severity: item.severity || 'info',
-      code: item.code || 'kiosk_event',
+      code,
       message: item.message || '',
       orderId: item.orderId || activeOrderId || null,
       metadata: item.metadata || {},
       occurredAt: item.occurredAt || null,
     });
+    if (cat === 'camera' && ['camera_lost', 'camera_error', 'dslr_capture_failed'].includes(code)) {
+      shouldScanHardware = true;
+    }
     recorded += 1;
   }
+  if (shouldScanHardware) {
+    void runHardwareScan({ reason: 'camera_error_context', logAlways: true }).catch(() => {});
+  }
   return res.status(202).json({ ok: true, recorded });
+});
+
+app.post('/api/local/diagnostics/scan', requireSetupUnlock, async (req, res) => {
+  try {
+    const browserCameras = Array.isArray(req.body?.browserCameras) ? req.body.browserCameras : [];
+    const report = await runHardwareScan({
+      reason: 'manual_scan',
+      logAlways: true,
+      browserCameras,
+    });
+    void syncHeartbeat();
+    return res.json({ ok: true, report });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 app.get('/api/local/logs', requireSetupUnlock, async (req, res) => {
@@ -398,9 +508,13 @@ app.get('/api/local/logs', requireSetupUnlock, async (req, res) => {
     latestBootstrap?.config?.printer?.printerName || '',
   );
   latestPrinterHealth = printerHealth;
+  if (!latestHardwareReport) {
+    await runHardwareScan({ reason: 'diagnostics_open', logAlways: false }).catch(() => {});
+  }
   return res.json({
     logs: telemetry.getRecentLogs(limit),
     printerHealth,
+    hardwareReport: latestHardwareReport,
     queuedUploads: centralClient ? centralClient.queuedCount() : 0,
   });
 });
@@ -568,9 +682,10 @@ app.post('/api/orders', async (req, res) => {
 app.get('/api/orders/:orderId', async (req, res) => {
   if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   try {
+    const syncSuffix = req.query.sync === '1' ? '?sync=1' : '';
     const data = await centralClient.request(
-      centralClient.boothPath(`/orders/${encodeURIComponent(req.params.orderId)}`),
-      { timeoutMs: 8000 },
+      centralClient.boothPath(`/orders/${encodeURIComponent(req.params.orderId)}${syncSuffix}`),
+      { timeoutMs: 6000 },
     );
     if (['failed', 'expired', 'refunded'].includes(data.payment_status) && activeOrderId === data.id) {
       activeOrderId = null;
@@ -610,6 +725,11 @@ app.delete('/api/orders/:orderId', async (req, res) => {
     }
     return res.json(data);
   } catch (err) {
+    // Release local booth lock if Central confirms the order is no longer pending (404/409)
+    if ((err.status === 404 || err.status === 409) && activeOrderId === req.params.orderId) {
+      activeOrderId = null;
+      activeOrderStartedAt = 0;
+    }
     return res.status(err.status || 502).json({ error: err.message });
   }
 });
@@ -853,6 +973,7 @@ async function syncHeartbeat() {
           queuedUploads: centralClient.queuedCount(),
           diskFreeMb,
         },
+        ...(latestHardwareReport ? { hardwareInventory: latestHardwareReport } : {}),
       },
       timeoutMs: 8000,
     });
@@ -900,6 +1021,18 @@ const otaCheckTimer = setInterval(
 );
 otaCheckTimer.unref();
 
+// Periodic hardware inventory & camera-conflict scan every 15 minutes (only while idle)
+const hardwareScanTimer = setInterval(
+  () => {
+    clearStaleActiveOrder();
+    if (!stopped && !activeOrderId) {
+      void runHardwareScan({ reason: 'periodic', logAlways: false }).catch(() => {});
+    }
+  },
+  15 * 60 * 1000,
+);
+hardwareScanTimer.unref();
+
 const server = app.listen(port, '127.0.0.1', () => {
   const addr = server.address();
   if (addr && typeof addr === 'object') {
@@ -914,6 +1047,16 @@ const server = app.listen(port, '127.0.0.1', () => {
     }),
   );
   syncHeartbeat();
+  // Run initial full hardware scan (logs real cameras, printers, and conflicting apps on every start/update)
+  setTimeout(() => {
+    if (!stopped) {
+      void runHardwareScan({ reason: 'startup', logAlways: true })
+        .then(() => {
+          if (!stopped) syncHeartbeat();
+        })
+        .catch(() => {});
+    }
+  }, 2500).unref();
   setTimeout(() => {
     if (!stopped && centralClient) checkOtaManifest();
   }, 5000).unref();
@@ -924,6 +1067,7 @@ function shutdown(signal) {
   stopped = true;
   clearInterval(heartbeatTimer);
   clearInterval(otaCheckTimer);
+  clearInterval(hardwareScanTimer);
   telemetry.stop();
   activeOrderId = null;
   console.log(JSON.stringify({ event: 'bridge_shutdown', signal }));

@@ -71,6 +71,7 @@ export default function App() {
   const [activeOrder, setActiveOrder] = useState<CreateOrderResponse | null>(null);
   const [fallbackQrDataUrl, setFallbackQrDataUrl] = useState<string>('');
   const [payBusy, setPayBusy] = useState(false);
+  const [payChecking, setPayChecking] = useState(false);
   const [payError, setPayError] = useState<string | null>(null);
   const [qrSecondsLeft, setQrSecondsLeft] = useState<number>(0);
 
@@ -95,6 +96,7 @@ export default function App() {
   const [idleCountdown, setIdleCountdown] = useState<number>(0);
 
   const pollTimerRef = useRef<number | null>(null);
+  const pollSeqRef = useRef<number>(0);
   const initialPromoCheckedRef = useRef<boolean>(false);
 
   const loadBootstrap = useCallback(async () => {
@@ -175,8 +177,9 @@ export default function App() {
   }, [appliedVoucher, extraPrints, selectedCategory]);
 
   const stopPolling = useCallback(() => {
+    pollSeqRef.current += 1;
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
   }, []);
@@ -225,6 +228,11 @@ export default function App() {
   const startCaptureForOrder = useCallback(
     async (orderId: string) => {
       stopPolling();
+      setActiveOrder((prev) =>
+        prev && prev.orderId === orderId
+          ? { ...prev, paymentStatus: 'paid', fulfillmentStatus: 'ready' }
+          : prev,
+      );
       reportUxStep('payment_paid', {}, orderId);
       reportUxStep('capture_started', {}, orderId);
       await bridgeApi(`/api/orders/${encodeURIComponent(orderId)}/status`, {
@@ -238,36 +246,52 @@ export default function App() {
     [stopPolling],
   );
 
-  // Poll pending PromptPay order continuously until terminal state
+  // Check order status once (supports immediate server-side Stripe sync)
+  const checkOrderStatusOnce = useCallback(
+    async (orderId: string, forceSync = false): Promise<'paid' | 'terminal' | 'pending'> => {
+      const qs = forceSync ? '?sync=1' : '';
+      const st = await bridgeApi<OrderStatusResponse>(`/api/orders/${encodeURIComponent(orderId)}${qs}`);
+      if (st.payment_status === 'paid') {
+        stopPolling();
+        await startCaptureForOrder(orderId);
+        return 'paid';
+      }
+      if (['failed', 'expired', 'refunded'].includes(st.payment_status)) {
+        stopPolling();
+        reportUxStep(st.payment_status === 'expired' ? 'payment_expired' : 'payment_canceled', {}, orderId);
+        setActiveOrder(null);
+        setPayError(
+          st.payment_status === 'expired'
+            ? 'QR หมดเวลาชำระเงิน กรุณาสร้าง QR ใหม่'
+            : 'การชำระเงินไม่สำเร็จ กรุณาลองใหม่',
+        );
+        return 'terminal';
+      }
+      return 'pending';
+    },
+    [startCaptureForOrder, stopPolling],
+  );
+
+  // Poll pending PromptPay order sequentially (no overlapping requests) until terminal state
   const startOrderPolling = useCallback(
     (orderId: string) => {
       stopPolling();
-      pollTimerRef.current = window.setInterval(async () => {
+      const seq = pollSeqRef.current;
+      const tick = async () => {
+        if (pollSeqRef.current !== seq) return;
         try {
-          const st = await bridgeApi<OrderStatusResponse>(`/api/orders/${encodeURIComponent(orderId)}`);
-          if (st.payment_status === 'paid') {
-            stopPolling();
-            await startCaptureForOrder(orderId);
-          } else if (['failed', 'expired', 'refunded'].includes(st.payment_status)) {
-            stopPolling();
-            reportUxStep(
-              st.payment_status === 'expired' ? 'payment_expired' : 'payment_canceled',
-              {},
-              orderId,
-            );
-            setActiveOrder(null);
-            setPayError(
-              st.payment_status === 'expired'
-                ? 'QR หมดเวลาชำระเงิน กรุณาสร้าง QR ใหม่'
-                : 'การชำระเงินไม่สำเร็จ กรุณาลองใหม่',
-            );
-          }
+          const outcome = await checkOrderStatusOnce(orderId, false);
+          if (outcome !== 'pending' || pollSeqRef.current !== seq) return;
         } catch {
           // Keep polling on transient network blip
         }
-      }, 1500);
+        if (pollSeqRef.current === seq) {
+          pollTimerRef.current = window.setTimeout(tick, 1200);
+        }
+      };
+      pollTimerRef.current = window.setTimeout(tick, 1200);
     },
-    [startCaptureForOrder, stopPolling],
+    [checkOrderStatusOnce, stopPolling],
   );
 
   // Create PromptPay QR order
@@ -298,8 +322,13 @@ export default function App() {
           return;
         }
 
-        if (order.qr && !order.qr.imageUrlPng && !order.qr.imageUrlSvg && order.qr.data) {
-          const dataUrl = await QRCode.toDataURL(order.qr.data, { width: 320, margin: 1 });
+        const hasInlineDataUrl = Boolean(order.qr?.imageUrlPng?.startsWith('data:'));
+        if (order.qr?.data && !hasInlineDataUrl) {
+          const dataUrl = await QRCode.toDataURL(order.qr.data, {
+            width: 360,
+            margin: 2,
+            errorCorrectionLevel: 'M',
+          });
           setFallbackQrDataUrl(dataUrl);
         } else {
           setFallbackQrDataUrl('');
@@ -1245,7 +1274,10 @@ export default function App() {
                           </div>
                           <img
                             src={
-                              activeOrder.qr.imageUrlPng || activeOrder.qr.imageUrlSvg || fallbackQrDataUrl
+                              fallbackQrDataUrl ||
+                              activeOrder.qr.imageUrlPng ||
+                              activeOrder.qr.imageUrlSvg ||
+                              ''
                             }
                             alt="PromptPay QR"
                           />
@@ -1255,13 +1287,32 @@ export default function App() {
                           <div className="qr-timer-bar">
                             <div
                               className="qr-timer-fill"
-                              style={{ width: `${Math.min(100, Math.max(0, (qrSecondsLeft / 300) * 100))}%` }}
+                              style={{ width: `${Math.min(100, Math.max(0, (qrSecondsLeft / 600) * 100))}%` }}
                             />
                           </div>
                           <div style={{ fontSize: 13, color: '#475569', marginTop: 6 }}>
                             เหลือเวลา {Math.floor(qrSecondsLeft / 60)}:
                             {String(qrSecondsLeft % 60).padStart(2, '0')} นาที · เริ่มถ่ายอัตโนมัติหลังชำระ
                           </div>
+                          <button
+                            type="button"
+                            className="btn secondary"
+                            style={{ marginTop: 10, minHeight: 40, padding: '6px 16px', fontSize: 14 }}
+                            disabled={payChecking}
+                            onClick={async () => {
+                              if (!activeOrder) return;
+                              setPayChecking(true);
+                              try {
+                                await checkOrderStatusOnce(activeOrder.orderId, true);
+                              } catch {
+                                // ignore transient error
+                              } finally {
+                                setPayChecking(false);
+                              }
+                            }}
+                          >
+                            <RefreshCw size={15} /> {payChecking ? 'กำลังตรวจสอบ...' : 'โอนแล้ว? ตรวจสอบทันที'}
+                          </button>
                         </div>
                       ) : (
                         <button

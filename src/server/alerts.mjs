@@ -88,6 +88,18 @@ export const INCIDENT_CODE_META = {
     category: 'camera',
     alertType: 'hardware',
   },
+  camera_in_use_conflict: {
+    title: 'พบโปรแกรมอื่นกำลังแย่งใช้งานกล้อง',
+    defaultSeverity: 'error',
+    category: 'camera',
+    alertType: 'hardware',
+  },
+  dslr_usb_only_in_webrtc_mode: {
+    title: 'พบกล้อง DSLR USB แต่ยังไม่มีไดรเวอร์ Webcam',
+    defaultSeverity: 'error',
+    category: 'camera',
+    alertType: 'hardware',
+  },
   booth_offline: {
     title: 'ตู้ออฟไลน์ขาดการติดต่อ',
     defaultSeverity: 'critical',
@@ -124,7 +136,13 @@ const RECOVERY_MAP = {
     'spooler_stuck_job',
   ],
   paper_roll_reset: ['paper_out', 'paper_low', 'ribbon_out', 'ribbon_low'],
-  camera_recovered: ['camera_lost', 'camera_error', 'dslr_capture_failed'],
+  camera_recovered: [
+    'camera_lost',
+    'camera_error',
+    'dslr_capture_failed',
+    'camera_in_use_conflict',
+    'dslr_usb_only_in_webrtc_mode',
+  ],
   booth_online: ['booth_offline'],
 };
 

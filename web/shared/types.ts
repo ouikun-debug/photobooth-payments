@@ -186,6 +186,50 @@ export interface HardwareWarning {
   message: string;
 }
 
+export interface HardwareDiagnosisItem {
+  severity: 'info' | 'warn' | 'error' | 'critical';
+  code: string;
+  title: string;
+  detail: string;
+  fixHint: string;
+}
+
+export interface HardwareConflictProcess {
+  processName: string;
+  appLabel: string;
+  pid: number | null;
+  reason: string;
+}
+
+export interface HardwareInventoryReport {
+  scannedAt: string;
+  platform: string;
+  bridgeVersion: string;
+  cameraMode: string;
+  severity: 'info' | 'warn' | 'error' | 'critical';
+  summaryLine: string;
+  cameras: {
+    webcamCount: number;
+    imagingCount: number;
+    browserCameraCount: number;
+    totalCameraCount: number;
+    dslrReady: boolean;
+    dslrMode: string;
+    webcams: Array<{ name: string; status: string }>;
+    imagingDevices: Array<{ name: string; status: string }>;
+    browserCameras: Array<{ name: string; status: string }>;
+  };
+  printers: {
+    totalCount: number;
+    physicalCount: number;
+    configuredPrinterName: string;
+    configuredPrinterFound: boolean;
+    list: Array<{ name: string; isDefault: boolean; workOffline: boolean; isVirtual: boolean }>;
+  };
+  conflictProcesses: HardwareConflictProcess[];
+  diagnosis: HardwareDiagnosisItem[];
+}
+
 export interface BridgeReadiness {
   ready: boolean;
   setupRequired?: boolean;
