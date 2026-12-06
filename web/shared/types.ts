@@ -3,6 +3,25 @@ export interface TutorialStep {
   description: string;
 }
 
+export type KioskThemePreset = 'korean-cream' | 'pastel-brutal' | 'y2k-chrome' | 'editorial-noir';
+export type KioskButtonStyle = 'pill' | 'rounded' | 'brutal' | 'glass';
+export type KioskFontStyle = 'modern-sans' | 'editorial-serif' | 'playful-rounded' | 'mono-retro';
+export type KioskLayoutOrientation = 'portrait' | 'landscape' | 'auto';
+
+export interface KioskUiConfig {
+  themePreset: KioskThemePreset;
+  layoutOrientation: KioskLayoutOrientation;
+  buttonStyle: KioskButtonStyle;
+  fontStyle: KioskFontStyle;
+  overlayOpacity: number;
+  touchAnywhereToStart: boolean;
+  showWelcomeShowcase: boolean;
+  showWelcomeText: boolean;
+  showPriceBadge: boolean;
+  soundEnabled: boolean;
+  dateStampDefault: boolean;
+}
+
 export interface BoothConfig {
   branding: {
     brandName: string;
@@ -20,6 +39,7 @@ export interface BoothConfig {
     startButtonColor: string;
     startButtonPosition: 'bottom' | 'center' | 'left' | 'right';
   };
+  kioskUi?: KioskUiConfig;
   promoPopup: {
     enabled: boolean;
     title: string;

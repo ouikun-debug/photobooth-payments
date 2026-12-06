@@ -2349,3 +2349,104 @@ test('health build info resolves BUILD_COMMIT / GIT_COMMIT / .build-commit / ver
   assert.equal(health.version, '1.2.3');
   assert.equal(health.commit, 'a1b2c3d');
 });
+
+test('dslrBooth Gen Z kioskUi config: korean-cream defaults, global update, per-booth override, and booth bootstrap delivery', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  // 1. Default global settings include Korean Minimal preset & Gen Z kioskUi defaults
+  const initSettings = await (
+    await fetch(`${env.baseUrl}/api/admin/settings`, { headers: adminHeaders })
+  ).json();
+  assert.equal(initSettings.config.kioskUi.themePreset, 'korean-cream');
+  assert.equal(initSettings.config.kioskUi.layoutOrientation, 'landscape');
+  assert.equal(initSettings.config.kioskUi.buttonStyle, 'pill');
+  assert.equal(initSettings.config.kioskUi.touchAnywhereToStart, true);
+  assert.equal(initSettings.config.kioskUi.showWelcomeShowcase, true);
+  assert.equal(initSettings.config.kioskUi.soundEnabled, true);
+  assert.equal(initSettings.config.kioskUi.dateStampDefault, true);
+
+  // 2. Provision two booths
+  const b1 = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-cream', name: 'Siam Cream Booth' }),
+    })
+  ).json();
+  const b2 = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-y2k', name: 'Night Club Y2K Booth' }),
+    })
+  ).json();
+
+  // 3. Global update to pastel-brutal applies to booth-cream
+  const globalPut = await fetch(`${env.baseUrl}/api/admin/settings`, {
+    method: 'PUT',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      kioskUi: {
+        themePreset: 'pastel-brutal',
+        buttonStyle: 'brutal',
+        fontStyle: 'playful-rounded',
+        overlayOpacity: 14,
+      },
+    }),
+  });
+  assert.equal(globalPut.status, 200);
+
+  // 4. Booth-specific override on booth-y2k does not affect booth-cream
+  const patchB2 = await fetch(`${env.baseUrl}/api/admin/booths/booth-y2k`, {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      configOverride: {
+        kioskUi: {
+          themePreset: 'y2k-chrome',
+          layoutOrientation: 'portrait',
+          buttonStyle: 'glass',
+          fontStyle: 'mono-retro',
+          overlayOpacity: 48,
+          touchAnywhereToStart: false,
+          showWelcomeText: false,
+          soundEnabled: false,
+          dateStampDefault: false,
+        },
+      },
+    }),
+  });
+  assert.equal(patchB2.status, 200);
+
+  // 5. Verify both booths receive their exact effective kioskUi config on /config
+  const boot1 = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-cream/config`, {
+      headers: { Authorization: `Bearer ${b1.deviceToken}` },
+    })
+  ).json();
+  assert.equal(boot1.config.kioskUi.themePreset, 'pastel-brutal');
+  assert.equal(boot1.config.kioskUi.layoutOrientation, 'landscape');
+  assert.equal(boot1.config.kioskUi.buttonStyle, 'brutal');
+  assert.equal(boot1.config.kioskUi.touchAnywhereToStart, true);
+
+  const boot2 = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-y2k/config`, {
+      headers: { Authorization: `Bearer ${b2.deviceToken}` },
+    })
+  ).json();
+  assert.equal(boot2.config.kioskUi.themePreset, 'y2k-chrome');
+  assert.equal(boot2.config.kioskUi.layoutOrientation, 'portrait');
+  assert.equal(boot2.config.kioskUi.buttonStyle, 'glass');
+  assert.equal(boot2.config.kioskUi.fontStyle, 'mono-retro');
+  assert.equal(boot2.config.kioskUi.overlayOpacity, 48);
+  assert.equal(boot2.config.kioskUi.touchAnywhereToStart, false);
+  assert.equal(boot2.config.kioskUi.showWelcomeText, false);
+  assert.equal(boot2.config.kioskUi.soundEnabled, false);
+  assert.equal(boot2.config.kioskUi.dateStampDefault, false);
+});

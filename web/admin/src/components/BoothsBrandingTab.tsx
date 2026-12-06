@@ -1,8 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Copy, KeyRound, Loader2, Plus, Power, Save, Trash2, Upload, X } from 'lucide-react';
+import {
+  Camera,
+  CheckCircle2,
+  Copy,
+  KeyRound,
+  Loader2,
+  Plus,
+  Power,
+  Save,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { adminApi, uploadBrandAsset } from '../api';
 import { readFileAsDataUrl } from '../../../shared/format';
-import type { AuthRole, BoothConfig } from '../../../shared/types';
+import { getContrastTextColor, KIOSK_THEME_PRESETS, resolveKioskUi } from '../../../shared/kioskThemes';
+import type {
+  AuthRole,
+  BoothConfig,
+  KioskButtonStyle,
+  KioskFontStyle,
+  KioskLayoutOrientation,
+  KioskThemePreset,
+  KioskUiConfig,
+} from '../../../shared/types';
 
 interface BoothRecord {
   id: string;
@@ -378,358 +400,659 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
             </div>
 
             <div className="stack">
-              {activeSubTab === 'branding' && (
-                <>
-                  <h3>แบรนด์และสี (Branding)</h3>
-                  <div className="grid-2">
-                    <div className="field">
-                      <label>ชื่อแบรนด์</label>
-                      <input
-                        value={draft.branding.brandName}
-                        onChange={(e) =>
-                          setDraft({ ...draft, branding: { ...draft.branding, brandName: e.target.value } })
-                        }
-                      />
-                    </div>
-                    <div className="row">
-                      <div className="field">
-                        <label>สีพื้นหลัง</label>
-                        <input
-                          type="color"
-                          value={draft.branding.backgroundColor}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              branding: { ...draft.branding, backgroundColor: e.target.value },
-                            })
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label>สีหลัก (Primary)</label>
-                        <input
-                          type="color"
-                          value={draft.branding.primaryColor}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              branding: { ...draft.branding, primaryColor: e.target.value },
-                            })
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label>สีรอง (Secondary)</label>
-                        <input
-                          type="color"
-                          value={draft.branding.secondaryColor}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              branding: { ...draft.branding, secondaryColor: e.target.value },
-                            })
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label>สีตัวอักษร</label>
-                        <input
-                          type="color"
-                          value={draft.branding.textColor}
-                          onChange={(e) =>
-                            setDraft({ ...draft, branding: { ...draft.branding, textColor: e.target.value } })
-                          }
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="grid-2">
-                    <div className="field">
-                      <label>โลโก้แบรนด์ (PNG/WebP)</label>
-                      <div className="row">
-                        <input
-                          style={{ flex: 1 }}
-                          value={draft.branding.logoUrl}
-                          onChange={(e) =>
-                            setDraft({ ...draft, branding: { ...draft.branding, logoUrl: e.target.value } })
-                          }
-                          placeholder="/assets/branding/..."
-                        />
-                        <label className="secondary" style={{ cursor: 'pointer' }}>
-                          <input
-                            type="file"
-                            accept="image/*"
-                            style={{ display: 'none' }}
-                            onChange={(e) =>
-                              handleImageUpload(e.target.files?.[0], 'logo', (url) =>
-                                setDraft((d) =>
-                                  d ? { ...d, branding: { ...d.branding, logoUrl: url } } : d,
-                                ),
-                              )
-                            }
-                          />
-                          <span className="badge" style={{ padding: '7px 10px' }}>
-                            <Upload size={12} /> อัปโหลด
+              {(activeSubTab === 'branding' || activeSubTab === 'welcome') &&
+                (() => {
+                  const ui = resolveKioskUi(draft);
+                  const btnBg = draft.welcome.startButtonColor || draft.branding.primaryColor;
+                  const btnFg = getContrastTextColor(btnBg);
+                  const fontCssMap: Record<KioskFontStyle, string> = {
+                    'modern-sans': 'Inter, "Noto Sans Thai", system-ui, sans-serif',
+                    'editorial-serif': 'Georgia, "Times New Roman", "Noto Serif Thai", serif',
+                    'playful-rounded':
+                      '"SF Pro Rounded", ui-rounded, "Noto Sans Thai", system-ui, sans-serif',
+                    'mono-retro': 'ui-monospace, "SF Mono", Menlo, monospace',
+                  };
+                  const btnRadius =
+                    ui.buttonStyle === 'pill' || ui.buttonStyle === 'glass'
+                      ? 999
+                      : ui.buttonStyle === 'brutal'
+                        ? 10
+                        : 12;
+                  return (
+                    <div className="kiosk-preview-wrap">
+                      <div className="between" style={{ marginBottom: 8 }}>
+                        <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--muted)' }}>
+                          <Sparkles size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                          LIVE KIOSK PREVIEW (ตัวอย่างหน้าตู้จริงแบบเรียลไทม์)
+                        </span>
+                        <div className="row" style={{ gap: 6 }}>
+                          <span className="badge">
+                            {ui.layoutOrientation === 'portrait'
+                              ? 'แนวตั้ง (Portrait)'
+                              : ui.layoutOrientation === 'landscape'
+                                ? 'แนวนอน (Landscape)'
+                                : 'อัตโนมัติ (Auto)'}
                           </span>
-                        </label>
+                          <span className="badge">{ui.themePreset}</span>
+                        </div>
                       </div>
-                    </div>
-                    <div className="field">
-                      <label>ภาพพื้นหลังหน้า Welcome</label>
-                      <div className="row">
-                        <input
-                          style={{ flex: 1 }}
-                          value={draft.branding.backgroundUrl}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              branding: { ...draft.branding, backgroundUrl: e.target.value },
-                            })
-                          }
-                          placeholder="/assets/branding/..."
-                        />
-                        <label style={{ cursor: 'pointer' }}>
-                          <input
-                            type="file"
-                            accept="image/*"
-                            style={{ display: 'none' }}
-                            onChange={(e) =>
-                              handleImageUpload(e.target.files?.[0], 'bg', (url) =>
-                                setDraft((d) =>
-                                  d ? { ...d, branding: { ...d.branding, backgroundUrl: url } } : d,
-                                ),
-                              )
-                            }
+                      <div
+                        className={`kiosk-mini-screen pos-${draft.welcome.startButtonPosition} ${
+                          ui.layoutOrientation === 'portrait' ? 'orient-portrait' : ''
+                        }`}
+                        style={{
+                          backgroundColor: draft.branding.backgroundColor,
+                          backgroundImage: draft.branding.backgroundUrl
+                            ? `url("${draft.branding.backgroundUrl}")`
+                            : undefined,
+                          color: draft.branding.textColor,
+                        }}
+                      >
+                        {draft.branding.backgroundUrl && ui.overlayOpacity > 0 && (
+                          <div
+                            className="kiosk-mini-dim"
+                            style={{ background: `rgba(10,14,24,${ui.overlayOpacity / 100})` }}
                           />
-                          <span className="badge" style={{ padding: '7px 10px' }}>
-                            <Upload size={12} /> อัปโหลด
-                          </span>
-                        </label>
-                      </div>
-                    </div>
-                  </div>
-                </>
-              )}
+                        )}
+                        <div className="kiosk-mini-content">
+                          {draft.branding.logoUrl ? (
+                            <img src={draft.branding.logoUrl} alt="" className="kiosk-mini-logo" />
+                          ) : (
+                            ui.showWelcomeText && (
+                              <span className="kiosk-mini-chip">{draft.branding.brandName}</span>
+                            )
+                          )}
 
-              {activeSubTab === 'welcome' && (
-                <>
-                  <h3>หน้า Welcome, ป็อปอัปโปรโมชัน และขั้นตอนการใช้งาน</h3>
-                  <div className="grid-2">
-                    <div className="field">
-                      <label>หัวข้อหลัก (Welcome Title)</label>
-                      <input
-                        value={draft.welcome.title}
-                        onChange={(e) =>
-                          setDraft({ ...draft, welcome: { ...draft.welcome, title: e.target.value } })
-                        }
-                      />
-                    </div>
-                    <div className="field">
-                      <label>คำอธิบายรอง (Subtitle)</label>
-                      <input
-                        value={draft.welcome.subtitle}
-                        onChange={(e) =>
-                          setDraft({ ...draft, welcome: { ...draft.welcome, subtitle: e.target.value } })
-                        }
-                      />
-                    </div>
-                    <div className="field">
-                      <label>ข้อความบนปุ่มเริ่ม</label>
-                      <input
-                        value={draft.welcome.startButtonText}
-                        onChange={(e) =>
-                          setDraft({
-                            ...draft,
-                            welcome: { ...draft.welcome, startButtonText: e.target.value },
-                          })
-                        }
-                      />
-                    </div>
-                    <div className="row">
-                      <div className="field">
-                        <label>สีปุ่มเริ่ม</label>
-                        <input
-                          type="color"
-                          value={draft.welcome.startButtonColor}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              welcome: { ...draft.welcome, startButtonColor: e.target.value },
-                            })
-                          }
-                        />
-                      </div>
-                      <div className="field" style={{ flex: 1 }}>
-                        <label>ตำแหน่งปุ่มเริ่ม</label>
-                        <select
-                          value={draft.welcome.startButtonPosition}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              welcome: {
-                                ...draft.welcome,
-                                startButtonPosition: e.target
-                                  .value as BoothConfig['welcome']['startButtonPosition'],
-                              },
-                            })
-                          }
-                        >
-                          <option value="bottom">ด้านล่างตรงกลาง (Bottom)</option>
-                          <option value="center">กลางหน้าจอ (Center)</option>
-                          <option value="left">ชิดซ้าย (Left)</option>
-                          <option value="right">ชิดขวา (Right)</option>
-                        </select>
-                      </div>
-                    </div>
-                  </div>
+                          {ui.showWelcomeText && (
+                            <div>
+                              <div
+                                className="kiosk-mini-title"
+                                style={{ fontFamily: fontCssMap[ui.fontStyle] }}
+                              >
+                                {draft.welcome.title || 'SNAP YOUR MOMENT'}
+                              </div>
+                              {draft.welcome.subtitle && (
+                                <div className="kiosk-mini-sub">{draft.welcome.subtitle}</div>
+                              )}
+                              {ui.showPriceBadge && (
+                                <div className="kiosk-mini-price">เริ่มต้น ฿100 · PromptPay / คูปอง</div>
+                              )}
+                            </div>
+                          )}
 
-                  <h3>3. แบนเนอร์โปรโมชัน Pop-up</h3>
-                  <label className="row" style={{ cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={draft.promoPopup.enabled}
-                      onChange={(e) =>
-                        setDraft({ ...draft, promoPopup: { ...draft.promoPopup, enabled: e.target.checked } })
-                      }
-                    />
-                    <span>แสดง Pop-up โปรโมชันบนหน้า Welcome</span>
-                  </label>
-                  {draft.promoPopup.enabled && (
-                    <div className="grid-2">
-                      <div className="field">
-                        <label>หัวข้อ Pop-up</label>
-                        <input
-                          value={draft.promoPopup.title}
-                          onChange={(e) =>
-                            setDraft({ ...draft, promoPopup: { ...draft.promoPopup, title: e.target.value } })
-                          }
-                        />
+                          <div>
+                            <span
+                              className="kiosk-mini-btn"
+                              style={{
+                                background: btnBg,
+                                color: btnFg,
+                                borderRadius: btnRadius,
+                                border:
+                                  ui.buttonStyle === 'brutal'
+                                    ? '2px solid #111827'
+                                    : ui.buttonStyle === 'glass'
+                                      ? '1px solid rgba(255,255,255,0.4)'
+                                      : 'none',
+                                boxShadow: ui.buttonStyle === 'brutal' ? '3px 3px 0 #111827' : 'none',
+                              }}
+                            >
+                              <Camera size={12} /> {draft.welcome.startButtonText || 'แตะเพื่อเริ่มถ่ายรูป'}
+                            </span>
+                            {ui.touchAnywhereToStart && (
+                              <div className="kiosk-mini-hint">TAP ANYWHERE TO START</div>
+                            )}
+                          </div>
+                        </div>
+
+                        {ui.showWelcomeShowcase && draft.welcome.startButtonPosition !== 'right' && (
+                          <div className="kiosk-mini-showcase" aria-hidden="true">
+                            <div className="kiosk-mini-strip a">
+                              <span />
+                              <span />
+                              <span />
+                            </div>
+                            <div className="kiosk-mini-strip b">
+                              <span />
+                              <span />
+                              <span />
+                            </div>
+                          </div>
+                        )}
                       </div>
-                      <div className="field">
-                        <label>ข้อความปุ่มปิด</label>
-                        <input
-                          value={draft.promoPopup.ctaText}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              promoPopup: { ...draft.promoPopup, ctaText: e.target.value },
-                            })
-                          }
-                        />
+                    </div>
+                  );
+                })()}
+
+              {activeSubTab === 'branding' &&
+                (() => {
+                  const ui = resolveKioskUi(draft);
+                  const patchUi = (patch: Partial<KioskUiConfig>) =>
+                    setDraft({ ...draft, kioskUi: { ...ui, ...patch } });
+                  const applyPreset = (presetId: KioskThemePreset) => {
+                    const p = KIOSK_THEME_PRESETS.find((t) => t.id === presetId);
+                    if (!p) return;
+                    setDraft({
+                      ...draft,
+                      branding: {
+                        ...draft.branding,
+                        backgroundColor: p.branding.backgroundColor,
+                        primaryColor: p.branding.primaryColor,
+                        secondaryColor: p.branding.secondaryColor,
+                        textColor: p.branding.textColor,
+                      },
+                      welcome: {
+                        ...draft.welcome,
+                        startButtonColor: p.startButtonColor,
+                      },
+                      kioskUi: {
+                        ...ui,
+                        themePreset: p.id,
+                        buttonStyle: p.buttonStyle,
+                        fontStyle: p.fontStyle,
+                        overlayOpacity: p.overlayOpacity,
+                      },
+                    });
+                  };
+                  return (
+                    <>
+                      <h3>สไตล์หน้าตู้ Gen Z (เลือก 1 คลิก แล้วปรับแต่งต่อได้)</h3>
+                      <div className="preset-grid">
+                        {KIOSK_THEME_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`preset-card ${ui.themePreset === preset.id ? 'active' : ''}`}
+                            onClick={() => applyPreset(preset.id)}
+                          >
+                            <div className="preset-swatches">
+                              <span style={{ background: preset.branding.backgroundColor }} />
+                              <span style={{ background: preset.branding.primaryColor }} />
+                              <span style={{ background: preset.branding.secondaryColor }} />
+                            </div>
+                            <strong>{preset.name}</strong>
+                            <small>{preset.tagline}</small>
+                          </button>
+                        ))}
                       </div>
-                      <div className="field">
-                        <label>รายละเอียดโปรโมชัน</label>
-                        <input
-                          value={draft.promoPopup.body}
-                          onChange={(e) =>
-                            setDraft({ ...draft, promoPopup: { ...draft.promoPopup, body: e.target.value } })
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label>รูปแบนเนอร์โปรโมชัน</label>
-                        <div className="row">
+
+                      <div className="grid-2">
+                        <div className="field">
+                          <label>การจัดวางหน้าจอตู้ (Screen Layout)</label>
+                          <select
+                            value={ui.layoutOrientation}
+                            onChange={(e) =>
+                              patchUi({ layoutOrientation: e.target.value as KioskLayoutOrientation })
+                            }
+                          >
+                            <option value="landscape">คอลัมน์คู่ ซ้าย–ขวา (Landscape — แนะนำสำหรับจอแนวนอน)</option>
+                            <option value="portrait">แนวตั้ง บน–ล่าง (Portrait — สำหรับจอตั้ง 9:16)</option>
+                            <option value="auto">อัตโนมัติตามสัดส่วนหน้าจอ (Auto)</option>
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>ทรงปุ่มหน้าตู้ (Button Style)</label>
+                          <select
+                            value={ui.buttonStyle}
+                            onChange={(e) => patchUi({ buttonStyle: e.target.value as KioskButtonStyle })}
+                          >
+                            <option value="pill">แคปซูลมน (Pill — Korean Minimal)</option>
+                            <option value="brutal">ขอบดำหนา + เงาแข็ง (Gen Z Brutal)</option>
+                            <option value="glass">กระจกฝ้าโปร่งแสง (Y2K Glass)</option>
+                            <option value="rounded">เหลี่ยมมนเรียบ (Editorial Rounded)</option>
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>สไตล์ฟอนต์หัวข้อ (Typography)</label>
+                          <select
+                            value={ui.fontStyle}
+                            onChange={(e) => patchUi({ fontStyle: e.target.value as KioskFontStyle })}
+                          >
+                            <option value="editorial-serif">Editorial Serif (หรูสไตล์เกาหลี)</option>
+                            <option value="modern-sans">Modern Sans (ทันสมัยอ่านง่าย)</option>
+                            <option value="playful-rounded">Playful Rounded (น่ารักสดใส)</option>
+                            <option value="mono-retro">Retro Mono (ฟีลกล้องฟิล์ม / Y2K)</option>
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>ความเข้มฟิล์มทับพื้นหลัง: {ui.overlayOpacity}%</label>
                           <input
-                            style={{ flex: 1 }}
-                            value={draft.promoPopup.imageUrl}
+                            type="range"
+                            min={0}
+                            max={80}
+                            step={2}
+                            value={ui.overlayOpacity}
+                            onChange={(e) => patchUi({ overlayOpacity: Number(e.target.value) })}
+                          />
+                        </div>
+                      </div>
+
+                      <h3>สีและสื่อแบรนด์ (Branding)</h3>
+                      <div className="grid-2">
+                        <div className="field">
+                          <label>ชื่อแบรนด์</label>
+                          <input
+                            value={draft.branding.brandName}
                             onChange={(e) =>
                               setDraft({
                                 ...draft,
-                                promoPopup: { ...draft.promoPopup, imageUrl: e.target.value },
+                                branding: { ...draft.branding, brandName: e.target.value },
                               })
                             }
                           />
-                          <label style={{ cursor: 'pointer' }}>
+                        </div>
+                        <div className="row">
+                          <div className="field">
+                            <label>สีพื้นหลัง</label>
                             <input
-                              type="file"
-                              accept="image/*"
-                              style={{ display: 'none' }}
+                              type="color"
+                              value={draft.branding.backgroundColor}
                               onChange={(e) =>
-                                handleImageUpload(e.target.files?.[0], 'promo', (url) =>
-                                  setDraft((d) =>
-                                    d ? { ...d, promoPopup: { ...d.promoPopup, imageUrl: url } } : d,
-                                  ),
-                                )
+                                setDraft({
+                                  ...draft,
+                                  branding: { ...draft.branding, backgroundColor: e.target.value },
+                                })
                               }
                             />
-                            <span className="badge" style={{ padding: '7px 10px' }}>
-                              <Upload size={12} /> อัปโหลด
-                            </span>
-                          </label>
+                          </div>
+                          <div className="field">
+                            <label>สีหลัก (Primary)</label>
+                            <input
+                              type="color"
+                              value={draft.branding.primaryColor}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  branding: { ...draft.branding, primaryColor: e.target.value },
+                                })
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label>สีรอง (Secondary)</label>
+                            <input
+                              type="color"
+                              value={draft.branding.secondaryColor}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  branding: { ...draft.branding, secondaryColor: e.target.value },
+                                })
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label>สีตัวอักษร</label>
+                            <input
+                              type="color"
+                              value={draft.branding.textColor}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  branding: { ...draft.branding, textColor: e.target.value },
+                                })
+                              }
+                            />
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  )}
 
-                  <h3>4. หน้าแนะนำวิธีใช้งาน (Tutorial / User Guide)</h3>
-                  <label className="row" style={{ cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={draft.tutorial.enabled}
-                      onChange={(e) =>
-                        setDraft({ ...draft, tutorial: { ...draft.tutorial, enabled: e.target.checked } })
-                      }
-                    />
-                    <span>แสดงหน้าแนะนำวิธีใช้งานก่อนเลือกกรอบรูป</span>
-                  </label>
-                  {draft.tutorial.enabled && (
-                    <div className="stack">
-                      {draft.tutorial.steps.map((step, idx) => (
-                        <div key={idx} className="row">
-                          <input
-                            style={{ flex: '0 1 200px' }}
-                            value={step.title}
-                            placeholder="หัวข้อขั้นตอน"
-                            onChange={(e) => {
-                              const steps = [...draft.tutorial.steps];
-                              steps[idx] = { ...steps[idx], title: e.target.value };
-                              setDraft({ ...draft, tutorial: { ...draft.tutorial, steps } });
-                            }}
-                          />
-                          <input
-                            style={{ flex: 1 }}
-                            value={step.description}
-                            placeholder="คำอธิบาย"
-                            onChange={(e) => {
-                              const steps = [...draft.tutorial.steps];
-                              steps[idx] = { ...steps[idx], description: e.target.value };
-                              setDraft({ ...draft, tutorial: { ...draft.tutorial, steps } });
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className="sm secondary"
-                            onClick={() => {
-                              const steps = draft.tutorial.steps.filter((_, i) => i !== idx);
-                              setDraft({ ...draft, tutorial: { ...draft.tutorial, steps } });
-                            }}
-                          >
-                            <Trash2 size={12} />
-                          </button>
+                      <div className="grid-2">
+                        <div className="field">
+                          <label>โลโก้แบรนด์ (PNG/WebP)</label>
+                          <div className="row">
+                            <input
+                              style={{ flex: 1 }}
+                              value={draft.branding.logoUrl}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  branding: { ...draft.branding, logoUrl: e.target.value },
+                                })
+                              }
+                              placeholder="/assets/branding/..."
+                            />
+                            <label className="secondary" style={{ cursor: 'pointer' }}>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                style={{ display: 'none' }}
+                                onChange={(e) =>
+                                  handleImageUpload(e.target.files?.[0], 'logo', (url) =>
+                                    setDraft((d) =>
+                                      d ? { ...d, branding: { ...d.branding, logoUrl: url } } : d,
+                                    ),
+                                  )
+                                }
+                              />
+                              <span className="badge" style={{ padding: '7px 10px' }}>
+                                <Upload size={12} /> อัปโหลด
+                              </span>
+                            </label>
+                          </div>
                         </div>
-                      ))}
-                      <div>
-                        <button
-                          type="button"
-                          className="sm secondary"
-                          onClick={() =>
+                        <div className="field">
+                          <label>ภาพพื้นหลังหน้า Welcome</label>
+                          <div className="row">
+                            <input
+                              style={{ flex: 1 }}
+                              value={draft.branding.backgroundUrl}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  branding: { ...draft.branding, backgroundUrl: e.target.value },
+                                })
+                              }
+                              placeholder="/assets/branding/..."
+                            />
+                            <label style={{ cursor: 'pointer' }}>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                style={{ display: 'none' }}
+                                onChange={(e) =>
+                                  handleImageUpload(e.target.files?.[0], 'bg', (url) =>
+                                    setDraft((d) =>
+                                      d ? { ...d, branding: { ...d.branding, backgroundUrl: url } } : d,
+                                    ),
+                                  )
+                                }
+                              />
+                              <span className="badge" style={{ padding: '7px 10px' }}>
+                                <Upload size={12} /> อัปโหลด
+                              </span>
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+
+              {activeSubTab === 'welcome' &&
+                (() => {
+                  const ui = resolveKioskUi(draft);
+                  const patchUi = (patch: Partial<KioskUiConfig>) =>
+                    setDraft({ ...draft, kioskUi: { ...ui, ...patch } });
+                  return (
+                    <>
+                      <h3>ตั้งค่าหน้าแรกสไตล์ dslrBooth & ลูกเล่น Gen Z</h3>
+                      <div className="grid-2">
+                        <label className="row" style={{ cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={ui.touchAnywhereToStart}
+                            onChange={(e) => patchUi({ touchAnywhereToStart: e.target.checked })}
+                          />
+                          <span>แตะตรงไหนก็ได้บนหน้า Welcome เพื่อเริ่ม (dslrBooth Touch-Anywhere)</span>
+                        </label>
+                        <label className="row" style={{ cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={ui.showWelcomeShowcase}
+                            onChange={(e) => patchUi({ showWelcomeShowcase: e.target.checked })}
+                          />
+                          <span>โชว์แถบรูปตัวอย่างลอยบนหน้า Welcome (Animated Strip Showcase)</span>
+                        </label>
+                        <label className="row" style={{ cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={ui.showWelcomeText}
+                            onChange={(e) => patchUi({ showWelcomeText: e.target.checked })}
+                          />
+                          <span>แสดงหัวข้อและคำอธิบายทับภาพพื้นหลัง (ปิดได้ถ้าทำโปสเตอร์เต็มจอเอง)</span>
+                        </label>
+                        <label className="row" style={{ cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={ui.showPriceBadge}
+                            onChange={(e) => patchUi({ showPriceBadge: e.target.checked })}
+                          />
+                          <span>แสดงป้ายราคาเริ่มต้นบนหน้า Welcome</span>
+                        </label>
+                        <label className="row" style={{ cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={ui.soundEnabled}
+                            onChange={(e) => patchUi({ soundEnabled: e.target.checked })}
+                          />
+                          <span>เปิดเสียงนับถอยหลังและเสียงชัตเตอร์ (Web Audio)</span>
+                        </label>
+                        <label className="row" style={{ cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={ui.dateStampDefault}
+                            onChange={(e) => patchUi({ dateStampDefault: e.target.checked })}
+                          />
+                          <span>เปิดประทับวันที่กล้องฟิล์ม (YYYY.MM.DD) เป็นค่าเริ่มต้น</span>
+                        </label>
+                      </div>
+
+                      <h3>ข้อความและปุ่มหน้า Welcome</h3>
+                      <div className="grid-2">
+                        <div className="field">
+                          <label>หัวข้อหลัก (Welcome Title)</label>
+                          <input
+                            value={draft.welcome.title}
+                            onChange={(e) =>
+                              setDraft({ ...draft, welcome: { ...draft.welcome, title: e.target.value } })
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label>คำอธิบายรอง (Subtitle)</label>
+                          <input
+                            value={draft.welcome.subtitle}
+                            onChange={(e) =>
+                              setDraft({ ...draft, welcome: { ...draft.welcome, subtitle: e.target.value } })
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label>ข้อความบนปุ่มเริ่ม</label>
+                          <input
+                            value={draft.welcome.startButtonText}
+                            onChange={(e) =>
+                              setDraft({
+                                ...draft,
+                                welcome: { ...draft.welcome, startButtonText: e.target.value },
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="row">
+                          <div className="field">
+                            <label>สีปุ่มเริ่ม</label>
+                            <input
+                              type="color"
+                              value={draft.welcome.startButtonColor}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  welcome: { ...draft.welcome, startButtonColor: e.target.value },
+                                })
+                              }
+                            />
+                          </div>
+                          <div className="field" style={{ flex: 1 }}>
+                            <label>ตำแหน่งปุ่มเริ่ม</label>
+                            <select
+                              value={draft.welcome.startButtonPosition}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  welcome: {
+                                    ...draft.welcome,
+                                    startButtonPosition: e.target
+                                      .value as BoothConfig['welcome']['startButtonPosition'],
+                                  },
+                                })
+                              }
+                            >
+                              <option value="bottom">ด้านล่างตรงกลาง (Bottom)</option>
+                              <option value="center">กลางหน้าจอ (Center)</option>
+                              <option value="left">ชิดซ้าย (Left)</option>
+                              <option value="right">ชิดขวา (Right)</option>
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+
+                      <h3>3. แบนเนอร์โปรโมชัน Pop-up</h3>
+                      <label className="row" style={{ cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={draft.promoPopup.enabled}
+                          onChange={(e) =>
                             setDraft({
                               ...draft,
-                              tutorial: {
-                                ...draft.tutorial,
-                                steps: [...draft.tutorial.steps, { title: 'ขั้นตอนใหม่', description: '' }],
-                              },
+                              promoPopup: { ...draft.promoPopup, enabled: e.target.checked },
                             })
                           }
-                        >
-                          <Plus size={12} /> เพิ่มขั้นตอน
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
+                        />
+                        <span>แสดง Pop-up โปรโมชันบนหน้า Welcome</span>
+                      </label>
+                      {draft.promoPopup.enabled && (
+                        <div className="grid-2">
+                          <div className="field">
+                            <label>หัวข้อ Pop-up</label>
+                            <input
+                              value={draft.promoPopup.title}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  promoPopup: { ...draft.promoPopup, title: e.target.value },
+                                })
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label>ข้อความปุ่มปิด</label>
+                            <input
+                              value={draft.promoPopup.ctaText}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  promoPopup: { ...draft.promoPopup, ctaText: e.target.value },
+                                })
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label>รายละเอียดโปรโมชัน</label>
+                            <input
+                              value={draft.promoPopup.body}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...draft,
+                                  promoPopup: { ...draft.promoPopup, body: e.target.value },
+                                })
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label>รูปแบนเนอร์โปรโมชัน</label>
+                            <div className="row">
+                              <input
+                                style={{ flex: 1 }}
+                                value={draft.promoPopup.imageUrl}
+                                onChange={(e) =>
+                                  setDraft({
+                                    ...draft,
+                                    promoPopup: { ...draft.promoPopup, imageUrl: e.target.value },
+                                  })
+                                }
+                              />
+                              <label style={{ cursor: 'pointer' }}>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  style={{ display: 'none' }}
+                                  onChange={(e) =>
+                                    handleImageUpload(e.target.files?.[0], 'promo', (url) =>
+                                      setDraft((d) =>
+                                        d ? { ...d, promoPopup: { ...d.promoPopup, imageUrl: url } } : d,
+                                      ),
+                                    )
+                                  }
+                                />
+                                <span className="badge" style={{ padding: '7px 10px' }}>
+                                  <Upload size={12} /> อัปโหลด
+                                </span>
+                              </label>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      <h3>4. หน้าแนะนำวิธีใช้งาน (Tutorial / User Guide)</h3>
+                      <label className="row" style={{ cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={draft.tutorial.enabled}
+                          onChange={(e) =>
+                            setDraft({ ...draft, tutorial: { ...draft.tutorial, enabled: e.target.checked } })
+                          }
+                        />
+                        <span>แสดงหน้าแนะนำวิธีใช้งานก่อนเลือกกรอบรูป</span>
+                      </label>
+                      {draft.tutorial.enabled && (
+                        <div className="stack">
+                          {draft.tutorial.steps.map((step, idx) => (
+                            <div key={idx} className="row">
+                              <input
+                                style={{ flex: '0 1 200px' }}
+                                value={step.title}
+                                placeholder="หัวข้อขั้นตอน"
+                                onChange={(e) => {
+                                  const steps = [...draft.tutorial.steps];
+                                  steps[idx] = { ...steps[idx], title: e.target.value };
+                                  setDraft({ ...draft, tutorial: { ...draft.tutorial, steps } });
+                                }}
+                              />
+                              <input
+                                style={{ flex: 1 }}
+                                value={step.description}
+                                placeholder="คำอธิบาย"
+                                onChange={(e) => {
+                                  const steps = [...draft.tutorial.steps];
+                                  steps[idx] = { ...steps[idx], description: e.target.value };
+                                  setDraft({ ...draft, tutorial: { ...draft.tutorial, steps } });
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="sm secondary"
+                                onClick={() => {
+                                  const steps = draft.tutorial.steps.filter((_, i) => i !== idx);
+                                  setDraft({ ...draft, tutorial: { ...draft.tutorial, steps } });
+                                }}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          ))}
+                          <div>
+                            <button
+                              type="button"
+                              className="sm secondary"
+                              onClick={() =>
+                                setDraft({
+                                  ...draft,
+                                  tutorial: {
+                                    ...draft.tutorial,
+                                    steps: [...draft.tutorial.steps, { title: 'ขั้นตอนใหม่', description: '' }],
+                                  },
+                                })
+                              }
+                            >
+                              <Plus size={12} /> เพิ่มขั้นตอน
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
 
               {activeSubTab === 'hardware' && (
                 <>

@@ -36,16 +36,26 @@ function drawCoverImage(
   ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
+export function formatFilmDateStamp(now = new Date()): string {
+  const bkk = new Date(now.getTime() + 7 * 60 * 60 * 1000);
+  const y = bkk.getUTCFullYear();
+  const m = String(bkk.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(bkk.getUTCDate()).padStart(2, '0');
+  return `${y}.${m}.${d}`;
+}
+
 export async function renderCompositeDataUrl({
   frame,
   photos,
   filterCss = 'none',
   backgroundColor = '#ffffff',
+  dateStamp = '',
 }: {
   frame: FrameItem;
   photos: string[];
   filterCss?: string;
   backgroundColor?: string;
+  dateStamp?: string;
 }): Promise<string> {
   const canvas = document.createElement('canvas');
   canvas.width = frame.canvasWidth;
@@ -92,6 +102,28 @@ export async function renderCompositeDataUrl({
       ctx.drawImage(overlay, 0, 0, canvas.width, canvas.height);
     } catch {
       // Render cleanly even if optional overlay fails to load
+    }
+  }
+
+  if (dateStamp && frame.slots.length > 0) {
+    // Imprint authentic retro film date stamp on the bottom-most photo slot(s)
+    const maxY = Math.max(...frame.slots.map((s) => s.y + s.height));
+    const targetSlots = frame.slots.filter((s) => Math.abs(s.y + s.height - maxY) <= 40);
+    for (const slot of targetSlots) {
+      ctx.save();
+      const fontSize = Math.max(14, Math.min(28, Math.round(slot.width * 0.048)));
+      ctx.font = `700 ${fontSize}px ui-monospace, "SF Mono", Menlo, monospace`;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+      ctx.shadowBlur = 6;
+      ctx.fillStyle = '#ffb347';
+      ctx.fillText(
+        dateStamp,
+        slot.x + slot.width - Math.round(fontSize * 0.7),
+        slot.y + slot.height - Math.round(fontSize * 0.55),
+      );
+      ctx.restore();
     }
   }
 

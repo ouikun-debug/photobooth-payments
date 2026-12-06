@@ -2,6 +2,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 're
 import QRCode from 'qrcode';
 import {
   ArrowLeft,
+  Calendar,
   Camera,
   CheckCircle2,
   Mail,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import { bridgeApi } from './api';
 import { formatBaht, getRequiredShotCount, hasSharedPhotoSlots } from '../../shared/format';
+import { getContrastTextColor, resolveKioskUi } from '../../shared/kioskThemes';
 import type {
   BridgeReadiness,
   CreateOrderResponse,
@@ -33,8 +35,9 @@ import { CaptureStudio } from './components/CaptureStudio';
 import { TicketQrScanner } from './components/TicketQrScanner';
 import { LocalSetupModal } from './components/LocalSetupModal';
 import { FILTER_PRESETS, getFilterCss } from './utils/filters';
-import { createAnimatedGifDataUrl, renderCompositeDataUrl } from './utils/composer';
+import { createAnimatedGifDataUrl, formatFilmDateStamp, renderCompositeDataUrl } from './utils/composer';
 import { captureSecuritySnapshot } from './utils/securitySnapshot';
+import { playTapSound } from './utils/sound';
 import { reportKioskEvent, reportUxStep } from './utils/telemetry';
 
 type Screen = 'welcome' | 'tutorial' | 'select-frame' | 'payment' | 'capture' | 'review' | 'result';
@@ -75,6 +78,7 @@ export default function App() {
   const [photos, setPhotos] = useState<string[]>([]);
   const [retakeIndex, setRetakeIndex] = useState<number | null>(null);
   const [selectedFilter, setSelectedFilter] = useState<string>('normal');
+  const [dateStampEnabled, setDateStampEnabled] = useState<boolean>(true);
   const [previewComposite, setPreviewComposite] = useState<string>('');
 
   // Final Result state
@@ -103,6 +107,7 @@ export default function App() {
       }
       if (!initialPromoCheckedRef.current) {
         initialPromoCheckedRef.current = true;
+        setDateStampEnabled(resolveKioskUi(data.config).dateStampDefault);
         if (data.config.promoPopup.enabled) {
           setShowPromo(true);
         }
@@ -416,7 +421,7 @@ export default function App() {
     [activeOrder, extraPrints, payBusy, selectedFrame, startCaptureForOrder, stopPolling],
   );
 
-  // Live framed preview in Review screen whenever photos or filter change
+  // Live framed preview in Review screen whenever photos, filter, or date stamp change
   useEffect(() => {
     if (screen !== 'review' || !selectedFrame || photos.length === 0) return;
     let cancelled = false;
@@ -424,6 +429,7 @@ export default function App() {
       frame: selectedFrame,
       photos,
       filterCss: getFilterCss(selectedFilter),
+      dateStamp: dateStampEnabled ? formatFilmDateStamp() : '',
     })
       .then((url) => {
         if (!cancelled) setPreviewComposite(url);
@@ -432,12 +438,12 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [photos, screen, selectedFilter, selectedFrame]);
+  }, [dateStampEnabled, photos, screen, selectedFilter, selectedFrame]);
 
   // Finalize: render composite + GIF, auto silent print, upload media
   async function finalizeSession() {
     if (!selectedFrame || !activeOrder || !bootstrap) return;
-    reportUxStep('review_confirmed', { filter: selectedFilter }, activeOrder.orderId);
+    reportUxStep('review_confirmed', { filter: selectedFilter, dateStampEnabled }, activeOrder.orderId);
     setScreen('result');
     setResultError(null);
     setSessionResult(null);
@@ -449,6 +455,7 @@ export default function App() {
         frame: selectedFrame,
         photos,
         filterCss,
+        dateStamp: dateStampEnabled ? formatFilmDateStamp() : '',
       });
       setFinalComposite(compositeDataUrl);
 
@@ -550,12 +557,23 @@ export default function App() {
   }
 
   const cfg = bootstrap?.config;
+  const kioskUi = resolveKioskUi(cfg);
+  const startBtnBg = cfg?.welcome.startButtonColor || cfg?.branding.primaryColor || '#18181b';
+  const startBtnFg = getContrastTextColor(startBtnBg);
+  const primaryFg = getContrastTextColor(cfg?.branding.primaryColor || '#18181b');
+  const startingPriceSatang = useMemo(() => {
+    if (!bootstrap?.categories?.length) return 0;
+    return Math.min(...bootstrap.categories.map((c) => c.priceSatang));
+  }, [bootstrap]);
+
   const rootStyle = cfg
     ? ({
         '--kb-bg': cfg.branding.backgroundColor,
         '--kb-primary': cfg.branding.primaryColor,
+        '--kb-primary-fg': primaryFg,
         '--kb-secondary': cfg.branding.secondaryColor,
         '--kb-text': cfg.branding.textColor,
+        '--kb-overlay-alpha': String(kioskUi.overlayOpacity / 100),
         backgroundImage: cfg.branding.backgroundUrl ? `url("${cfg.branding.backgroundUrl}")` : undefined,
       } as React.CSSProperties)
     : undefined;
@@ -583,14 +601,45 @@ export default function App() {
     }
   }
 
+  function startSessionFromWelcome() {
+    if (!bootstrap || !cfg || bootstrap.categories.length === 0 || bootstrap.frames.length === 0) return;
+    playTapSound(kioskUi.soundEnabled);
+    setDateStampEnabled(kioskUi.dateStampDefault);
+    reportUxStep('session_start');
+    if (cfg.security?.snapshotOnSessionEnabled) {
+      void captureSecuritySnapshot('session_start', { note: 'welcome_start' });
+    }
+    setScreen(cfg.tutorial.enabled && cfg.tutorial.steps.length > 0 ? 'tutorial' : 'select-frame');
+  }
+
   const isOffline = readiness && !readiness.ready && screen === 'welcome' && !showLocalSetup;
+  const showcaseFrames = (bootstrap?.frames || []).slice(0, 2);
+  const showShowcase =
+    kioskUi.showWelcomeShowcase &&
+    showcaseFrames.length > 0 &&
+    (cfg?.welcome.startButtonPosition || 'bottom') !== 'right';
+
+  const FLOW_STEPS: Array<{ id: Screen; label: string }> = [
+    { id: 'select-frame', label: '1 กรอบรูป' },
+    { id: 'payment', label: '2 ชำระเงิน' },
+    { id: 'capture', label: '3 ถ่ายรูป' },
+    { id: 'review', label: '4 แต่งรูป' },
+    { id: 'result', label: '5 รับรูป' },
+  ];
+  const activeStepIdx = FLOW_STEPS.findIndex((s) => s.id === screen);
 
   return (
-    <div className="kiosk-root" style={rootStyle}>
+    <div
+      className={`kiosk-root theme-${kioskUi.themePreset} layout-${kioskUi.layoutOrientation} btn-style-${kioskUi.buttonStyle} font-${kioskUi.fontStyle}`}
+      style={rootStyle}
+    >
       {/* Hidden 5-tap hotspot on top-left corner for Technician / Owner Local Setup Menu */}
       {screen === 'welcome' && (
         <div
-          onClick={handleSecretCornerTap}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleSecretCornerTap();
+          }}
           title="แตะ 5 ครั้งเพื่อเปิดตั้งค่าเครื่องตู้"
           style={{
             position: 'fixed',
@@ -604,7 +653,7 @@ export default function App() {
         />
       )}
 
-      {cfg?.branding.backgroundUrl && <div className="kiosk-overlay-dim" />}
+      {cfg?.branding.backgroundUrl && kioskUi.overlayOpacity > 0 && <div className="kiosk-overlay-dim" />}
 
       {isOffline && (
         <div className="maintenance-overlay">
@@ -636,7 +685,10 @@ export default function App() {
       <div className="kiosk-screen">
         {!bootstrap ? (
           <div style={{ margin: 'auto', textAlign: 'center' }}>
-            <h2>กำลังเชื่อมต่อ Photo Booth Studio...</h2>
+            <div className="kiosk-eyebrow" style={{ marginBottom: 8 }}>
+              PHOTO BOOTH STUDIO
+            </div>
+            <h2>กำลังเชื่อมต่อเครื่องบูธ...</h2>
             {bootError && <div className="err-text">{bootError}</div>}
           </div>
         ) : (
@@ -648,88 +700,183 @@ export default function App() {
                   {cfg?.branding.logoUrl ? (
                     <img src={cfg.branding.logoUrl} alt={cfg.branding.brandName} className="kiosk-logo" />
                   ) : (
-                    <strong style={{ fontSize: 22 }}>{cfg?.branding.brandName}</strong>
+                    <strong style={{ fontSize: 20, fontFamily: 'var(--kb-font-display)' }}>
+                      {cfg?.branding.brandName}
+                    </strong>
                   )}
                 </div>
-                {screen !== 'capture' && screen !== 'result' && (
+
+                {activeStepIdx >= 0 && (
+                  <div className="kiosk-steps-pill" aria-label="ขั้นตอนการใช้งาน">
+                    {FLOW_STEPS.map((st, idx) => (
+                      <span
+                        key={st.id}
+                        className={`kiosk-step-item ${idx === activeStepIdx ? 'active' : idx < activeStepIdx ? 'done' : ''}`}
+                      >
+                        {st.label}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {screen !== 'capture' && screen !== 'result' ? (
                   <button type="button" className="btn secondary" onClick={resetToWelcome}>
-                    <ArrowLeft size={18} /> กลับหน้าหลัก
+                    <ArrowLeft size={18} /> หน้าหลัก
                   </button>
+                ) : (
+                  <div style={{ width: 92 }} />
                 )}
               </header>
             )}
 
-            {/* SCREEN 1: WELCOME */}
+            {/* SCREEN 1: WELCOME (dslrBooth Attract Mode) */}
             {screen === 'welcome' && cfg && (
-              <div className={`welcome-layout pos-${cfg.welcome.startButtonPosition || 'bottom'}`}>
-                <div>
-                  {cfg.branding.logoUrl && (
-                    <img src={cfg.branding.logoUrl} alt={cfg.branding.brandName} className="kiosk-logo" />
+              <div
+                className={`welcome-stage ${showShowcase ? 'with-showcase' : ''}`}
+                style={{ cursor: kioskUi.touchAnywhereToStart ? 'pointer' : 'default' }}
+                onClick={() => {
+                  if (kioskUi.touchAnywhereToStart && !showPromo) {
+                    startSessionFromWelcome();
+                  }
+                }}
+              >
+                <div className={`welcome-layout pos-${cfg.welcome.startButtonPosition || 'bottom'}`}>
+                  <div className="row" style={{ justifyContent: 'center' }}>
+                    {cfg.branding.logoUrl ? (
+                      <img src={cfg.branding.logoUrl} alt={cfg.branding.brandName} className="kiosk-logo" />
+                    ) : (
+                      kioskUi.showWelcomeText && (
+                        <div className="welcome-brand-chip">
+                          <span className="welcome-dot" />
+                          <span>{cfg.branding.brandName}</span>
+                        </div>
+                      )
+                    )}
+                  </div>
+
+                  {kioskUi.showWelcomeText && (
+                    <div>
+                      <h1 className="welcome-title">{cfg.welcome.title}</h1>
+                      {cfg.welcome.subtitle && <p className="welcome-sub">{cfg.welcome.subtitle}</p>}
+                      {kioskUi.showPriceBadge && startingPriceSatang > 0 && (
+                        <div style={{ marginTop: 18 }}>
+                          <span className="welcome-price-pill">
+                            <Sparkles size={15} />
+                            <span>
+                              เริ่มต้น <strong>{formatBaht(startingPriceSatang)}</strong> · PromptPay / คูปอง /
+                              บัตรคิว
+                            </span>
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   )}
+
+                  <div onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      className="btn lg welcome-cta-pulse"
+                      style={{ background: startBtnBg, color: startBtnFg }}
+                      disabled={bootstrap.categories.length === 0 || bootstrap.frames.length === 0}
+                      onClick={startSessionFromWelcome}
+                    >
+                      <Camera size={24} /> {cfg.welcome.startButtonText || 'แตะเพื่อเริ่มถ่ายรูป'}
+                    </button>
+
+                    {kioskUi.touchAnywhereToStart &&
+                      bootstrap.categories.length > 0 &&
+                      bootstrap.frames.length > 0 && (
+                        <div className="welcome-tap-hint">TAP ANYWHERE TO START</div>
+                      )}
+
+                    {(cfg.security?.snapshotOnSessionEnabled || cfg.security?.snapshotOnAbandonEnabled) && (
+                      <div>
+                        <span className="pdpa-pill">
+                          <Shield size={13} />
+                          <span>{cfg.security.noticeText || 'พื้นที่นี้มีการบันทึกภาพเพื่อความปลอดภัยของระบบ'}</span>
+                        </span>
+                      </div>
+                    )}
+
+                    {readiness?.hardwareWarnings && readiness.hardwareWarnings.length > 0 && (
+                      <div
+                        style={{
+                          marginTop: 12,
+                          padding: '10px 16px',
+                          borderRadius: 14,
+                          background: 'rgba(245, 158, 11, 0.16)',
+                          border: '1px solid rgba(245, 158, 11, 0.45)',
+                          fontSize: 13,
+                          maxWidth: 500,
+                          marginInline: 'auto',
+                        }}
+                      >
+                        แจ้งเตือน: เครื่องพิมพ์อยู่ระหว่างตรวจสอบ ({readiness.hardwareWarnings[0].message}) —
+                        ยังถ่ายรูปและรับไฟล์ดิจิทัลผ่าน QR ได้ตามปกติ
+                      </div>
+                    )}
+
+                    {(bootstrap.categories.length === 0 || bootstrap.frames.length === 0) && (
+                      <div className="err-text">ยังไม่ได้ตั้งค่าหมวดหมู่หรือกรอบรูปใน Admin Dashboard</div>
+                    )}
+                  </div>
                 </div>
-                <div>
-                  <h1 className="welcome-title">{cfg.welcome.title}</h1>
-                  <p className="welcome-sub">{cfg.welcome.subtitle}</p>
-                </div>
-                <div>
-                  <button
-                    type="button"
-                    className="btn lg"
-                    style={{ background: cfg.welcome.startButtonColor || cfg.branding.primaryColor }}
-                    disabled={bootstrap.categories.length === 0 || bootstrap.frames.length === 0}
-                    onClick={() => {
-                      reportUxStep('session_start');
-                      if (cfg.security?.snapshotOnSessionEnabled) {
-                        void captureSecuritySnapshot('session_start', { note: 'welcome_start' });
-                      }
-                      setScreen(
-                        cfg.tutorial.enabled && cfg.tutorial.steps.length > 0 ? 'tutorial' : 'select-frame',
+
+                {/* Animated Floating Strip Showcase */}
+                {showShowcase && (
+                  <div className="welcome-showcase" aria-hidden="true">
+                    {showcaseFrames.map((f, sIdx) => {
+                      const scale = Math.min(148 / f.canvasWidth, 250 / f.canvasHeight);
+                      const rw = Math.round(f.canvasWidth * scale);
+                      const rh = Math.round(f.canvasHeight * scale);
+                      const slotPalette = ['#fbcfe8', '#fde68a', '#bae6fd', '#c7d2fe', '#bbf7d0', '#fed7aa'];
+                      return (
+                        <div key={f.id} className={`showcase-strip ${sIdx === 0 ? 'strip-a' : 'strip-b'}`}>
+                          <div
+                            style={{
+                              position: 'relative',
+                              width: rw,
+                              height: rh,
+                              background: '#f4f4f5',
+                              borderRadius: 6,
+                              overflow: 'hidden',
+                            }}
+                          >
+                            {f.slots.map((slot, idx) => (
+                              <div
+                                key={idx}
+                                style={{
+                                  position: 'absolute',
+                                  left: slot.x * scale,
+                                  top: slot.y * scale,
+                                  width: slot.width * scale,
+                                  height: slot.height * scale,
+                                  transform: slot.rotation ? `rotate(${slot.rotation}deg)` : undefined,
+                                  background: slotPalette[idx % slotPalette.length],
+                                  borderRadius: 2,
+                                }}
+                              />
+                            ))}
+                            {f.overlayUrl && (
+                              <img
+                                src={f.overlayUrl}
+                                alt=""
+                                style={{
+                                  position: 'absolute',
+                                  inset: 0,
+                                  width: '100%',
+                                  height: '100%',
+                                  objectFit: 'fill',
+                                }}
+                              />
+                            )}
+                          </div>
+                          <span className="showcase-strip-caption">{f.name}</span>
+                        </div>
                       );
-                    }}
-                  >
-                    <Camera size={26} /> {cfg.welcome.startButtonText || 'เริ่มถ่ายรูป'}
-                  </button>
-                  {(cfg.security?.snapshotOnSessionEnabled || cfg.security?.snapshotOnAbandonEnabled) && (
-                    <div
-                      style={{
-                        marginTop: 12,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        padding: '6px 12px',
-                        borderRadius: 999,
-                        background: 'rgba(15, 23, 42, 0.55)',
-                        border: '1px solid rgba(255, 255, 255, 0.16)',
-                        color: 'rgba(255, 255, 255, 0.78)',
-                        fontSize: 12,
-                      }}
-                    >
-                      <Shield size={13} />
-                      <span>{cfg.security.noticeText || 'พื้นที่นี้มีการบันทึกภาพเพื่อความปลอดภัยของระบบ'}</span>
-                    </div>
-                  )}
-                  {readiness?.hardwareWarnings && readiness.hardwareWarnings.length > 0 && (
-                    <div
-                      style={{
-                        marginTop: 14,
-                        padding: '10px 16px',
-                        borderRadius: 12,
-                        background: 'rgba(245, 158, 11, 0.16)',
-                        border: '1px solid rgba(245, 158, 11, 0.45)',
-                        color: '#fde68a',
-                        fontSize: 14,
-                        maxWidth: 520,
-                        marginInline: 'auto',
-                      }}
-                    >
-                      แจ้งเตือน: เครื่องพิมพ์อยู่ระหว่างตรวจสอบ ({readiness.hardwareWarnings[0].message}) —
-                      ยังสามารถถ่ายรูปและรับไฟล์ดิจิทัลผ่าน QR ได้ตามปกติ
-                    </div>
-                  )}
-                  {(bootstrap.categories.length === 0 || bootstrap.frames.length === 0) && (
-                    <div className="err-text">ยังไม่ได้ตั้งค่าหมวดหมู่หรือกรอบรูปใน Admin Dashboard</div>
-                  )}
-                </div>
+                    })}
+                  </div>
+                )}
               </div>
             )}
 
@@ -745,13 +892,17 @@ export default function App() {
                         width: '100%',
                         maxHeight: 260,
                         objectFit: 'cover',
-                        borderRadius: 14,
+                        borderRadius: 16,
                         marginBottom: 16,
                       }}
                     />
                   )}
-                  <h2 style={{ margin: '0 0 8px', fontSize: 28 }}>{cfg.promoPopup.title}</h2>
-                  <p style={{ opacity: 0.85, fontSize: 18, margin: '0 0 22px' }}>{cfg.promoPopup.body}</p>
+                  <h2 style={{ margin: '0 0 8px', fontSize: 28, fontFamily: 'var(--kb-font-display)' }}>
+                    {cfg.promoPopup.title}
+                  </h2>
+                  <p style={{ color: 'var(--kb-muted)', fontSize: 17, margin: '0 0 22px' }}>
+                    {cfg.promoPopup.body}
+                  </p>
                   <button type="button" className="btn lg" onClick={() => setShowPromo(false)}>
                     {cfg.promoPopup.ctaText || 'รับทราบ'}
                   </button>
@@ -759,130 +910,250 @@ export default function App() {
               </div>
             )}
 
-            {/* SCREEN 2: OPTIONAL TUTORIAL */}
+            {/* SCREEN 2: OPTIONAL TUTORIAL (2-Column Split) */}
             {screen === 'tutorial' && cfg && (
-              <div className="panel" style={{ margin: 'auto', maxWidth: 960, width: '100%' }}>
-                <h2 style={{ textAlign: 'center', fontSize: 32, margin: '0 0 8px' }}>วิธีใช้งาน Photo Booth</h2>
-                <div className="steps-grid">
-                  {cfg.tutorial.steps.map((st, idx) => (
-                    <div key={idx} className="step-card">
-                      <div className="step-num">{idx + 1}</div>
-                      <h3 style={{ margin: '0 0 8px', fontSize: 20 }}>{st.title}</h3>
-                      <p style={{ margin: 0, opacity: 0.84, fontSize: 16 }}>{st.description}</p>
-                    </div>
-                  ))}
+              <div className="tutorial-layout">
+                <div className="panel tutorial-intro-card">
+                  <div>
+                    <div className="kiosk-eyebrow">HOW IT WORKS</div>
+                    <h2
+                      style={{
+                        fontSize: 'clamp(30px, 3.6vw, 44px)',
+                        margin: '8px 0 12px',
+                        lineHeight: 1.12,
+                        fontFamily: 'var(--kb-font-display)',
+                      }}
+                    >
+                      วิธีใช้งานง่ายๆ ใน {cfg.tutorial.steps.length} ขั้นตอน
+                    </h2>
+                    <p style={{ margin: 0, color: 'var(--kb-muted)', fontSize: 17, lineHeight: 1.55 }}>
+                      เลือกกรอบที่ชอบ ชำระเงินผ่าน PromptPay / คูปอง / บัตรคิว แล้วเริ่มถ่ายรูปพร้อมรับไฟล์ทันที
+                    </p>
+                  </div>
+                  <div style={{ marginTop: 'auto' }}>
+                    <button
+                      type="button"
+                      className="btn lg"
+                      style={{ width: '100%' }}
+                      onClick={() => {
+                        playTapSound(kioskUi.soundEnabled);
+                        setScreen('select-frame');
+                      }}
+                    >
+                      เข้าใจแล้ว เลือกกรอบรูปเลย →
+                    </button>
+                  </div>
                 </div>
-                <div style={{ textAlign: 'center' }}>
-                  <button type="button" className="btn lg" onClick={() => setScreen('select-frame')}>
-                    เข้าใจแล้ว เลือกกรอบรูปเลย
-                  </button>
+
+                <div className="panel tutorial-steps-card">
+                  <div className="steps-grid">
+                    {cfg.tutorial.steps.map((st, idx) => (
+                      <div key={idx} className="step-card">
+                        <div className="step-num">{idx + 1}</div>
+                        <div>
+                          <h3 style={{ margin: '0 0 4px', fontSize: 19 }}>{st.title}</h3>
+                          <p style={{ margin: 0, color: 'var(--kb-muted)', fontSize: 15, lineHeight: 1.45 }}>
+                            {st.description}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}
 
-            {/* SCREEN 3: FRAME & EXTRA PRINT SELECTION */}
+            {/* SCREEN 3: FRAME & EXTRA PRINT SELECTION (Split Stage) */}
             {screen === 'select-frame' && (
-              <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, gap: 14 }}>
-                <div className="cat-bar">
-                  {bootstrap.categories.map((cat) => (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      className={`cat-pill ${cat.id === selectedCategory?.id ? 'active' : ''}`}
-                      onClick={() => {
-                        setSelectedCategoryId(cat.id);
-                        setSelectedFrameId('');
-                        setExtraPrints(0);
-                        setAppliedVoucher(null);
-                      }}
-                    >
-                      {cat.name} · {formatBaht(cat.priceSatang)}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="frames-grid">
-                  {categoryFrames.map((f) => {
-                    const scale = Math.min(110 / f.canvasWidth, 165 / f.canvasHeight);
-                    const renderW = Math.round(f.canvasWidth * scale);
-                    const renderH = Math.round(f.canvasHeight * scale);
-                    return (
+              <div className="select-stage">
+                <div className="select-left">
+                  <div className="cat-bar">
+                    {bootstrap.categories.map((cat) => (
                       <button
-                        key={f.id}
+                        key={cat.id}
                         type="button"
-                        className={`frame-card ${f.id === selectedFrame?.id ? 'selected' : ''}`}
-                        onClick={() => setSelectedFrameId(f.id)}
+                        className={`cat-pill ${cat.id === selectedCategory?.id ? 'active' : ''}`}
+                        onClick={() => {
+                          playTapSound(kioskUi.soundEnabled);
+                          setSelectedCategoryId(cat.id);
+                          setSelectedFrameId('');
+                          setExtraPrints(0);
+                          setAppliedVoucher(null);
+                        }}
                       >
-                        <div className="frame-thumb">
-                          <div style={{ position: 'relative', width: renderW, height: renderH }}>
-                            {f.slots.map((s, idx) => (
-                              <div
-                                key={idx}
-                                style={{
-                                  position: 'absolute',
-                                  left: s.x * scale,
-                                  top: s.y * scale,
-                                  width: s.width * scale,
-                                  height: s.height * scale,
-                                  transform: s.rotation ? `rotate(${s.rotation}deg)` : undefined,
-                                  background: 'rgba(255,255,255,0.22)',
-                                  border: '1px solid rgba(255,255,255,0.45)',
-                                }}
-                              />
-                            ))}
-                            {f.overlayUrl && (
-                              <img
-                                src={f.overlayUrl}
-                                alt={f.name}
-                                style={{
-                                  position: 'absolute',
-                                  inset: 0,
-                                  width: '100%',
-                                  height: '100%',
-                                  objectFit: 'fill',
-                                }}
-                              />
-                            )}
-                          </div>
-                        </div>
-                        <strong>{f.name}</strong>
-                        <span style={{ opacity: 0.78, fontSize: 13 }}>
-                          {hasSharedPhotoSlots(f.slots)
-                            ? `${getRequiredShotCount(f.slots)} รูป (${f.slots.length} ช่อง)`
-                            : `${getRequiredShotCount(f.slots)} รูป`}
-                        </span>
+                        {cat.name} · {formatBaht(cat.priceSatang)}
                       </button>
-                    );
-                  })}
+                    ))}
+                  </div>
+
+                  <div className="frames-grid">
+                    {categoryFrames.map((f) => {
+                      const scale = Math.min(106 / f.canvasWidth, 158 / f.canvasHeight);
+                      const renderW = Math.round(f.canvasWidth * scale);
+                      const renderH = Math.round(f.canvasHeight * scale);
+                      return (
+                        <button
+                          key={f.id}
+                          type="button"
+                          className={`frame-card ${f.id === selectedFrame?.id ? 'selected' : ''}`}
+                          onClick={() => {
+                            playTapSound(kioskUi.soundEnabled);
+                            setSelectedFrameId(f.id);
+                          }}
+                        >
+                          <div className="frame-thumb">
+                            <div
+                              style={{
+                                position: 'relative',
+                                width: renderW,
+                                height: renderH,
+                                background: '#ffffff',
+                              }}
+                            >
+                              {f.slots.map((s, idx) => (
+                                <div
+                                  key={idx}
+                                  style={{
+                                    position: 'absolute',
+                                    left: s.x * scale,
+                                    top: s.y * scale,
+                                    width: s.width * scale,
+                                    height: s.height * scale,
+                                    transform: s.rotation ? `rotate(${s.rotation}deg)` : undefined,
+                                    background: 'rgba(148,163,184,0.32)',
+                                    border: '1px solid rgba(100,116,139,0.45)',
+                                  }}
+                                />
+                              ))}
+                              {f.overlayUrl && (
+                                <img
+                                  src={f.overlayUrl}
+                                  alt={f.name}
+                                  style={{
+                                    position: 'absolute',
+                                    inset: 0,
+                                    width: '100%',
+                                    height: '100%',
+                                    objectFit: 'fill',
+                                  }}
+                                />
+                              )}
+                            </div>
+                          </div>
+                          <strong style={{ fontSize: 15 }}>{f.name}</strong>
+                          <span style={{ color: 'var(--kb-muted)', fontSize: 12 }}>
+                            {hasSharedPhotoSlots(f.slots)
+                              ? `${getRequiredShotCount(f.slots)} ช็อต (${f.slots.length} ช่องตัดครึ่ง)`
+                              : `${getRequiredShotCount(f.slots)} ช็อต`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="panel between">
-                  <div className="row" style={{ gap: 20 }}>
-                    <div>
-                      <div style={{ opacity: 0.75, fontSize: 13 }}>ยอดรวม</div>
-                      <strong style={{ fontSize: 30 }}>{formatBaht(estimatedTotalSatang)}</strong>
+                {/* Right Live Frame Hero Preview + Checkout Panel */}
+                <div className="panel select-right">
+                  {selectedFrame && (
+                    <div className="select-preview-block">
+                      <div className="select-preview-meta">
+                        <div className="kiosk-eyebrow">SELECTED FRAME</div>
+                        <h3 style={{ margin: '4px 0 0', fontSize: 22, fontFamily: 'var(--kb-font-display)' }}>
+                          {selectedFrame.name}
+                        </h3>
+                        <div style={{ color: 'var(--kb-muted)', fontSize: 13 }}>
+                          {selectedCategory?.name} · ถ่ายทั้งหมด {getRequiredShotCount(selectedFrame.slots)} รูป
+                        </div>
+                      </div>
+
+                      <div className="frame-hero-preview">
+                        {(() => {
+                          const scale = Math.min(
+                            200 / selectedFrame.canvasWidth,
+                            270 / selectedFrame.canvasHeight,
+                          );
+                          const rw = Math.round(selectedFrame.canvasWidth * scale);
+                          const rh = Math.round(selectedFrame.canvasHeight * scale);
+                          return (
+                            <div
+                              className="frame-hero-canvas"
+                              style={{
+                                position: 'relative',
+                                width: rw,
+                                height: rh,
+                                background: '#ffffff',
+                                borderRadius: 6,
+                                boxShadow: '0 14px 32px rgba(15,23,42,0.18)',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              {selectedFrame.slots.map((s, idx) => (
+                                <div
+                                  key={idx}
+                                  style={{
+                                    position: 'absolute',
+                                    left: s.x * scale,
+                                    top: s.y * scale,
+                                    width: s.width * scale,
+                                    height: s.height * scale,
+                                    transform: s.rotation ? `rotate(${s.rotation}deg)` : undefined,
+                                    background: 'rgba(148,163,184,0.28)',
+                                    border: '1px dashed rgba(100,116,139,0.55)',
+                                    display: 'grid',
+                                    placeItems: 'center',
+                                    fontSize: 11,
+                                    fontWeight: 700,
+                                    color: '#64748b',
+                                  }}
+                                >
+                                  #{(s.photoIndex ?? idx) + 1}
+                                </div>
+                              ))}
+                              {selectedFrame.overlayUrl && (
+                                <img
+                                  src={selectedFrame.overlayUrl}
+                                  alt={selectedFrame.name}
+                                  style={{
+                                    position: 'absolute',
+                                    inset: 0,
+                                    width: '100%',
+                                    height: '100%',
+                                    objectFit: 'fill',
+                                  }}
+                                />
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </div>
                     </div>
-                    {selectedCategory?.extraPrintEnabled && (
+                  )}
+
+                  {selectedCategory?.extraPrintEnabled && (
+                    <div className="between select-copies-row" style={{ paddingTop: 4 }}>
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: 15 }}>จำนวนใบปริ้น</div>
+                        <div style={{ color: 'var(--kb-muted)', fontSize: 12 }}>
+                          เพิ่มใบละ +{formatBaht(selectedCategory.extraPrintPriceSatang)}
+                        </div>
+                      </div>
                       <div className="row">
-                        <span style={{ fontSize: 16 }}>
-                          จำนวนใบปริ้น (+{formatBaht(selectedCategory.extraPrintPriceSatang)}/ใบ):
-                        </span>
                         <button
                           type="button"
                           className="btn secondary"
-                          style={{ minWidth: 48, padding: '8px 12px' }}
+                          style={{ minWidth: 44, minHeight: 44, padding: '8px 12px' }}
                           disabled={extraPrints <= 0}
                           onClick={() => setExtraPrints((n) => Math.max(0, n - 1))}
                         >
                           <Minus size={18} />
                         </button>
-                        <strong style={{ fontSize: 22, minWidth: 36, textAlign: 'center' }}>
+                        <strong style={{ fontSize: 22, minWidth: 32, textAlign: 'center' }}>
                           {1 + extraPrints}
                         </strong>
                         <button
                           type="button"
                           className="btn secondary"
-                          style={{ minWidth: 48, padding: '8px 12px' }}
+                          style={{ minWidth: 44, minHeight: 44, padding: '8px 12px' }}
                           disabled={extraPrints >= selectedCategory.maxExtraPrints}
                           onClick={() =>
                             setExtraPrints((n) => Math.min(selectedCategory.maxExtraPrints, n + 1))
@@ -891,23 +1162,34 @@ export default function App() {
                           <Plus size={18} />
                         </button>
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
-                  <button
-                    type="button"
-                    className="btn lg"
-                    disabled={!selectedFrame}
-                    onClick={() => {
-                      reportUxStep('frame_selected', { frameId: selectedFrame?.id || '', extraPrints });
-                      reportUxStep('payment_opened', { frameId: selectedFrame?.id || '', extraPrints });
-                      setScreen('payment');
-                      setPayTab('promptpay');
-                      createPromptPayOrder();
-                    }}
-                  >
-                    ดำเนินการชำระเงิน
-                  </button>
+                  <div className="select-checkout-bar">
+                    <div className="between select-total-row">
+                      <span style={{ color: 'var(--kb-muted)', fontSize: 15 }}>ยอดสุทธิ</span>
+                      <strong style={{ fontSize: 30, fontFamily: 'var(--kb-font-display)' }}>
+                        {formatBaht(estimatedTotalSatang)}
+                      </strong>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="btn lg"
+                      style={{ width: '100%' }}
+                      disabled={!selectedFrame}
+                      onClick={() => {
+                        playTapSound(kioskUi.soundEnabled);
+                        reportUxStep('frame_selected', { frameId: selectedFrame?.id || '', extraPrints });
+                        reportUxStep('payment_opened', { frameId: selectedFrame?.id || '', extraPrints });
+                        setScreen('payment');
+                        setPayTab('promptpay');
+                        createPromptPayOrder();
+                      }}
+                    >
+                      ดำเนินการชำระเงิน →
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -915,8 +1197,8 @@ export default function App() {
             {/* SCREEN 4: 3-WAY PAYWALL */}
             {screen === 'payment' && selectedFrame && selectedCategory && (
               <div className="pay-layout">
-                <div className="panel">
-                  <div className="cat-bar">
+                <div className="panel pay-main-card">
+                  <div className="cat-bar" style={{ marginBottom: 16 }}>
                     <button
                       type="button"
                       className={`cat-pill ${payTab === 'promptpay' ? 'active' : ''}`}
@@ -926,7 +1208,7 @@ export default function App() {
                       }}
                     >
                       <QrCode size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                      สแกน PromptPay QR
+                      PromptPay QR
                     </button>
                     <button
                       type="button"
@@ -934,7 +1216,7 @@ export default function App() {
                       onClick={() => setPayTab('voucher')}
                     >
                       <Tag size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                      ใช้โค้ดส่วนลด
+                      โค้ดส่วนลด
                     </button>
                     <button
                       type="button"
@@ -942,7 +1224,7 @@ export default function App() {
                       onClick={() => setPayTab('ticket')}
                     >
                       <Ticket size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                      สแกนบัตรแคชเชียร์
+                      บัตรแคชเชียร์
                     </button>
                   </div>
 
@@ -955,11 +1237,11 @@ export default function App() {
                   {payTab === 'promptpay' && (
                     <div style={{ textAlign: 'center' }}>
                       {payBusy && !activeOrder ? (
-                        <p style={{ fontSize: 20 }}>กำลังสร้าง PromptPay QR...</p>
+                        <p style={{ fontSize: 19 }}>กำลังสร้าง PromptPay QR...</p>
                       ) : activeOrder?.qr ? (
                         <div className="qr-box">
-                          <div style={{ fontWeight: 700, fontSize: 18, marginBottom: 8 }}>
-                            สแกนด้วยแอปธนาคาร (PromptPay)
+                          <div style={{ fontWeight: 700, fontSize: 17, marginBottom: 8 }}>
+                            สแกนจ่ายด้วยแอปธนาคาร (PromptPay)
                           </div>
                           <img
                             src={
@@ -967,12 +1249,18 @@ export default function App() {
                             }
                             alt="PromptPay QR"
                           />
-                          <div style={{ fontSize: 26, fontWeight: 800, marginTop: 10 }}>
+                          <div style={{ fontSize: 28, fontWeight: 800, marginTop: 10 }}>
                             {formatBaht(activeOrder.pricing.finalAmount)}
                           </div>
-                          <div style={{ fontSize: 13, color: '#475569', marginTop: 4 }}>
+                          <div className="qr-timer-bar">
+                            <div
+                              className="qr-timer-fill"
+                              style={{ width: `${Math.min(100, Math.max(0, (qrSecondsLeft / 300) * 100))}%` }}
+                            />
+                          </div>
+                          <div style={{ fontSize: 13, color: '#475569', marginTop: 6 }}>
                             เหลือเวลา {Math.floor(qrSecondsLeft / 60)}:
-                            {String(qrSecondsLeft % 60).padStart(2, '0')} นาที · ระบบจะเริ่มถ่ายอัตโนมัติหลังชำระ
+                            {String(qrSecondsLeft % 60).padStart(2, '0')} นาที · เริ่มถ่ายอัตโนมัติหลังชำระ
                           </div>
                         </div>
                       ) : (
@@ -990,12 +1278,12 @@ export default function App() {
 
                   {payTab === 'voucher' && (
                     <form onSubmit={handleApplyVoucher} style={{ display: 'grid', gap: 14 }}>
-                      <label style={{ fontSize: 18 }}>กรอกโค้ดส่วนลด / คูปองฟรี 100%</label>
+                      <label style={{ fontSize: 17, fontWeight: 700 }}>กรอกโค้ดส่วนลด / คูปองฟรี 100%</label>
                       <input
                         className="input-lg"
                         value={voucherInput}
                         onChange={(e) => setVoucherInput(e.target.value.toUpperCase())}
-                        placeholder="เช่น FREEVIP หรือ SAVE20"
+                        placeholder="เช่น FREE100 หรือ SAVE20"
                       />
                       <button type="submit" className="btn lg" disabled={payBusy || !voucherInput.trim()}>
                         ใช้โค้ดส่วนลดนี้
@@ -1028,51 +1316,78 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="panel" style={{ display: 'grid', gap: 12 }}>
-                  <h3 style={{ margin: 0, fontSize: 22 }}>สรุปรายการ</h3>
-                  <div className="between">
-                    <span>หมวดหมู่ / กรอบ</span>
-                    <strong>
-                      {selectedCategory.name} — {selectedFrame.name}
-                    </strong>
-                  </div>
-                  <div className="between">
-                    <span>ราคาเริ่มต้น (1 ใบปริ้น)</span>
-                    <strong>{formatBaht(selectedCategory.priceSatang)}</strong>
-                  </div>
-                  {extraPrints > 0 && (
+                <div className="panel pay-summary-card">
+                  <div style={{ display: 'grid', gap: 12 }}>
+                    <div>
+                      <div className="kiosk-eyebrow">ORDER SUMMARY</div>
+                      <h3 style={{ margin: '4px 0 0', fontSize: 22, fontFamily: 'var(--kb-font-display)' }}>
+                        สรุปรายการของคุณ
+                      </h3>
+                    </div>
                     <div className="between">
-                      <span>ปริ้นเพิ่ม +{extraPrints} ใบ</span>
-                      <strong>{formatBaht(extraPrints * selectedCategory.extraPrintPriceSatang)}</strong>
+                      <span style={{ color: 'var(--kb-muted)' }}>หมวดหมู่ / กรอบ</span>
+                      <strong>
+                        {selectedCategory.name} — {selectedFrame.name}
+                      </strong>
                     </div>
-                  )}
-                  {appliedVoucher && (
-                    <div className="between" style={{ color: '#86efac' }}>
-                      <span>คูปอง ({appliedVoucher.code})</span>
-                      <strong>-{formatBaht(appliedVoucher.pricing.discountAmount)}</strong>
+                    <div className="between">
+                      <span style={{ color: 'var(--kb-muted)' }}>ราคาเริ่มต้น (1 ใบปริ้น)</span>
+                      <strong>{formatBaht(selectedCategory.priceSatang)}</strong>
                     </div>
-                  )}
-                  <hr style={{ border: 0, borderTop: '1px solid rgba(255,255,255,0.16)', width: '100%' }} />
-                  <div className="between" style={{ fontSize: 24 }}>
-                    <strong>ยอดที่ต้องชำระ</strong>
-                    <strong>{formatBaht(estimatedTotalSatang)}</strong>
+                    {extraPrints > 0 && (
+                      <div className="between">
+                        <span style={{ color: 'var(--kb-muted)' }}>ปริ้นเพิ่ม +{extraPrints} ใบ</span>
+                        <strong>{formatBaht(extraPrints * selectedCategory.extraPrintPriceSatang)}</strong>
+                      </div>
+                    )}
+                    {appliedVoucher && (
+                      <div className="between" style={{ color: '#16a34a' }}>
+                        <span>คูปอง ({appliedVoucher.code})</span>
+                        <strong>-{formatBaht(appliedVoucher.pricing.discountAmount)}</strong>
+                      </div>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="btn secondary"
-                    onClick={async () => {
-                      stopPolling();
-                      if (activeOrder && activeOrder.paymentStatus === 'pending') {
-                        await bridgeApi(`/api/orders/${encodeURIComponent(activeOrder.orderId)}`, {
-                          method: 'DELETE',
-                        }).catch(() => {});
-                      }
-                      setActiveOrder(null);
-                      setScreen('select-frame');
-                    }}
-                  >
-                    เปลี่ยนกรอบรูป / ยกเลิก
-                  </button>
+
+                  <div style={{ display: 'grid', gap: 12, marginTop: 'auto' }}>
+                    <hr
+                      style={{ border: 0, borderTop: '1px solid var(--kb-border)', width: '100%', margin: 0 }}
+                    />
+                    <div className="between" style={{ fontSize: 26 }}>
+                      <strong>ยอดที่ต้องชำระ</strong>
+                      <strong style={{ fontFamily: 'var(--kb-font-display)' }}>
+                        {formatBaht(estimatedTotalSatang)}
+                      </strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      style={{ width: '100%' }}
+                      onClick={async () => {
+                        stopPolling();
+                        if (activeOrder && activeOrder.paymentStatus === 'pending') {
+                          reportUxStep(
+                            'payment_canceled',
+                            { orderId: activeOrder.orderId },
+                            activeOrder.orderId,
+                          );
+                          if (cfg?.security?.snapshotOnAbandonEnabled) {
+                            void captureSecuritySnapshot('payment_abandoned', {
+                              orderId: activeOrder.orderId,
+                              frameId: selectedFrame?.id,
+                              note: 'user_canceled_payment',
+                            });
+                          }
+                          await bridgeApi(`/api/orders/${encodeURIComponent(activeOrder.orderId)}`, {
+                            method: 'DELETE',
+                          }).catch(() => {});
+                        }
+                        setActiveOrder(null);
+                        setScreen('select-frame');
+                      }}
+                    >
+                      เปลี่ยนกรอบรูป / ยกเลิก
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -1084,6 +1399,7 @@ export default function App() {
                 retakeIndex={retakeIndex}
                 existingPhotos={photos}
                 studioConfig={cfg.studio}
+                soundEnabled={kioskUi.soundEnabled}
                 onComplete={(captured) => {
                   setPhotos(captured);
                   setRetakeIndex(null);
@@ -1092,26 +1408,26 @@ export default function App() {
               />
             )}
 
-            {/* SCREEN 6: REVIEW, PER-PHOTO RETAKE & FILTERS */}
+            {/* SCREEN 6: REVIEW, PER-PHOTO RETAKE, GEN Z FILTERS & FILM DATE STAMP */}
             {screen === 'review' && selectedFrame && cfg && (
               <div className="review-layout">
-                <div className="panel" style={{ display: 'grid', placeItems: 'center' }}>
+                <div className="panel review-preview-card" style={{ display: 'grid', placeItems: 'center' }}>
                   {previewComposite ? (
-                    <img
-                      src={previewComposite}
-                      alt="Preview"
-                      style={{ maxHeight: '72vh', maxWidth: '100%', objectFit: 'contain', borderRadius: 12 }}
-                    />
+                    <img src={previewComposite} alt="Preview" className="review-preview-img" />
                   ) : (
                     <div>กำลังสร้างตัวอย่างรูป...</div>
                   )}
                 </div>
 
-                <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                <div
+                  className="panel review-controls-card"
+                  style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
+                >
                   {cfg.studio.retakeEnabled && (
                     <div>
-                      <h3 style={{ margin: '0 0 10px', fontSize: 20 }}>
-                        แตะรูปที่ต้องการถ่ายซ่อม (Retake เฉพาะรูปได้)
+                      <div className="kiosk-eyebrow">TAP ANY PHOTO TO RETAKE</div>
+                      <h3 style={{ margin: '4px 0 10px', fontSize: 19 }}>
+                        แตะรูปที่ต้องการถ่ายซ่อม (Retake เฉพาะช็อตได้)
                       </h3>
                       <div className="shot-grid">
                         {photos.map((src, idx) => (
@@ -1119,6 +1435,7 @@ export default function App() {
                             key={idx}
                             className="shot-tile"
                             onClick={() => {
+                              playTapSound(kioskUi.soundEnabled);
                               reportUxStep('photo_retake', { slotIndex: idx }, activeOrder?.orderId);
                               setRetakeIndex(idx);
                               setScreen('capture');
@@ -1138,9 +1455,9 @@ export default function App() {
 
                   {cfg.studio.filtersEnabled && (
                     <div>
-                      <h3 style={{ margin: '0 0 10px', fontSize: 20 }}>
-                        <Sparkles size={18} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                        เลือกฟิลเตอร์
+                      <h3 style={{ margin: '0 0 10px', fontSize: 18 }}>
+                        <Sparkles size={17} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                        เลือกโทนฟิลเตอร์
                       </h3>
                       <div className="filter-strip">
                         {FILTER_PRESETS.map((f) => (
@@ -1148,21 +1465,44 @@ export default function App() {
                             key={f.id}
                             type="button"
                             className={`filter-btn ${selectedFilter === f.id ? 'active' : ''}`}
-                            onClick={() => setSelectedFilter(f.id)}
+                            onClick={() => {
+                              playTapSound(kioskUi.soundEnabled);
+                              setSelectedFilter(f.id);
+                            }}
                           >
-                            {f.label}
+                            <span className="filter-swatch" style={{ background: f.swatch }} />
+                            <span>{f.label}</span>
                           </button>
                         ))}
                       </div>
                     </div>
                   )}
 
+                  <div className="between" style={{ paddingTop: 2 }}>
+                    <button
+                      type="button"
+                      className={`filter-btn ${dateStampEnabled ? 'active' : ''}`}
+                      onClick={() => {
+                        playTapSound(kioskUi.soundEnabled);
+                        setDateStampEnabled((v) => !v);
+                      }}
+                    >
+                      <Calendar size={16} />
+                      <span>
+                        ประทับวันที่กล้องฟิล์ม ({formatFilmDateStamp()}) : {dateStampEnabled ? 'เปิด' : 'ปิด'}
+                      </span>
+                    </button>
+                  </div>
+
                   <div style={{ marginTop: 'auto' }}>
                     <button
                       type="button"
                       className="btn lg"
                       style={{ width: '100%' }}
-                      onClick={finalizeSession}
+                      onClick={() => {
+                        playTapSound(kioskUi.soundEnabled);
+                        finalizeSession();
+                      }}
                     >
                       <CheckCircle2 size={24} /> ยืนยัน ปริ้นและรับไฟล์ดิจิทัล
                     </button>
@@ -1173,26 +1513,22 @@ export default function App() {
 
             {/* SCREEN 7: FINAL RESULT, AUTO-PRINT & QR/EMAIL SHARING */}
             {screen === 'result' && cfg && (
-              <div className="review-layout">
+              <div className="review-layout result-layout">
                 <div
-                  className="panel"
+                  className="panel result-preview-card"
                   style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}
                 >
                   {finalComposite && (
-                    <img
-                      src={finalComposite}
-                      alt="Final Photo"
-                      style={{ maxHeight: '64vh', maxWidth: '100%', objectFit: 'contain', borderRadius: 12 }}
-                    />
+                    <img src={finalComposite} alt="Final Photo" className="strip-reveal result-preview-img" />
                   )}
-                  <div className="row" style={{ fontSize: 16 }}>
-                    <Printer size={18} />
+                  <div className="welcome-price-pill">
+                    <Printer size={17} />
                     <span>
                       {printStatus === 'printing' && 'กำลังสั่งพิมพ์รูปอัตโนมัติ...'}
                       {printStatus === 'printed' &&
                         `สั่งพิมพ์เรียบร้อย (${1 + (activeOrder?.pricing.extraPrints ?? extraPrints)} ใบ)`}
                       {printStatus === 'skipped' && 'โหมดไฟล์ดิจิทัล (ไม่ได้สั่งพิมพ์)'}
-                      {printStatus === 'failed' && 'สั่งพิมพ์ไม่สำเร็จ — กรุณาแจ้งเจ้าหน้าที่ (ไฟล์ดิจิทัลยังดาวน์โหลดได้)'}
+                      {printStatus === 'failed' && 'สั่งพิมพ์ไม่สำเร็จ — กรุณาแจ้งเจ้าหน้าที่ (ดาวน์โหลดผ่าน QR ได้ปกติ)'}
                     </span>
                   </div>
                 </div>
@@ -1201,9 +1537,12 @@ export default function App() {
                   className="panel"
                   style={{ display: 'flex', flexDirection: 'column', gap: 16, justifyContent: 'center' }}
                 >
-                  <h2 style={{ margin: 0, fontSize: 28, textAlign: 'center' }}>
-                    สแกน QR เพื่อดาวน์โหลดรูปและ GIF
-                  </h2>
+                  <div style={{ textAlign: 'center' }}>
+                    <div className="kiosk-eyebrow">SCAN & SAVE</div>
+                    <h2 style={{ margin: '4px 0 0', fontSize: 28, fontFamily: 'var(--kb-font-display)' }}>
+                      สแกน QR รับรูปและ GIF ทันที
+                    </h2>
+                  </div>
                   {resultError && (
                     <div className="err-text" style={{ textAlign: 'center' }}>
                       {resultError}
@@ -1229,7 +1568,7 @@ export default function App() {
 
                   {cfg.download.emailEnabled && bootstrap.emailConfigured && sessionResult?.sessionId && (
                     <form onSubmit={handleSendEmail} style={{ display: 'grid', gap: 10 }}>
-                      <label style={{ fontSize: 16 }}>
+                      <label style={{ fontSize: 15, fontWeight: 700 }}>
                         <Mail size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
                         หรือส่งลิงก์เข้าอีเมลของคุณ
                       </label>
@@ -1247,7 +1586,9 @@ export default function App() {
                           {emailSending ? 'กำลังส่ง...' : 'ส่งเมล'}
                         </button>
                       </div>
-                      {emailStatus && <div style={{ fontSize: 14, opacity: 0.9 }}>{emailStatus}</div>}
+                      {emailStatus && (
+                        <div style={{ fontSize: 14, color: 'var(--kb-muted)' }}>{emailStatus}</div>
+                      )}
                     </form>
                   )}
 

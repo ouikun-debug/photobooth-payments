@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, SwitchCamera } from 'lucide-react';
 import { bridgeApi } from '../api';
 import { reportKioskEvent } from '../utils/telemetry';
+import { playCountdownBeep, playShutterSound } from '../utils/sound';
 import type { BoothConfig } from '../../../shared/types';
 
 interface CaptureStudioProps {
@@ -9,6 +10,7 @@ interface CaptureStudioProps {
   retakeIndex: number | null;
   existingPhotos: string[];
   studioConfig: BoothConfig['studio'];
+  soundEnabled?: boolean;
   onComplete: (photos: string[]) => void;
 }
 
@@ -17,6 +19,7 @@ export function CaptureStudio({
   retakeIndex,
   existingPhotos,
   studioConfig,
+  soundEnabled = true,
   onComplete,
 }: CaptureStudioProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -25,7 +28,8 @@ export function CaptureStudio({
   const [countdown, setCountdown] = useState<number | null>(null);
   const [flash, setFlash] = useState(false);
   const [currentShot, setCurrentShot] = useState(retakeIndex !== null ? retakeIndex : 0);
-  const [statusText, setStatusText] = useState('เตรียมพร้อมหน้ากล้อง...');
+  const [capturedThumbs, setCapturedThumbs] = useState<string[]>([...existingPhotos]);
+  const [statusText, setStatusText] = useState('จัดท่าให้เป๊ะ แล้วมองกล้องเลย ✨');
   const [error, setError] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
 
@@ -130,8 +134,8 @@ export function CaptureStudio({
         setCurrentShot(slotIdx);
         setStatusText(
           retakeIndex !== null
-            ? `กำลังถ่ายซ่อมรูปที่ ${slotIdx + 1}`
-            : `รูปที่ ${slotIdx + 1} จาก ${totalShots} — มองกล้องแล้วยิ้มเลย!`,
+            ? `กำลังถ่ายซ่อมช็อตที่ ${slotIdx + 1} — พร้อมนะ!`
+            : `ช็อตที่ ${slotIdx + 1} / ${totalShots} — มองเลนส์แล้วยิ้มเลย!`,
         );
 
         // Auto multi-camera switch between shots when configured
@@ -143,17 +147,20 @@ export function CaptureStudio({
         const secs = Math.max(1, studioConfig.countdownSeconds || 3);
         for (let t = secs; t >= 1; t -= 1) {
           setCountdown(t);
+          playCountdownBeep(t, soundEnabled);
           await new Promise((r) => setTimeout(r, 1000));
         }
         setCountdown(null);
         setFlash(true);
+        playShutterSound(soundEnabled);
         const photoDataUrl = await grabSingleFrame();
         photosRef.current[slotIdx] = photoDataUrl;
-        await new Promise((r) => setTimeout(r, 180));
+        setCapturedThumbs([...photosRef.current]);
+        await new Promise((r) => setTimeout(r, 200));
         setFlash(false);
 
         if (step < indicesToShoot.length - 1) {
-          setStatusText('เยี่ยมมาก! เตรียมท่าต่อไป...');
+          setStatusText('สวยมาก! เปลี่ยนท่าช็อตถัดไปเลย...');
           await new Promise((r) => setTimeout(r, 1100));
         }
       }
@@ -164,7 +171,7 @@ export function CaptureStudio({
       runningRef.current = false;
       setCapturing(false);
     }
-  }, [devices.length, grabSingleFrame, onComplete, retakeIndex, studioConfig, totalShots]);
+  }, [devices.length, grabSingleFrame, onComplete, retakeIndex, soundEnabled, studioConfig, totalShots]);
 
   // Auto-start capture 1.2s after camera opens
   useEffect(() => {
@@ -175,46 +182,82 @@ export function CaptureStudio({
   }, [runCaptureSequence]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1, minHeight: 0 }}>
-      <div className="between">
-        <div>
-          <h2 style={{ margin: 0, fontSize: 24 }}>{statusText}</h2>
-          <div style={{ opacity: 0.78, fontSize: 15 }}>
-            ช่องรูป #{currentShot + 1} / {totalShots}
-          </div>
-        </div>
-        <div className="row">
-          {studioConfig.multiCameraMode === 'manual' && devices.length > 1 && (
-            <button
-              type="button"
-              className="btn secondary"
-              onClick={() => setCameraIdx((i) => (i + 1) % devices.length)}
-            >
-              <SwitchCamera size={20} /> สลับมุมกล้อง ({cameraIdx + 1}/{devices.length})
-            </button>
+    <div className="capture-shell">
+      <div className="studio-body">
+        <div className="studio-stage">
+          {studioConfig.cameraMode !== 'dslr' ? (
+            <video ref={videoRef} playsInline muted className="studio-video" />
+          ) : (
+            <div style={{ textAlign: 'center', padding: 32, color: '#fff' }}>
+              <Camera size={72} />
+              <h2>โหมดกล้อง DSLR USB</h2>
+              <p>มองไปที่เลนส์กล้องด้านหน้า</p>
+            </div>
           )}
-          {!capturing && (
-            <button type="button" className="btn" onClick={runCaptureSequence}>
-              <Camera size={20} /> ถ่ายใหม่
-            </button>
+
+          {/* Viewfinder corner brackets */}
+          <div className="vf-corner vf-tl" />
+          <div className="vf-corner vf-tr" />
+          <div className="vf-corner vf-bl" />
+          <div className="vf-corner vf-br" />
+
+          {countdown !== null && (
+            <div key={countdown} className="countdown-ring">
+              <span className="countdown-num">{countdown}</span>
+            </div>
           )}
+          {flash && <div className="flash-overlay" />}
         </div>
-      </div>
 
-      {error && <div className="err-text">{error}</div>}
-
-      <div className="studio-stage">
-        {studioConfig.cameraMode !== 'dslr' ? (
-          <video ref={videoRef} playsInline muted className="studio-video" />
-        ) : (
-          <div style={{ textAlign: 'center', padding: 32 }}>
-            <Camera size={72} />
-            <h2>โหมดกล้อง DSLR USB</h2>
-            <p>มองไปที่เลนส์กล้องด้านหน้า</p>
+        {/* Right Studio Column: Status + Film-strip shot tracker + Controls */}
+        <div className="panel studio-sidebar">
+          <div>
+            <div className="kiosk-eyebrow">
+              SHOT {currentShot + 1} OF {totalShots}
+            </div>
+            <h2 style={{ margin: '4px 0 0', fontSize: 20, lineHeight: 1.3 }}>{statusText}</h2>
+            {error && <div className="err-text">{error}</div>}
           </div>
-        )}
-        {countdown !== null && <div className="countdown-badge">{countdown}</div>}
-        {flash && <div className="flash-overlay" />}
+
+          <div className="shot-rail">
+            {Array.from({ length: totalShots }, (_, idx) => {
+              const thumb = capturedThumbs[idx];
+              const isCurrent = idx === currentShot;
+              return (
+                <div
+                  key={idx}
+                  className={`shot-rail-slot ${isCurrent ? 'active' : ''} ${thumb ? 'done' : ''}`}
+                >
+                  {thumb ? (
+                    <img src={thumb} alt={`Shot ${idx + 1}`} />
+                  ) : (
+                    <span className="shot-rail-num">0{idx + 1}</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {(studioConfig.multiCameraMode === 'manual' && devices.length > 1) || !capturing ? (
+            <div style={{ display: 'grid', gap: 8, marginTop: 'auto' }}>
+              {studioConfig.multiCameraMode === 'manual' && devices.length > 1 && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  style={{ width: '100%' }}
+                  onClick={() => setCameraIdx((i) => (i + 1) % devices.length)}
+                >
+                  <SwitchCamera size={18} /> สลับมุมกล้อง ({cameraIdx + 1}/{devices.length})
+                </button>
+              )}
+              {!capturing && (
+                <button type="button" className="btn" style={{ width: '100%' }} onClick={runCaptureSequence}>
+                  <Camera size={18} /> ถ่ายใหม่
+                </button>
+              )}
+            </div>
+          ) : null}
+        </div>
       </div>
     </div>
   );

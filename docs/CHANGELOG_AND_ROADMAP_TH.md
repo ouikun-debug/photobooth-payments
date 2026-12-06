@@ -18,7 +18,7 @@
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
 | **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.3`** (ฝัง `BUILD_COMMIT` ใน `/health`) | Branch `main` ซิงก์ตรงกับ `origin/main` และ Deploy บน `bsm` แล้ว |
 | **SQLite Schema Version** | **`PRAGMA user_version = 5`** | WAL mode, Foreign Keys ON, Migration v5 (เพิ่ม `booths.location`, `sessions` download analytics, ตาราง `security_snapshots`) |
-| **Automated Test Suite** | 🟢 **25 / 25 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (25 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **26 / 26 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (26 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
 | **Windows Booth OTA Release** | 🟢 **`v1.2.3` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum เรียบร้อย ตู้ Windows กด `Update-PhotoBooth.bat` หรือรับ Auto-OTA ได้ทันที |
@@ -26,6 +26,18 @@
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-06 — dslrBooth × Gen Z Customizable Kiosk UI & 2-Column Split Layout (Deployed on VPS)
+**หัวข้อ:** ยกเครื่อง Kiosk UI สไตล์ dslrBooth สำหรับ Gen Z พร้อมตัวปรับแต่ง 1-Click Preset & Live Preview ใน Admin
+- **Shared Theme Engine (`web/shared/kioskThemes.ts`, `src/server/defaults.mjs`, `web/shared/types.ts`)**:
+  - เพิ่ม `kioskUi` config (`themePreset`, `layoutOrientation`, `buttonStyle`, `fontStyle`, `overlayOpacity`, `touchAnywhereToStart`, `showWelcomeShowcase`, `showWelcomeText`, `showPriceBadge`, `soundEnabled`, `dateStampDefault`) รองรับสืบทอด Global → Booth Override
+  - เพิ่ม 4 ธีมสำเร็จรูป Gen Z: **`korean-cream`** (Korean Minimal / Haru Film — ค่าเริ่มต้น), **`pastel-brutal`** (Gen Z Pastel Pop), **`y2k-chrome`** (Y2K Cyber Flash), **`editorial-noir`** (Editorial Noir) พร้อมคำนวณสีตัวอักษรปุ่มอัตโนมัติ (`getContrastTextColor`)
+- **Unified 2-Column Split Kiosk Layout + Orientation Switch (`web/kiosk/src/App.tsx`, `styles.css`, `CaptureStudio.tsx`, `filters.ts`, `composer.ts`, `sound.ts`)**:
+  - จัดวางครบทั้ง **7 หน้าลูกค้าเป็นคอลัมน์คู่ ซ้าย–ขวาเต็มความสูง (2-Column Split)** เป็นค่าเริ่มต้น (`layoutOrientation: 'landscape'`) เหมาะกับจอแนวนอน: Welcome (ข้อความ/CTA | 4-Cut Showcase), Tutorial (บทนำ/CTA | 3 ขั้นตอน), Select Frame (หมวดหมู่ & กรอบ | Hero Preview & ชำระเงิน), Payment (PromptPay QR / คูปอง / บัตรคิว | Order Summary), Capture Studio (Viewfinder | แถบสถานะ & Shot Rail), Review (พรีวิวเต็ม | Retake & ฟิลเตอร์), Result (รูปกรอบ | QR ดาวน์โหลด & อีเมล)
+  - พร้อมตัวเลือก **`layoutOrientation`** ใน Admin เพื่อสลับเป็น **`portrait`** (แนวตั้งบน–ล่างสำหรับจอ 9:16) หรือ **`auto`** (สลับตาม `@media (orientation: portrait)` อัตโนมัติ) ได้ต่อเครื่องหรือทั้งระบบ
+- **Admin Customizer (`web/admin/src/components/BoothsBrandingTab.tsx`, `styles.css`)**:
+  - เพิ่ม **Live Mini Kiosk Preview** แบบเรียลไทม์ (สลับกรอบพรีวิวแนวตั้ง/แนวนอนตาม `layoutOrientation`) + การ์ดเลือก 4 ธีมใน 1 คลิก + ตัวเลือกจัดวางแนวตั้ง/แนวนอน, ทรงปุ่ม, ฟอนต์, แถบเลื่อนความเข้มพื้นหลัง และสวิตช์ dslrBooth ทั้งหมด
+- **Tests ที่เพิ่ม**: เพิ่มชุดทดสอบ `kioskUi` (`themePreset`, `layoutOrientation`, `buttonStyle`, `fontStyle`, toggles) ทั้งค่าเริ่มต้น, global update, per-booth override และ bootstrap delivery ใน `tests/server.test.mjs` รวม **26/26 ผ่านทั้งหมด**
 
 ### 2026-12-06 — `v1.2.3` (Deployed on VPS + Windows OTA Published)
 **หัวข้อ:** P0 Operations Hardening — ฝัง `BUILD_COMMIT` ใน `/health`, ตรวจยืนยัน Nginx/Cloudflare Brotli & Caching, เตรียม Windows OTA `v1.2.3` และกฎการทำงาน Dev & AI

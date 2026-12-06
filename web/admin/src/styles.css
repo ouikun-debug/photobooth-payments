@@ -1314,6 +1314,208 @@ code {
   }
 }
 
+/* --- dslrBooth Kiosk Live Preview & Gen Z Preset Picker (Admin) --- */
+.kiosk-preview-wrap {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px 14px;
+}
+.kiosk-mini-screen {
+  position: relative;
+  border-radius: 14px;
+  overflow: hidden;
+  min-height: 210px;
+  background-size: cover;
+  background-position: center;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 24px;
+  gap: 16px;
+}
+.kiosk-mini-screen.orient-portrait {
+  max-width: 240px;
+  min-height: 360px;
+  margin: 0 auto;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 18px 16px;
+  gap: 12px;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12);
+}
+.kiosk-mini-screen.orient-portrait .kiosk-mini-showcase {
+  order: -1;
+  padding-right: 0;
+  transform: scale(0.84);
+}
+.kiosk-mini-screen.orient-portrait .kiosk-mini-content {
+  align-items: center !important;
+  text-align: center !important;
+}
+.kiosk-mini-screen.orient-portrait .kiosk-mini-title {
+  font-size: 18px;
+}
+.kiosk-mini-dim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.kiosk-mini-content {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+  text-align: center;
+}
+.kiosk-mini-screen.pos-left .kiosk-mini-content {
+  align-items: flex-start;
+  text-align: left;
+}
+.kiosk-mini-screen.pos-right .kiosk-mini-content {
+  align-items: flex-end;
+  text-align: right;
+}
+.kiosk-mini-logo {
+  max-height: 28px;
+  max-width: 120px;
+  object-fit: contain;
+}
+.kiosk-mini-chip {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  background: rgba(128, 128, 128, 0.18);
+}
+.kiosk-mini-title {
+  font-size: 22px;
+  font-weight: 800;
+  line-height: 1.1;
+}
+.kiosk-mini-sub {
+  font-size: 11px;
+  opacity: 0.78;
+  margin-top: 4px;
+}
+.kiosk-mini-price {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.16);
+}
+.kiosk-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.kiosk-mini-hint {
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  opacity: 0.65;
+  margin-top: 5px;
+  font-weight: 700;
+}
+.kiosk-mini-showcase {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding-right: 6px;
+}
+.kiosk-mini-strip {
+  width: 48px;
+  background: #ffffff;
+  border-radius: 6px;
+  padding: 5px 5px 10px;
+  box-shadow: 0 10px 22px rgba(15, 23, 42, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.kiosk-mini-strip span {
+  display: block;
+  height: 24px;
+  border-radius: 2px;
+  background: linear-gradient(135deg, #fbcfe8, #fde68a);
+}
+.kiosk-mini-strip.a {
+  transform: rotate(-7deg);
+}
+.kiosk-mini-strip.b {
+  transform: rotate(7deg) translate(-10px, 10px);
+}
+.kiosk-mini-strip.b span {
+  background: linear-gradient(135deg, #bae6fd, #c7d2fe);
+}
+
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+}
+.preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+.preset-card:hover {
+  border-color: var(--accent);
+}
+.preset-card.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.18);
+  background: #f0fdfa;
+}
+.preset-card small {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+.preset-swatches {
+  display: flex;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+.preset-swatches span {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.2);
+}
+
+@media (max-width: 640px) {
+  .kiosk-mini-showcase {
+    display: none;
+  }
+}
+
 @media print {
   .topbar,
   .tabs,

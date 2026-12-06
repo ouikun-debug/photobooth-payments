@@ -3,17 +3,30 @@ export const DEFAULT_BOOTH_CONFIG = {
     brandName: 'Photo Booth Studio',
     logoUrl: '',
     backgroundUrl: '',
-    backgroundColor: '#0f172a',
-    primaryColor: '#0ea5e9',
-    secondaryColor: '#f43f5e',
-    textColor: '#f8fafc',
+    backgroundColor: '#faf6f0',
+    primaryColor: '#18181b',
+    secondaryColor: '#e11d48',
+    textColor: '#18181b',
   },
   welcome: {
-    title: 'แตะเพื่อเริ่มถ่ายรูป',
-    subtitle: 'ชำระเงินง่ายผ่าน PromptPay, คูปอง หรือบัตรคิว',
-    startButtonText: 'เริ่มถ่ายรูป',
-    startButtonColor: '#0ea5e9',
+    title: 'SNAP YOUR MOMENT',
+    subtitle: 'เลือกกรอบ · สแกนจ่าย PromptPay · รับรูปปริ้น & ไฟล์ดิจิทัลทันที',
+    startButtonText: 'แตะเพื่อเริ่มถ่ายรูป',
+    startButtonColor: '#18181b',
     startButtonPosition: 'bottom', // 'bottom' | 'center' | 'left' | 'right'
+  },
+  kioskUi: {
+    themePreset: 'korean-cream', // 'korean-cream' | 'pastel-brutal' | 'y2k-chrome' | 'editorial-noir'
+    layoutOrientation: 'landscape', // 'landscape' (2-column split) | 'portrait' | 'auto'
+    buttonStyle: 'pill', // 'pill' | 'rounded' | 'brutal' | 'glass'
+    fontStyle: 'editorial-serif', // 'modern-sans' | 'editorial-serif' | 'playful-rounded' | 'mono-retro'
+    overlayOpacity: 18, // 0..80 (%)
+    touchAnywhereToStart: true,
+    showWelcomeShowcase: true,
+    showWelcomeText: true,
+    showPriceBadge: true,
+    soundEnabled: true,
+    dateStampDefault: true,
   },
   promoPopup: {
     enabled: false,
