@@ -128,12 +128,13 @@ ssh bsm "cd /opt/photobooth-payments && docker compose up -d --force-recreate"
 
 ```bash
 # 1. ส่งโค้ดสะอาดจาก Git HEAD ขึ้นไปทับใน /opt/photobooth-payments (ไม่แตะ .env และไม่แตะข้อมูลใน volume)
+COMMIT=$(git rev-parse --short HEAD)
 git archive --format=tar HEAD | ssh bsm "tar -xf - -C /opt/photobooth-payments"
 
-# 2. Build image ใหม่และรีสตาร์ตเฉพาะบริการ payments (ไม่แตะ Nginx และไม่กระทบเว็บอื่น)
-ssh bsm "cd /opt/photobooth-payments && docker compose up -d --build"
+# 2. Build image ใหม่พร้อมฝัง BUILD_COMMIT ลง /health และรีสตาร์ตเฉพาะบริการ payments (ไม่แตะ Nginx และไม่กระทบเว็บอื่น)
+ssh bsm "cd /opt/photobooth-payments && BUILD_COMMIT=$COMMIT docker compose up -d --build"
 
-# 3. ตรวจสุขภาพหลังอัปเดต
+# 3. ตรวจสุขภาพหลังอัปเดต (ควรเห็น version และ commit ตรงกับ Git HEAD)
 ssh bsm "curl -fsS http://127.0.0.1:8080/health && echo ''"
 ```
 

@@ -113,6 +113,7 @@ export function createApp({
       mailer,
       publicLimiter,
       publicBaseUrl,
+      buildInfo: config.buildInfo,
     }),
   );
 

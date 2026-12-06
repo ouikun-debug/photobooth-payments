@@ -51,6 +51,12 @@ This repository implements an all-in-one, multi-booth self-service photobooth pl
 ### 5. Git, Release & Deployment Gate (Strict)
 - **Require explicit user confirmation**: NEVER run `git commit`, `git push`, server deployment (`rsync`/`ssh`/`docker compose`), or OTA release publishing (`npm run release:publish`) until the user explicitly confirms right before execution. Stop after local implementation and verification, summarize the changes, and wait for approval.
 
+### 6. Collaborative Dev & AI Continuity Protocol (Mandatory for All Devs & AI Agents)
+- **Always pull first**: Before modifying any code, check `git status`, fetch `origin`, and run `git pull --ff-only origin main` (if clean; never discard uncommitted work). Read `docs/CHANGELOG_AND_ROADMAP_TH.md` to understand current production state, DB migration version, and open roadmap items.
+- **Test every new/changed function**: Every new function, endpoint, middleware, DB migration, Bridge proxy, or bug fix MUST include thorough automated tests in `tests/*.test.mjs` covering happy paths, validation errors, security/multi-tenant RBAC isolation, money/state invariants, and edge cases. For UI changes, verify Desktop + Mobile (`390×844`) in a headless browser with 0 console/network errors.
+- **Always update Markdown docs**: Update `docs/CHANGELOG_AND_ROADMAP_TH.md` (Changelog, Current Status, and Future Roadmap) on every change, and keep relevant technical docs (`docs/DEPLOYMENT_AND_OPERATIONS_TH.md`, `docs/ANALYTICS_MOBILE_UX_AND_PERFORMANCE_TH.md`, `docs/architecture.md`, `docs/kiosk-and-hardware.md`) strictly in sync with code.
+- **Full quality gate**: Always run `npm run format && npm run check` (ESLint, Prettier, `tsc --noEmit`, `npm test`, `npm run build`) and pass 100% before concluding.
+
 ---
 
 ## Code Organization & Quality Standards

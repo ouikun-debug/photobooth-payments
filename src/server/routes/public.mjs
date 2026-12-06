@@ -9,24 +9,47 @@ import { getGlobalBoothConfig, nowIso } from '../db.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-function readServerBuildInfo() {
-  for (const candidate of [path.join(repoRoot, 'version.json'), path.join(repoRoot, 'package.json')]) {
+function sanitizeCommit(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return /^[a-zA-Z0-9._-]{4,40}$/.test(trimmed) ? trimmed : null;
+}
+
+export function resolveServerBuildInfo({ rootDir = repoRoot, env = process.env } = {}) {
+  let version = '1.0.0';
+  let fileCommit = null;
+  for (const candidate of [path.join(rootDir, 'version.json'), path.join(rootDir, 'package.json')]) {
     try {
       if (fs.existsSync(candidate)) {
         const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
-        return {
-          version: String(parsed.version || '1.0.0'),
-          commit: typeof parsed.commit === 'string' ? parsed.commit : null,
-        };
+        if (parsed.version) version = String(parsed.version);
+        if (!fileCommit) fileCommit = sanitizeCommit(parsed.commit);
+        break;
       }
     } catch {
       // ignore malformed json
     }
   }
-  return { version: '1.0.0', commit: null };
+
+  let dotCommit = null;
+  try {
+    const commitFile = path.join(rootDir, '.build-commit');
+    if (fs.existsSync(commitFile)) {
+      dotCommit = sanitizeCommit(fs.readFileSync(commitFile, 'utf8'));
+    }
+  } catch {
+    // ignore unreadable .build-commit
+  }
+
+  const envCommit = sanitizeCommit(env?.BUILD_COMMIT) || sanitizeCommit(env?.GIT_COMMIT);
+  return {
+    version,
+    commit: envCommit || dotCommit || fileCommit || null,
+  };
 }
 
-const serverBuildInfo = readServerBuildInfo();
+const serverBuildInfo = resolveServerBuildInfo();
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -168,8 +191,9 @@ function renderDownloadHtml({ session, branding, downloadCfg, photos, emailConfi
 </html>`;
 }
 
-export function createPublicRouter({ db, mediaStore, mailer, publicLimiter, publicBaseUrl }) {
+export function createPublicRouter({ db, mediaStore, mailer, publicLimiter, publicBaseUrl, buildInfo }) {
   const router = express.Router();
+  const effectiveBuildInfo = buildInfo || serverBuildInfo;
 
   // --- Healthcheck (probes SQLite) ---
   router.get('/health', (_req, res) => {
@@ -178,8 +202,8 @@ export function createPublicRouter({ db, mediaStore, mailer, publicLimiter, publ
       return res.json({
         ok: true,
         db: 'ok',
-        version: serverBuildInfo.version,
-        commit: serverBuildInfo.commit,
+        version: effectiveBuildInfo.version,
+        commit: effectiveBuildInfo.commit,
         at: nowIso(),
       });
     } catch {

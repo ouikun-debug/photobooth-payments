@@ -1,0 +1,61 @@
+---
+description: Mandatory engineering workflow for every developer and AI agent (pull first, test every new function, keep Markdown docs & roadmap updated)
+alwaysApply: true
+---
+
+# Mandatory Dev & AI Continuity Protocol
+
+Every developer and AI assistant continuing work on `photobooth-payments` **MUST** follow this checklist on every task, without exception.
+
+---
+
+## 1. Sync & Pull Before Starting Any Work (`git pull` First)
+1. **Before editing any file**, inspect the repository state and pull the latest changes from remote:
+   ```bash
+   git status --short
+   git fetch origin
+   ```
+   - If the working tree is clean on `main`, run `git pull --ff-only origin main` (or `git pull --rebase origin main` if ahead with local commits).
+   - If there are uncommitted local changes from another task, **DO NOT overwrite or discard them** — inform the user and resolve/stash only with explicit confirmation.
+2. **Read current context first**:
+   - Read `AGENTS.md` for non-negotiable payment, security, SQLite, and hardware invariants.
+   - Read `docs/CHANGELOG_AND_ROADMAP_TH.md` to know the latest deployed commit, DB schema version (`PRAGMA user_version`), live production state, and active roadmap priorities.
+
+---
+
+## 2. Write Thorough Tests for Every Added or Modified Function
+1. **No untested logic**: Every new function, helper, SQLite migration, Express route, middleware, Bridge handler, Kiosk utility, or bug fix **MUST** include automated tests in `tests/*.test.mjs` (using Node's built-in `node:test` and `node:assert/strict`).
+2. **Required test coverage checklist for each change**:
+   - **Happy path**: Normal inputs, expected HTTP status, exact response schema, and persisted DB state.
+   - **Validation & error paths**: Invalid/missing payloads (`400`), unauthenticated (`401`), forbidden/RBAC (`403`), not found (`404`), state conflicts (`409`), oversized payloads (`413`).
+   - **Security & multi-tenant isolation**: Verify Owner A cannot read, mutate, or delete Owner B's resources; verify Booth A cannot access Booth B; verify loopback/Host guards on Bridge.
+   - **Money & state invariants**: Integer satang math only, signed Stripe webhooks, atomic voucher/ticket redemption, `paid_after_cancel` handling, UTC+7 reporting bounds.
+   - **Lifecycle / cleanup / edge cases**: Expiry/TTL cleanup, idempotency, empty states, fallback behavior.
+3. **Frontend / UI verification**:
+   - Whenever `web/admin/` or `web/kiosk/` UI/CSS changes, verify in a real headless browser on both **Desktop** and **iPhone (`390×844`)** that there are **0 console/network errors**, no clipped/overlapping elements, and `overflowX === false`.
+4. **Mandatory verification gate before concluding any task**:
+   ```bash
+   npm run format && npm run check
+   ```
+   All 5 checks (`eslint`, `prettier --check`, `tsc --noEmit`, `node --test tests/*.test.mjs`, and `vite build` for Admin + Kiosk) **MUST pass 100%** with 0 errors and 0 warnings.
+
+---
+
+## 3. Always Keep Markdown Documentation Up-to-Date
+Every task that changes code, schema, configuration, UI/UX, or deployment **MUST** update Markdown documentation in the same task:
+
+1. **`docs/CHANGELOG_AND_ROADMAP_TH.md` (Always update)**:
+   - Add a clear entry under **ประวัติการแก้ไข (Changelog)** listing: date, summary of what changed, touched files, DB migration (if any), and automated tests added/verified.
+   - Update **สถานะระบบปัจจุบัน (Current Status)** (version, DB migration version, test count, build/deploy status, pending OTA status).
+   - Update **แผนพัฒนาในอนาคต (Future Roadmap)** (check off completed items and add newly discovered follow-ups or technical debt).
+2. **Update specialized technical docs when relevant**:
+   - Deploy / VPS / Nginx / Stripe / Windows install changes → `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`
+   - Analytics / PDPA Snapshots / Mobile UX / Performance changes → `docs/ANALYTICS_MOBILE_UX_AND_PERFORMANCE_TH.md`
+   - System architecture / DB schema / security model → `docs/architecture.md`
+   - Kiosk / camera / printer / Bridge hardware changes → `docs/kiosk-and-hardware.md`
+
+---
+
+## 4. Release & Deployment Confirmation Gate
+- Follow `.cursor/rules/require-confirm-before-release.mdc`: **NEVER** run `git commit`, `git push`, VPS deployment (`ssh`/`docker compose up`), or Windows OTA publish (`npm run release:publish`) without explicit user confirmation right before execution.
+- After finishing implementation, tests, and doc updates, present a clear summary of changes, test results, and current status, then wait for confirmation.

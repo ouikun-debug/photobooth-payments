@@ -9,8 +9,11 @@ RUN npm run build:admin
 
 FROM node:22.14-bookworm-slim AS runtime
 
+ARG BUILD_COMMIT=""
+
 ENV NODE_ENV=production \
     PORT=8080 \
+    BUILD_COMMIT=${BUILD_COMMIT} \
     DATABASE_PATH=/app/data/photobooth.sqlite \
     MEDIA_DIR=/app/data/media \
     RELEASES_DIR=/app/data/releases \

@@ -1,6 +1,9 @@
 services:
   payments:
-    build: .
+    build:
+      context: .
+      args:
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
     init: true
     restart: unless-stopped
     env_file:

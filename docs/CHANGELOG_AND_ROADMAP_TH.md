@@ -1,0 +1,108 @@
+# สถานะระบบปัจจุบัน, ประวัติการแก้ไข และแผนพัฒนาในอนาคต (`photobooth-payments`)
+
+> **ข้อบังคับสำหรับ Dev และ AI ทุกคน (ดูรายละเอียดเต็มใน `.cursor/rules/dev-workflow-and-docs.mdc` และ `AGENTS.md`)**
+> 1. **ต้อง `git pull` จาก `origin main` ก่อนเริ่มแก้ไขทุกครั้ง**
+> 2. **ต้องเขียน Automated Test (`tests/*.test.mjs`) ครอบคลุมทุกฟังก์ชัน/API/ฟีเจอร์ที่เพิ่มหรือแก้ไข และรัน `npm run format && npm run check` ให้ผ่าน 100%**
+> 3. **ต้องอัปเดตไฟล์นี้ (`docs/CHANGELOG_AND_ROADMAP_TH.md`) และเอกสาร `.md` ที่เกี่ยวข้องทุกครั้งที่มีการแก้ไข**
+> 4. **ห้าม `git commit` / `git push` / Deploy VPS / Publish OTA เองโดยไม่ได้รับการยืนยันจากผู้ใช้**
+
+---
+
+## 1. สถานะระบบปัจจุบัน (Current System Status)
+
+อัปเดตล่าสุด: **6 ธันวาคม 2026 (UTC+7)**
+
+| รายการ | สถานะปัจจุบัน | รายละเอียด |
+|---|---|---|
+| **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
+| **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.3`** (ฝัง `BUILD_COMMIT` ใน `/health`) | Branch `main` ซิงก์ตรงกับ `origin/main` และ Deploy บน `bsm` แล้ว |
+| **SQLite Schema Version** | **`PRAGMA user_version = 5`** | WAL mode, Foreign Keys ON, Migration v5 (เพิ่ม `booths.location`, `sessions` download analytics, ตาราง `security_snapshots`) |
+| **Automated Test Suite** | 🟢 **25 / 25 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (25 suites), Vite build (Admin + Kiosk) |
+| **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
+| **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.3` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum เรียบร้อย ตู้ Windows กด `Update-PhotoBooth.bat` หรือรับ Auto-OTA ได้ทันที |
+
+---
+
+## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-06 — `v1.2.3` (Deployed on VPS + Windows OTA Published)
+**หัวข้อ:** P0 Operations Hardening — ฝัง `BUILD_COMMIT` ใน `/health`, ตรวจยืนยัน Nginx/Cloudflare Brotli & Caching, เตรียม Windows OTA `v1.2.3` และกฎการทำงาน Dev & AI
+- **ฝัง `BUILD_COMMIT` ใน `/health`**:
+  - เพิ่มฟังก์ชัน `resolveServerBuildInfo()` ใน `src/server/routes/public.mjs` รองรับ `BUILD_COMMIT` / `GIT_COMMIT` env, ไฟล์ `.build-commit`, `version.json`, และ `package.json` พร้อม sanitize ป้องกันค่าผิดรูปแบบ
+  - เพิ่ม `ARG BUILD_COMMIT=""` + `ENV BUILD_COMMIT` ใน `Dockerfile` และส่ง `args.BUILD_COMMIT` ใน `compose.yaml` + อัปเดตคำสั่ง Deploy ใน `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`
+- **ตรวจเช็ก Nginx & Cloudflare บน `bsm` (`https://photobooth.betweensunandmoon.coffee/`)**:
+  - ยืนยันแล้วว่า `/opt/bsm-costing/nginx/conf.d/photobooth.conf` ส่งต่อ `Accept-Encoding: br`, `Cache-Control: public, max-age=31536000, immutable`, `Cross-Origin-Opener-Policy: same-origin` และ `Strict-Transport-Security` ผ่าน Cloudflare ได้สมบูรณ์ (ไฟล์ JS แรกเหลือ **12.3 KB over the wire**)
+- **เตรียม Windows Booth OTA `v1.2.3`**:
+  - บัมพ์เวอร์ชันเป็น `1.2.3` ใน `package.json`, `package-lock.json`, `src/bridge/package.json` และทดสอบ `npm run pack:windows` สำเร็จ
+- **กฎ Dev & AI Continuity**:
+  - เพิ่ม `.cursor/rules/dev-workflow-and-docs.mdc`, เพิ่มหัวข้อ 6 ใน `AGENTS.md` และสร้าง `docs/CHANGELOG_AND_ROADMAP_TH.md`
+- **Tests ที่เพิ่ม**: เพิ่มชุดทดสอบ `resolveServerBuildInfo` + `GET /health` ใน `tests/server.test.mjs` รวมเป็น **25/25 ผ่านทั้งหมด**
+
+### 2026-12-06 — `519083b` (Live on VPS)
+**หัวข้อ:** Executive Analytics Dashboard, PDPA Opt-in Security Snapshots, iPhone Hybrid UX & Web Performance Optimization
+- **ฐานข้อมูล & Storage (`src/server/db.mjs`, `storage.mjs`, `cleanup.mjs`, `defaults.mjs`)**:
+  - Migration v5: เพิ่ม `booths.location`, คอลัมน์ติดตามการดาวน์โหลดใน `sessions` (`portal_views`, `download_count`, `email_sent_count`, `last_downloaded_at`) และตาราง `security_snapshots` พร้อม index
+  - เพิ่มการล้างภาพ `security_snapshots` อัตโนมัติเมื่อหมดอายุ TTL ใน `cleanup.mjs` และกันไม่ให้โดน orphan sweep ก่อนเวลา
+- **Backend APIs (`src/server/routes/admin.mjs`, `booth.mjs`, `public.mjs`, `app.mjs`)**:
+  - อัปเกรด `GET /api/admin/overview` (backward-compatible) เพิ่ม `downloads`, `funnel`, `topFrames`, `topCategories`, `dailySeries`, `hourlySeries` (24 ชม. UTC+7), อันดับเครื่องบูธพร้อม `location` และ `securitySnapshotCount`
+  - เพิ่มระบบ **PDPA Opt-in Security Snapshots** (`POST /api/booths/:boothId/security-snapshots` ใช้ parser `2mb`, `GET/DELETE /api/admin/security-snapshots`) บังคับตรวจ config ฝั่งเซิร์ฟเวอร์ ปิดเป็นค่าเริ่มต้น และแยกสิทธิ์ Multi-tenant RBAC 100%
+  - เพิ่ม `GET /api/admin/session-status` คืน `200` เพื่อกำจัด console error `401` ตอนเปิดหน้า Admin
+  - เพิ่ม **Brotli (`br`) + Gzip** in-memory compression, `Cache-Control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `index.html`/`sw.js`, Path Traversal guard, `Cross-Origin-Opener-Policy: same-origin` และ production `Strict-Transport-Security`
+- **Booth Bridge & Kiosk (`src/bridge/index.mjs`, `web/kiosk/src/App.tsx`, `web/kiosk/src/utils/securitySnapshot.ts`)**:
+  - เพิ่ม loopback proxy `POST /api/security-snapshot` พร้อมตรวจ input และ timeout `8s`
+  - เพิ่มแถบแจ้งเตือน PDPA หน้า Welcome เมื่อเปิดใช้งาน และถ่ายภาพความละเอียดต่ำแบบ non-blocking (ปิด camera track ทันทีใน `finally`)
+- **Admin Dashboard UX & Performance (`web/admin/`)**:
+  - ออกแบบ **iPhone/Desktop Hybrid UX**: iOS Bottom Tab Bar + More Drawer, Frames 3-Step Full-Screen Wizard Stepper, Booths 5 Sub-tabs + Sticky Save Bar, Vouchers/Tickets Modals, Compact Overview พร้อม Quick Date Presets & SVG Charts
+  - ทำ Code-Splitting (`React.lazy` 7 แท็บรอง + `manualChunks`), Instant Boot Shell ใน `index.html`, ล็อก `min-height` แก้ CLS, เพิ่ม `htmlFor`/`id` และ `aria-label` แก้ Lighthouse Accessibility, และเพิ่ม `<meta name="description">`
+- **Tests & Docs (`tests/server.test.mjs`, `tests/pricing-and-bridge.test.mjs`, `docs/`)**:
+  - เพิ่มชุดทดสอบละเอียดครอบคลุม Analytics, Multi-tenant RBAC, Security Snapshots (`>256KB`, แยก toggle, global vs override, expiry cleanup), Bridge proxy, และ Static Brotli/Gzip/Cache/Security Headers/Zero-401 รวมเป็น **24/24 ผ่านทั้งหมด**
+  - เพิ่มเอกสาร [`docs/ANALYTICS_MOBILE_UX_AND_PERFORMANCE_TH.md`](./ANALYTICS_MOBILE_UX_AND_PERFORMANCE_TH.md) และอัปเดต [`docs/DEPLOYMENT_AND_OPERATIONS_TH.md`](./DEPLOYMENT_AND_OPERATIONS_TH.md)
+
+### ประวัติเวอร์ชันก่อนหน้า (สรุปย่อจาก Git Log)
+- **`15e58ed` (v1.2.2)**: DNP 2×6×2 shared `photoIndex` slots, Full-screen/Zoom Slot Editor, Fast Saves & Mobile PWA meta
+- **`4107253` (v1.2.1)**: Pro Visual Slot Editor และแก้ปัญหา UX overlap ฝั่ง Admin/Kiosk
+- **`007afc4` (v1.2.0)**: Hardware Diagnostics, Field Telemetry Logs, UX Funnel และ LINE + iOS Web Push Alerts
+- **`0dd780c` (v1.1.0)**: Local Booth `.env.agent` Setup UI, Hardware Tester และ Idle Auto-OTA
+- **`1adbf8e`**: Storage Quota Guard (FIFO), Orphan Sweeper, Manual Purge และ WAL-safe Online SQLite Backups
+
+---
+
+## 3. แผนพัฒนาในอนาคต (Future Roadmap)
+
+### ระยะเร่งด่วน (P0 — Next Up)
+- [x] **ตรวจเช็ก Nginx & Cloudflare Caching/Brotli บน `bsm`**: ตรวจสอบ `/opt/bsm-costing/nginx/conf.d/photobooth.conf` และยิงตรวจโดเมนจริงแล้ว — ส่ง `content-encoding: br` (`12.3 KB` สำหรับ `index-*.js`), `cache-control: public, max-age=31536000, immutable`, `COOP: same-origin` และ `HSTS` ครบถ้วน
+- [x] **Embed Git Commit SHA ใน `/health`**: เพิ่ม `resolveServerBuildInfo()` + `Dockerfile` `ARG BUILD_COMMIT` + `compose.yaml` + Automated Tests (พร้อมทำงานทันทีเมื่อ Deploy รอบถัดไป)
+- [x] **Commit, Push, Deploy `v1.2.3` + Publish Windows Booth OTA (`npm run release:publish`)**: Deploy ขึ้น VPS (`Host bsm`) พร้อม `BUILD_COMMIT` และเผยแพร่ Windows Booth OTA `v1.2.3` (`stable`) เรียบร้อยแล้ว
+
+### ระยะสั้น (P1 — 1–2 สัปดาห์)
+- [ ] **Scheduled Automated Reports (LINE / Email Daily & Weekly Digest)**: สรุปยอดขาย, อันดับกรอบขายดี, อัตราปิดการขาย และสถานะกระดาษปริ้นเตอร์ส่งเข้า LINE/อีเมลเจ้าของตู้ทุกคืนเวลา 23:00 น. (UTC+7)
+- [ ] **Frame Template Marketplace / Clone & Bulk Assign**: ปุ่ม Duplicate กรอบรูปข้ามหมวดหมู่ และกำหนดกรอบรูปให้หลายเครื่องบูธพร้อมกันในคลิกเดียว
+- [ ] **Kiosk Bundle Code-Splitting & Asset Preloading**: แยก chunk ฝั่ง `web/kiosk` (เช่น `jsQR` / `TicketQrScanner` และ `LocalSetupModal` ให้โหลดแบบ lazy) เพื่อลดขนาด bundle ของหน้าตู้จาก `454 kB` ให้เปิดหน้า Welcome เร็วขึ้นบน Mini PC สเปกประหยัด
+- [ ] **Automated Browser E2E Regression Script**: เพิ่มสคริปต์ Playwright ตรวจ smoke test ทั้ง Desktop & iPhone (0 console errors, no overflow, critical flows) เพื่อรันซ้ำได้ในคำสั่งเดียวก่อน release
+
+### ระยะกลาง (P2 — 1–2 เดือน)
+- [ ] **Owner Payout & Revenue Share Settlement**: ระบบคำนวณส่วนแบ่งรายได้ (GP / ค่าเช่าพื้นที่รายสาขา) และ Export ใบสรุปยอดประจำเดือน (PDF/CSV) สำหรับพาร์ตเนอร์เจ้าของสถานที่
+- [ ] **Custom Stickers / Props & AI Background Removal (Optional)**: โหมดติดสติกเกอร์บนหน้า Review ของ Kiosk และการตั้งค่าสติกเกอร์จาก Admin Dashboard
+- [ ] **Multi-Booth Live Fleet Monitor**: หน้าจอแสดงสถานะตู้ทั้งหมดแบบเรียลไทม์ (กระดาษคงเหลือ, แรงดันเน็ต, อุณหภูมิ/พื้นที่ดิสก์, คิวอัปโหลดค้าง, ออเดอร์ล่าสุด) พร้อมสั่งรีสตาร์ต Kiosk / ล้างคิวพิมพ์จากระยะไกล
+- [ ] **Stripe PromptPay Settlement Reconciliation**: เทียบยอดอัตโนมัติระหว่างตาราง `orders` ใน SQLite กับ Stripe Balance Transactions เพื่อแจ้งเตือนความคลาดเคลื่อนทันที
+
+### ระยะยาว (P3 — Scaling & SaaS)
+- [ ] **Automated Off-Site Encrypted Backups**: ซิงก์ไฟล์ WAL-safe SQLite Backup ขึ้น Cloudflare R2 / S3 อัตโนมัติทุกวันพร้อมตรวจสอบความสมบูรณ์ (restore drill)
+- [ ] **Custom White-Label Portal ต่อเจ้าของตู้ (Multi-Domain)**: รองรับ Custom Domain ทั้งหน้า Admin และหน้า Download Portal (`/d/:token`) แยกรายแบรนด์ของลูกค้า B2B
+- [ ] **Audit Log ฉบับเต็ม (Immutable Admin Activity Trail)**: บันทึกประวัติการแก้ราคา, สร้างคูปอง, ลบภาพความปลอดภัย, Rotate Token และการกด Refund/Retry แยกรายผู้ใช้
+
+---
+
+## 4. เทมเพลตสำหรับ Dev / AI เมื่อบันทึกการแก้ไขรอบถัดไป
+
+```markdown
+### YYYY-MM-DD — `<commit-sha>` (Local / Deployed)
+**หัวข้อ:** <ชื่อฟีเจอร์หรือการแก้ไขสั้นๆ>
+- **สิ่งที่แก้ไข:** ...
+- **ไฟล์หลักที่เปลี่ยน:** `...`
+- **Database Migration:** ไม่มี / `PRAGMA user_version = N`
+- **Tests ที่เพิ่ม/อัปเดต:** `tests/...` (จำนวนทดสอบทั้งหมด X/X ผ่าน)
+- **การตรวจสอบ:** `npm run check` ผ่าน, ตรวจหน้าจอ Desktop + iPhone แล้ว
+```

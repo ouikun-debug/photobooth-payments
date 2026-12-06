@@ -11,6 +11,7 @@ import { createMediaStore } from '../src/server/storage.mjs';
 import { createBackupManager } from '../src/server/backup.mjs';
 import { createApp } from '../src/server/app.mjs';
 import { createCleanupWorker, enforceMediaQuota } from '../src/server/cleanup.mjs';
+import { resolveServerBuildInfo } from '../src/server/routes/public.mjs';
 
 // Valid 1x1 transparent PNG
 const TINY_PNG_DATA_URL =
@@ -2284,4 +2285,67 @@ test('executive analytics: multi-tenant owner isolation, location update, booth 
   ).json();
   assert.equal(ovPast.totals.paid_orders, 0);
   assert.equal(ovPast.downloads.total_sessions, 0);
+});
+
+test('health build info resolves BUILD_COMMIT / GIT_COMMIT / .build-commit / version.json safely and exposes commit on /health', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-buildinfo-test-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  // 1. package.json fallback without commit
+  fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ version: '1.2.3' }), 'utf8');
+  assert.deepEqual(resolveServerBuildInfo({ rootDir: tmpDir, env: {} }), {
+    version: '1.2.3',
+    commit: null,
+  });
+
+  // 2. .build-commit file fallback
+  fs.writeFileSync(path.join(tmpDir, '.build-commit'), '519083b\n', 'utf8');
+  assert.deepEqual(resolveServerBuildInfo({ rootDir: tmpDir, env: {} }), {
+    version: '1.2.3',
+    commit: '519083b',
+  });
+
+  // 3. BUILD_COMMIT env takes precedence over .build-commit and GIT_COMMIT
+  assert.deepEqual(
+    resolveServerBuildInfo({
+      rootDir: tmpDir,
+      env: { BUILD_COMMIT: '  a1b2c3d  ', GIT_COMMIT: 'fffffff' },
+    }),
+    { version: '1.2.3', commit: 'a1b2c3d' },
+  );
+
+  // 4. Rejects unsafe / malformed commit strings and falls back cleanly
+  assert.deepEqual(
+    resolveServerBuildInfo({
+      rootDir: tmpDir,
+      env: { BUILD_COMMIT: 'bad commit; rm -rf /' },
+    }),
+    { version: '1.2.3', commit: '519083b' },
+  );
+
+  // 5. version.json overrides package.json when present
+  fs.rmSync(path.join(tmpDir, '.build-commit'));
+  fs.writeFileSync(
+    path.join(tmpDir, 'version.json'),
+    JSON.stringify({ version: '1.2.3', commit: 'deadbeef' }),
+    'utf8',
+  );
+  assert.deepEqual(resolveServerBuildInfo({ rootDir: tmpDir, env: {} }), {
+    version: '1.2.3',
+    commit: 'deadbeef',
+  });
+
+  // 6. GET /health exposes injected buildInfo version & commit
+  const env = await startTestServer({
+    buildInfo: { version: '1.2.3', commit: 'a1b2c3d' },
+  });
+  t.after(() => env.close());
+
+  const healthRes = await fetch(`${env.baseUrl}/health`);
+  assert.equal(healthRes.status, 200);
+  const health = await healthRes.json();
+  assert.equal(health.ok, true);
+  assert.equal(health.db, 'ok');
+  assert.equal(health.version, '1.2.3');
+  assert.equal(health.commit, 'a1b2c3d');
 });
