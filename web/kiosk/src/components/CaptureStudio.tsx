@@ -3,6 +3,7 @@ import { Camera, SwitchCamera } from 'lucide-react';
 import { bridgeApi } from '../api';
 import { reportKioskEvent } from '../utils/telemetry';
 import { playCountdownBeep, playShutterSound } from '../utils/sound';
+import { DslrLiveViewCanvas } from './DslrLiveViewCanvas';
 import type { BoothConfig } from '../../../shared/types';
 
 interface CaptureStudioProps {
@@ -188,11 +189,7 @@ export function CaptureStudio({
           {studioConfig.cameraMode !== 'dslr' ? (
             <video ref={videoRef} playsInline muted className="studio-video" />
           ) : (
-            <div style={{ textAlign: 'center', padding: 32, color: '#fff' }}>
-              <Camera size={72} />
-              <h2>โหมดกล้อง DSLR USB</h2>
-              <p>มองไปที่เลนส์กล้องด้านหน้า</p>
-            </div>
+            <DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount />
           )}
 
           {/* Viewfinder corner brackets */}

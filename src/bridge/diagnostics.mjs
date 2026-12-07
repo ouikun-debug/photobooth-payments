@@ -11,60 +11,70 @@ const KNOWN_CAMERA_LOCK_APPS = [
     match: /^eosutility/i,
     label: 'Canon EOS Utility',
     dslrSafe: false,
+    usbPtpConflict: true,
     reason: 'แย่งจับพอร์ต USB ของกล้อง Canon ทำให้โปรแกรมถ่ายรูปใช้งานกล้องไม่ได้',
   },
   {
     match: /^(cameracontrol|digicamcontrol)/i,
     label: 'digiCamControl',
     dslrSafe: true,
+    usbPtpConflict: false,
     reason: 'กำลังเชื่อมต่อพอร์ต USB ของกล้อง DSLR อยู่ (ปกติหากใช้โหมด DSLR แต่จะชนกับโหมด WebRTC)',
   },
   {
     match: /^(imagingedge|remote|iem)$/i,
     label: 'Sony Imaging Edge',
     dslrSafe: false,
+    usbPtpConflict: true,
     reason: 'อาจยึดพอร์ต USB ของกล้อง Sony อยู่',
   },
   {
     match: /^captureone/i,
     label: 'Capture One',
     dslrSafe: false,
+    usbPtpConflict: true,
     reason: 'อาจยึดการเชื่อมต่อกล้อง Tethered DSLR อยู่',
   },
   {
     match: /^lightroom/i,
     label: 'Adobe Lightroom',
     dslrSafe: false,
+    usbPtpConflict: true,
     reason: 'อาจเปิดโหมด Tethered Capture แย่งจับกล้องอยู่',
   },
   {
     match: /^obs(32|64)?$/i,
     label: 'OBS Studio',
     dslrSafe: false,
+    usbPtpConflict: true,
     reason: 'อาจกำลังเปิดใช้งานกล้อง Webcam / Capture Card ค้างอยู่',
   },
   {
     match: /^windowscamera$/i,
     label: 'Windows Camera',
     dslrSafe: false,
+    usbPtpConflict: true,
     reason: 'แอปกล้องของ Windows กำลังเปิดใช้งานกล้องค้างอยู่',
   },
   {
     match: /^(zoom|cpthost)$/i,
     label: 'Zoom',
     dslrSafe: false,
+    usbPtpConflict: false,
     reason: 'โปรแกรมประชุม Zoom อาจกำลังใช้งานกล้องอยู่',
   },
   {
     match: /^(teams|ms-teams)$/i,
     label: 'Microsoft Teams',
     dslrSafe: false,
+    usbPtpConflict: false,
     reason: 'โปรแกรม Microsoft Teams อาจกำลังใช้งานกล้องอยู่',
   },
   {
     match: /^(skype|webex|manycam|snapcamera|xsplit|droidcam|iriunwebcam)/i,
     label: 'Video / Virtual Cam App',
     dslrSafe: false,
+    usbPtpConflict: false,
     reason: 'โปรแกรมวิดีโอ/กล้องเสมือนอาจกำลังใช้งานกล้องค้างอยู่',
   },
 ];
@@ -85,6 +95,8 @@ export function identifyCameraConflictProcesses(processes = [], cameraMode = 'we
     if (!rule) continue;
     // digiCamControl is expected when running in dslr or hybrid mode
     if (rule.dslrSafe && (mode === 'dslr' || mode === 'hybrid')) continue;
+    // Pure DSLR USB PTP mode does not use Windows Webcam API, so webcam-only apps (Teams/Zoom) do not block it
+    if (mode === 'dslr' && !rule.usbPtpConflict) continue;
 
     const pid = Number(proc?.pid || proc?.Id || 0) || null;
     const dedupeKey = `${rawName.toLowerCase()}:${pid || 0}`;
@@ -191,23 +203,36 @@ export function analyzeHardwareSnapshot({
 
   if (cameraMode === 'webrtc' && effectiveWebcamCount === 0 && normImaging.length > 0) {
     const dslrNames = normImaging.map((d) => d.name).join(', ');
+    const isNikonLegacy = /\b(D5000|D5100|D3[0-5]00|D90|D7000|D300)\b/i.test(dslrNames);
     diagnosis.push({
       severity: 'error',
       code: 'dslr_usb_only_in_webrtc_mode',
       title: 'พบกล้อง DSLR เสียบสาย USB แต่ Windows ยังไม่เห็นเป็น Webcam',
       detail: `พบอุปกรณ์ภาพ (${dslrNames}) แต่ไม่พบกล้อง Webcam ในโหมด WebRTC`,
-      fixHint:
-        'ติดตั้งไดรเวอร์ Webcam Utility ของยี่ห้อกล้อง (เช่น Canon EOS Webcam Utility) หรือต่อผ่าน HDMI Capture Card หรือเปลี่ยนโหมดกล้องใน Admin เป็น DSLR แล้วเปิด digiCamControl (พอร์ต 5513)',
+      fixHint: isNikonLegacy
+        ? `กล้อง ${dslrNames} ไม่รองรับไดรเวอร์ Webcam Utility — แนะนำเปลี่ยนโหมดกล้องใน Admin เป็น "DSLR (USB)" แล้วเปิด digiCamControl (พอร์ต 5513) เพื่อดึงภาพสด Real-Time และถ่ายภาพคมชัดเต็มความละเอียดผ่านสาย USB เส้นเดียว (ตั้งกล้องเป็น JPG, AF-S, Single Shot, โหมด PTP)`
+        : 'เปลี่ยนโหมดกล้องใน Admin เป็น "DSLR (USB)" แล้วเปิด digiCamControl (พอร์ต 5513) เพื่อดึงภาพสด Real-Time + ถ่ายภาพคมชัดผ่านสาย USB เส้นเดียว (รองรับทั้ง Nikon และ Canon) หรือต่อผ่าน HDMI Capture Card',
     });
   } else if (cameraMode === 'dslr' && !dslrStatus?.ready) {
-    diagnosis.push({
-      severity: 'critical',
-      code: 'dslr_bridge_unreachable',
-      title: 'ไม่พบการเชื่อมต่อ digiCamControl (โหมด DSLR)',
-      detail: 'ระบบตั้งโหมดกล้องเป็น DSLR แต่ไม่สามารถติดต่อ digiCamControl Webserver (พอร์ต 5513) ได้',
-      fixHint:
-        'เปิดโปรแกรม digiCamControl → Settings → Webserver → ติ๊ก Enable webserver (พอร์ต 5513) แล้วรีสตาร์ตโปรแกรม',
-    });
+    if (dslrStatus?.webserverReachable && dslrStatus?.cameraConnected === false) {
+      diagnosis.push({
+        severity: 'critical',
+        code: 'dslr_no_camera_attached',
+        title: 'เปิด digiCamControl แล้ว แต่ยังตรวจไม่พบกล้อง Nikon / Canon',
+        detail: 'ติดต่อ digiCamControl Webserver (พอร์ต 5513) ได้ปกติ แต่ยังไม่มีรายชื่อกล้องที่เชื่อมต่ออยู่',
+        fixHint:
+          'ตรวจสาย USB (เสียบตรงพอร์ตหลังเมนบอร์ด), เปิดสวิตช์กล้อง, ปิด Wi-Fi ในตัวกล้อง, ตั้งค่า USB เป็น PTP และตั้งกล้องเป็น JPG + AF-S + Single Shot + ฟอร์แมต SD Card ให้ว่าง',
+      });
+    } else {
+      diagnosis.push({
+        severity: 'critical',
+        code: 'dslr_bridge_unreachable',
+        title: 'ไม่พบการเชื่อมต่อ digiCamControl (โหมด DSLR)',
+        detail: 'ระบบตั้งโหมดกล้องเป็น DSLR แต่ไม่สามารถติดต่อ digiCamControl Webserver (พอร์ต 5513) ได้',
+        fixHint:
+          'เปิดโปรแกรม digiCamControl → Settings → Webserver → ติ๊ก Enable webserver (พอร์ต 5513) แล้วรีสตาร์ตโปรแกรม (หรือรัน Start-PhotoBooth.bat ใหม่เพื่อเปิดอัตโนมัติ)',
+      });
+    }
   } else if (totalCameraCount === 0) {
     diagnosis.push({
       severity: 'critical',

@@ -16,16 +16,24 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.5`** | Central Fleet OTA, Rollback, Emergency Payment-Pause Switch (Migration v6) + แก้บั๊ก PowerShell 5.1 UTF-8 BOM & OTA Backoff |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.6`** | Real-Time Nikon & Canon DSLR Live View (Keep-Alive + Binary WebSocket + GPU Canvas + Nikon D5000 support) + Central Fleet OTA |
 | **SQLite Schema Version** | **`PRAGMA user_version = 6`** | WAL mode, Foreign Keys ON, Migration v6 (เพิ่ม `booths.target_release_emergency`, `ota_status`, `ota_error`, `ota_updated_at` + `emergency_maintenance` ใน `global_settings`) |
-| **Automated Test Suite** | 🟢 **32 / 32 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (32 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **35 / 35 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (35 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.5` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.6` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-07 — `v1.2.6` Real-Time Nikon & Canon DSLR Live View + Full-Resolution Capture Pipeline (Windows OTA Published)
+**หัวข้อ:** พัฒนาภาพสด Real-Time ไร้กระตุกผ่านสาย USB เส้นเดียวสำหรับกล้อง Nikon (รวม D5000) และ Canon โดยไม่ต้องแปลงเป็น Virtual Webcam
+- **Real-Time DSLR Adapter (`src/bridge/camera-dslr.mjs`)**: ใช้ HTTP Keep-Alive + `TCP_NODELAY` ดึงเฟรม `/liveview.jpg` แบบ adaptive back-to-back พร้อมข้ามเฟรมซ้ำ (byte fingerprint), เช็กรายชื่อกล้องจริงผ่าน `/?slc=list&param1=cameras`, พัก Live View ชั่วคราวระหว่างกดชัตเตอร์ (`captureInFlight`), รอชื่อไฟล์ `lastcaptured` เปลี่ยนก่อนดาวน์โหลดภาพเต็ม (ป้องกันภาพค้างช็อตก่อนหน้า), รองรับ `DSLR_CAPTURE_MODE=CaptureNoAf` และส่ง `LiveViewWnd_Show` กลับอัตโนมัติหลังถ่าย (แก้ Nikon D5000 ตัด Live View หลังชัตเตอร์) + `LiveViewWnd_Hide` เมื่อว่าง 10 วินาที
+- **Zero-Dependency Loopback Binary WebSocket + MJPEG Fallback (`src/bridge/liveview-ws.mjs`, `src/bridge/index.mjs`, `src/bridge/env-store.mjs`)**: เพิ่ม RFC 6455 Binary WebSocket ที่ `/ws/camera/liveview` พร้อม backpressure drop-oldest (`writableLength > 0`) ล็อกดีเลย์ 1 เฟรม, เพิ่ม `/api/camera/liveview.mjpg` (fallback), `/api/camera/liveview/stats`, `/api/camera/liveview/stop` และไม่เพิ่ม npm dependency ใหม่ใน `src/bridge/package.json`
+- **Kiosk GPU Canvas Renderer (`web/kiosk/src/components/DslrLiveViewCanvas.tsx`, `CaptureStudio.tsx`, `LocalSetupModal.tsx`)**: ถอดรหัส JPEG นอก main thread ด้วย `createImageBitmap` + 60Hz `requestAnimationFrame` `<canvas>` ค้างเฟรมล่าสุดตอนชัตเตอร์ไม่กระพริบจอดำ และเพิ่มตัวเลือก `DSLR_CAPTURE_MODE` + ปุ่มดูภาพสดทดสอบ DSLR พร้อมมิเตอร์ FPS / decode ms ในหน้าตั้งค่าตู้
+- **Diagnostics & Windows Auto-Launch (`src/bridge/diagnostics.mjs`, `scripts/windows-bootstrap.ps1`, `docs/kiosk-and-hardware.md`)**: ไม่แจ้งเตือน Teams/Zoom ในโหมด `dslr`, แยกสถานะ `dslr_no_camera_attached` vs `dslr_bridge_unreachable`, เพิ่มคำแนะนำเฉพาะ Nikon D5000/Canon และให้ `windows-bootstrap.ps1` เปิด `digiCamControl` Webserver พอร์ต 5513 แบบ `/minimized` อัตโนมัติ
+- **Verified**: `npm run check` ผ่าน 100% บน Node `v22.23.1` (`eslint`, `prettier`, `tsc`, **35/35** tests รวม `tests/dslr-liveview.test.mjs`, Admin + Kiosk Vite builds)
 
 ### 2026-12-07 — `v1.2.5` Central Fleet OTA Push, Rollback, Live Progress, Emergency Payment-Pause & Windows PowerShell BOM Fix (Deployed on VPS + Windows OTA Published)
 **หัวข้อ:** ระบบสั่งอัปเดตและ Rollback จากส่วนกลางทั้งระบบ + แก้บั๊ก Windows Auto-Updater + ปุ่มพักรับชำระเงินฉุกเฉิน

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { assertSafeCentralUrl, createCentralClient } from './central-client.mjs';
 import { createDslrAdapter } from './camera-dslr.mjs';
+import { attachLiveViewWebSocket } from './liveview-ws.mjs';
 import { createPrinter } from './printer.mjs';
 import { createAssetCache } from './asset-cache.mjs';
 import { createEnvStore } from './env-store.mjs';
@@ -66,11 +67,15 @@ function reloadRuntimeAdapters(envObj) {
     dryRun: envObj.PRINT_DRY_RUN === 'true',
     stateDir: dataDir,
   });
+  if (dslrAdapter && typeof dslrAdapter.destroy === 'function') {
+    dslrAdapter.destroy();
+  }
   try {
     dslrAdapter = createDslrAdapter({
       dslrApiUrl: envObj.DSLR_API_URL || 'http://127.0.0.1:5513',
       dslrCaptureDir: envObj.DSLR_CAPTURE_DIR || '',
       dslrCaptureCmd: envObj.DSLR_CAPTURE_CMD || '',
+      dslrCaptureMode: envObj.DSLR_CAPTURE_MODE || 'Capture',
     });
   } catch (err) {
     console.error('DSLR adapter config warning:', err.message);
@@ -625,7 +630,11 @@ app.get('/api/readiness', async (req, res) => {
   if (!configured) reason = 'ยังไม่ได้ตั้งค่าการเชื่อมต่อเครื่องตู้ (BOOTH_ID / BOOTH_TOKEN)';
   else if (!centralReachable) reason = 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์กลางได้ กรุณาตรวจสอบอินเทอร์เน็ต';
   else if (maintenancePaused) reason = centralMaintenance.message || 'ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่';
-  else if (cameraMode === 'dslr' && !dslrStatus.ready) reason = 'กล้อง DSLR ไม่พร้อมใช้งาน';
+  else if (cameraMode === 'dslr' && !dslrStatus.ready) {
+    reason = dslrStatus.webserverReachable
+      ? 'เปิด digiCamControl แล้ว แต่ยังตรวจไม่พบกล้อง DSLR ต่อสาย USB'
+      : 'กล้อง DSLR ไม่พร้อมใช้งาน (ไม่พบ digiCamControl Webserver พอร์ต 5513)';
+  }
 
   const kioskIdle =
     !activeOrderId &&
@@ -640,6 +649,9 @@ app.get('/api/readiness', async (req, res) => {
     kioskIdle,
     centralReachable,
     dslrReachable: dslrStatus.ready,
+    dslrWebserverReachable: Boolean(dslrStatus.webserverReachable),
+    dslrCameras: Array.isArray(dslrStatus.cameras) ? dslrStatus.cameras : [],
+    dslrLiveView: dslrAdapter.getLiveViewStats(),
     printerConfigured,
     printerHealth,
     hardwareWarnings,
@@ -799,6 +811,62 @@ app.post('/api/orders/:orderId/status', async (req, res) => {
       return res.status(202).json({ ok: true, queued: true });
     }
     return res.status(err.status).json({ error: err.message });
+  }
+});
+
+// Real-time DSLR Live View MJPEG fallback (loopback only; primary low-latency transport is /ws/camera/liveview)
+app.get('/api/camera/liveview.mjpg', (req, res) => {
+  res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  try {
+    res.socket?.setNoDelay(true);
+  } catch {
+    // ignore
+  }
+  res.flushHeaders?.();
+
+  let closed = false;
+  const unsubscribe = dslrAdapter.subscribeLiveView((jpegBuffer) => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    // Drop intermediate frames if socket hasn't flushed previous frame yet
+    if ((res.socket?.writableLength || 0) > 0) return;
+    try {
+      res.write(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpegBuffer.length}\r\n\r\n`);
+      res.write(jpegBuffer);
+      res.write('\r\n');
+    } catch {
+      cleanup();
+    }
+  });
+
+  function cleanup() {
+    if (closed) return;
+    closed = true;
+    try {
+      unsubscribe();
+    } catch {
+      // ignore
+    }
+  }
+
+  req.on('close', cleanup);
+  req.on('aborted', cleanup);
+  res.on('error', cleanup);
+});
+
+app.get('/api/camera/liveview/stats', (_req, res) => {
+  return res.json(dslrAdapter.getLiveViewStats());
+});
+
+app.post('/api/camera/liveview/stop', async (_req, res) => {
+  try {
+    await dslrAdapter.stopLiveView({ force: true });
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
   }
 });
 
@@ -1120,12 +1188,20 @@ const server = app.listen(port, '127.0.0.1', () => {
   }, 5000).unref();
 });
 
+const liveViewWs = attachLiveViewWebSocket(server, {
+  getDslrAdapter: () => dslrAdapter,
+});
+
 function shutdown(signal) {
   if (stopped) return;
   stopped = true;
   clearInterval(heartbeatTimer);
   clearInterval(otaCheckTimer);
   clearInterval(hardwareScanTimer);
+  liveViewWs.closeAll();
+  if (dslrAdapter && typeof dslrAdapter.destroy === 'function') {
+    dslrAdapter.destroy();
+  }
   otaRunner.stop();
   telemetry.stop();
   activeOrderId = null;

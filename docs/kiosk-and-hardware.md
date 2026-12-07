@@ -40,9 +40,14 @@ The Booth Bridge + Kiosk support three configurable camera modes (`cameraMode` i
 - `webrtc` **(Default / Recommended)**:
   - Uses browser `navigator.mediaDevices.enumerateDevices()` and `getUserMedia()` for USB webcams, Sony/Canon/Nikon via HDMI Capture Cards, or virtual webcam utilities.
   - Supports instant multi-camera switching, smooth 60fps live preview, and burst capture for GIFs with zero vendor SDK issues.
-- `dslr`:
-  - Triggers a USB-tethered Canon/Nikon DSLR through the local bridge (`src/bridge/camera-dslr.mjs`) using `digiCamControl` Webserver (`http://127.0.0.1:5513`) or a configurable local CLI command (`DSLR_CAPTURE_CMD`).
-  - Bridge returns the captured JPEG to the Kiosk via `POST /api/camera/capture`.
+- `dslr` **(Recommended for Nikon & Canon USB DSLRs, including Nikon D5000)**:
+  - Drives a USB-tethered Canon/Nikon DSLR through the local bridge (`src/bridge/camera-dslr.mjs` + `src/bridge/liveview-ws.mjs`) via `digiCamControl` Webserver (`http://127.0.0.1:5513`) without needing Webcam Utility drivers or HDMI Capture Cards.
+  - **Real-Time Anti-Stutter Live View Pipeline**:
+    - Persistent HTTP Keep-Alive + `TCP_NODELAY` adaptive frame pumper with duplicate-frame skip (`src/bridge/camera-dslr.mjs`).
+    - Zero-dependency loopback Binary WebSocket (`/ws/camera/liveview`) with backpressure drop-oldest (`writableLength > 0`) plus MJPEG fallback (`/api/camera/liveview.mjpg`).
+    - Off-main-thread `createImageBitmap` decoding and 60Hz VSync `<canvas>` painting (`DslrLiveViewCanvas.tsx`), holding the last sharp frame during shutter clicks and automatically re-opening Live View post-capture (essential for Nikon D5000).
+    - Full-resolution shutter capture waits for `lastcaptured` filename change before fetching `/image/<filename>` (never returning stale previous shots) and supports `DSLR_CAPTURE_MODE=CaptureNoAf` for sub-second fixed-focus booths.
+  - **Recommended Camera Settings (Nikon & Canon)**: JPG only (not RAW), AF-S (or fixed Manual Focus + `CaptureNoAf`), Single Shot drive mode, clean/formatted SD card (< 100 files), USB PTP mode, Wi-Fi OFF, direct motherboard USB port, and Windows USB Selective Suspend disabled.
 - `hybrid`:
   - Uses WebRTC webcam/HDMI feed for smooth live view + countdown, and fires the DSLR shutter via `POST /api/camera/capture` for high-resolution still frames.
 

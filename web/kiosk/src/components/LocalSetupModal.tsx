@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { HardwareInventoryReport } from '../../../shared/types';
+import { DslrLiveViewCanvas } from './DslrLiveViewCanvas';
 
 interface LocalStatus {
   configured: boolean;
@@ -40,6 +41,7 @@ interface LocalConfigResponse {
     dslrApiUrl: string;
     dslrCaptureDir: string;
     dslrCaptureCmd: string;
+    dslrCaptureMode?: string;
     browserPath: string;
     kioskScaleFactor: string;
     boothBundleUrl: string;
@@ -106,6 +108,8 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
   const [dslrApiUrl, setDslrApiUrl] = useState('http://127.0.0.1:5513');
   const [dslrCaptureDir, setDslrCaptureDir] = useState('');
   const [dslrCaptureCmd, setDslrCaptureCmd] = useState('');
+  const [dslrCaptureMode, setDslrCaptureMode] = useState('Capture');
+  const [showDslrLiveTest, setShowDslrLiveTest] = useState(false);
   const [browserPath, setBrowserPath] = useState('');
   const [kioskScaleFactor, setKioskScaleFactor] = useState('');
   const [setupPin, setSetupPin] = useState('');
@@ -218,6 +222,7 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
     setDslrApiUrl(res.config.dslrApiUrl || 'http://127.0.0.1:5513');
     setDslrCaptureDir(res.config.dslrCaptureDir || '');
     setDslrCaptureCmd(res.config.dslrCaptureCmd || '');
+    setDslrCaptureMode(res.config.dslrCaptureMode || 'Capture');
     setBrowserPath(res.config.browserPath || '');
     setKioskScaleFactor(res.config.kioskScaleFactor || '');
     setSetupPin('');
@@ -348,6 +353,7 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
           dslrApiUrl: dslrApiUrl.trim(),
           dslrCaptureDir: dslrCaptureDir.trim(),
           dslrCaptureCmd: dslrCaptureCmd.trim(),
+          dslrCaptureMode: dslrCaptureMode === 'CaptureNoAf' ? 'CaptureNoAf' : 'Capture',
           browserPath: browserPath.trim(),
           kioskScaleFactor: kioskScaleFactor.trim(),
           setupPin: setupPin.trim() || undefined,
@@ -397,14 +403,29 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
     setError(null);
     setNotice(null);
     try {
-      const res = await localApi<{ ok: boolean; mode: string }>('/api/local/test-dslr', setupToken, {
+      const res = await localApi<{
+        ok: boolean;
+        mode: string;
+        webserverReachable?: boolean;
+        cameraConnected?: boolean;
+        cameras?: string[];
+      }>('/api/local/test-dslr', setupToken, {
         method: 'POST',
         body: JSON.stringify({}),
       });
       if (res.ok) {
-        setNotice(`เชื่อมต่อกล้อง DSLR พร้อมใช้งาน (โหมด: ${res.mode})`);
+        const camNames =
+          Array.isArray(res.cameras) && res.cameras.length > 0 ? ` (${res.cameras.join(', ')})` : '';
+        setNotice(`เชื่อมต่อกล้อง DSLR พร้อมใช้งาน${camNames} — โหมด: ${res.mode}`);
+        setShowDslrLiveTest(true);
+      } else if (res.webserverReachable && res.cameraConnected === false) {
+        setError(
+          'พบ digiCamControl Webserver (พอร์ต 5513) แล้ว แต่ยังตรวจไม่พบกล้อง Nikon/Canon ต่อสาย USB — เช็กสวิตช์กล้อง, สาย USB และปิด Wi-Fi ในตัวกล้อง',
+        );
       } else {
-        setError(`ไม่พบกล้อง DSLR (โหมด: ${res.mode}) — ตรวจสอบว่าเปิด digiCamControl Webserver แล้ว`);
+        setError(
+          `ไม่พบ digiCamControl Webserver (โหมด: ${res.mode}) — ตรวจสอบว่าเปิดโปรแกรมและติ๊ก Enable webserver (พอร์ต 5513) แล้ว`,
+        );
       }
     } catch (err) {
       setError(`ทดสอบ DSLR ไม่สำเร็จ: ${err instanceof Error ? err.message : 'error'}`);
@@ -732,6 +753,41 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
                     style={inputStyle}
                   />
                 </div>
+                <div>
+                  <label style={labelStyle}>โหมดกดชัตเตอร์ DSLR (ความเร็วชัตเตอร์)</label>
+                  <select
+                    value={dslrCaptureMode}
+                    onChange={(e) => setDslrCaptureMode(e.target.value)}
+                    style={inputStyle}
+                  >
+                    <option value="Capture">Capture (ออโต้โฟกัสก่อนถ่าย — แนะนำทั่วไป)</option>
+                    <option value="CaptureNoAf">CaptureNoAf (ล็อกโฟกัสถ่ายทันที — เร็วสุดสำหรับตู้ระยะคงที่)</option>
+                  </select>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={() => setShowDslrLiveTest((v) => !v)}
+                    style={{ padding: '10px 14px', minHeight: 'auto', fontSize: 13, width: '100%' }}
+                  >
+                    <Camera size={15} /> {showDslrLiveTest ? 'ปิดภาพสดทดสอบ DSLR' : 'ดูภาพสดทดสอบ DSLR (FPS)'}
+                  </button>
+                </div>
+                {showDslrLiveTest && (
+                  <div
+                    style={{
+                      gridColumn: '1 / -1',
+                      height: 220,
+                      borderRadius: 10,
+                      overflow: 'hidden',
+                      border: '1px solid rgba(56,189,248,0.4)',
+                      background: '#020617',
+                    }}
+                  >
+                    <DslrLiveViewCanvas mirror stopOnUnmount showMetricsOverlay />
+                  </div>
+                )}
                 <div style={{ gridColumn: '1 / -1' }}>
                   <label style={labelStyle}>
                     DSLR_CAPTURE_CMD (คำสั่ง CLI เสริม — ใช้ {'{output}'} แทนพาธไฟล์)

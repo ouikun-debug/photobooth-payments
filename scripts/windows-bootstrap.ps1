@@ -578,14 +578,32 @@ function Invoke-Doctor {
     Write-Warn "ไม่พบเครื่องปริ้นเตอร์ใน Windows"
   }
 
-  # 8. Optional DSLR digiCamControl
+  # 8. Optional DSLR digiCamControl (Nikon & Canon USB Live View)
   $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"] } else { "http://127.0.0.1:5513" }
+  $dccExe = Find-DigiCamControlExe
+  if ($dccExe) {
+    Write-Ok "พบโปรแกรม digiCamControl: $dccExe"
+  } else {
+    Write-Info "ยังไม่พบ digiCamControl บนเครื่อง (ติดตั้งได้ฟรีจาก https://digicamcontrol.com สำหรับกล้อง Nikon/Canon USB)"
+  }
   try {
     $dRes = Invoke-WebRequest -Uri ($dslrUrl.TrimEnd("/") + "/?slc=get&param1=lastcaptured") -UseBasicParsing -TimeoutSec 2
-    if ($dRes.StatusCode -eq 200) { Write-Ok "digiCamControl Webserver พร้อมใช้งาน ($dslrUrl)" }
+    if ($dRes.StatusCode -eq 200) {
+      $camsText = ""
+      try {
+        $cRes = Invoke-WebRequest -Uri ($dslrUrl.TrimEnd("/") + "/?slc=list&param1=cameras") -UseBasicParsing -TimeoutSec 2
+        $camsText = ($cRes.Content | Out-String).Trim()
+      } catch {}
+      if ($camsText) {
+        Write-Ok "digiCamControl Webserver พร้อมใช้งาน ($dslrUrl) | กล้อง: $camsText"
+      } else {
+        Write-Warn "digiCamControl Webserver เปิดอยู่ ($dslrUrl) แต่ยังตรวจไม่พบกล้อง Nikon/Canon ต่อสาย USB"
+      }
+    }
   } catch {
-    Write-Info "digiCamControl ไม่ได้เปิดอยู่ (ปกติหากใช้โหมด WebRTC / HDMI Capture Card)"
+    Write-Info "digiCamControl Webserver ไม่ได้เปิดอยู่ (ปกติหากใช้โหมด WebRTC / HDMI Capture Card)"
   }
+  Write-Info "เคล็ดลับ Real-Time DSLR: เสียบสาย USB ตรงพอร์ตหลังเมนบอร์ด, ปิด USB Selective Suspend ใน Power Options, ตั้งกล้อง JPG + AF-S + Single Shot + PTP"
 
   # 9. Auto-start check
   $startupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "PhotoBooth-Kiosk.lnk"
@@ -1002,6 +1020,60 @@ function Invoke-SetupCustomerCloudflare {
   Write-Ok "ผูก Cloudflare Tunnel ของลูกค้าเป็น Windows Service สำเร็จแล้ว (รันอัตโนมัติทุกครั้งที่เปิดเครื่อง)!"
 }
 
+function Find-DigiCamControlExe {
+  $candidates = @(
+    "${env:ProgramFiles(x86)}\digiCamControl\CameraControl.exe",
+    "$env:ProgramFiles\digiCamControl\CameraControl.exe"
+  )
+  foreach ($c in $candidates) {
+    if ($c -and (Test-Path $c)) { return $c }
+  }
+  return $null
+}
+
+function Ensure-DigiCamControlWebserverConfigured([int]$Port = 5513) {
+  $settingsPath = Join-Path $env:ProgramData "digiCamControl\settings.xml"
+  if (-not (Test-Path $settingsPath)) { return }
+  try {
+    [xml]$xml = Get-Content -Path $settingsPath -Raw -Encoding UTF8
+    $changed = $false
+    if ($xml.Settings) {
+      if ($xml.Settings.UseWebserver -ne "true") {
+        $xml.Settings.UseWebserver = "true"
+        $changed = $true
+      }
+      if ([string]$xml.Settings.WebserverPort -ne [string]$Port) {
+        $xml.Settings.WebserverPort = [string]$Port
+        $changed = $true
+      }
+      if ($changed) {
+        $xml.Save($settingsPath)
+        Write-Ok "อัปเดต digiCamControl settings.xml ให้เปิด Webserver พอร์ต $Port อัตโนมัติแล้ว"
+      }
+    }
+  } catch {
+    Write-Warn "ไม่สามารถแก้ digiCamControl settings.xml อัตโนมัติได้: $($_.Exception.Message)"
+  }
+}
+
+function Ensure-DigiCamControlRunning($envMap) {
+  $dccExe = Find-DigiCamControlExe
+  if (-not $dccExe) { return }
+  $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"] } else { "http://127.0.0.1:5513" }
+  $dccPort = 5513
+  try {
+    $uri = [Uri]$dslrUrl
+    if ($uri.Port -gt 0) { $dccPort = $uri.Port }
+  } catch {}
+  $existing = Get-Process -Name "CameraControl" -ErrorAction SilentlyContinue
+  if (-not $existing) {
+    Ensure-DigiCamControlWebserverConfigured -Port $dccPort
+    Write-Info "พบ digiCamControl บนเครื่อง — กำลังเปิดแบบย่อหน้าต่างเพื่อรองรับ Nikon/Canon USB Real-Time Live View..."
+    Start-Process -FilePath $dccExe -ArgumentList "/minimized" -WindowStyle Minimized -ErrorAction SilentlyContinue | Out-Null
+    Start-Sleep -Milliseconds 1500
+  }
+}
+
 function Invoke-StartKiosk {
   Write-Section "เริ่มระบบ Photo Booth Studio (Windows Kiosk)"
 
@@ -1018,6 +1090,7 @@ function Invoke-StartKiosk {
   Ensure-BridgeAndKioskReady
 
   $envMap = Parse-EnvFile $EnvFile
+  Ensure-DigiCamControlRunning $envMap
   $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
   $centralUrl = $envMap["CENTRAL_API_URL"]
   $localInfo = Get-LocalBuildInfo

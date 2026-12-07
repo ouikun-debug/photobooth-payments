@@ -16,6 +16,7 @@ export const EDITABLE_ENV_KEYS = [
   'DSLR_API_URL',
   'DSLR_CAPTURE_DIR',
   'DSLR_CAPTURE_CMD',
+  'DSLR_CAPTURE_MODE',
   'BROWSER_PATH',
   'KIOSK_SCALE_FACTOR',
   'BOOTH_BUNDLE_URL',
@@ -98,6 +99,9 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
     if (!merged.DSLR_API_URL) {
       merged.DSLR_API_URL = 'http://127.0.0.1:5513';
     }
+    if (!merged.DSLR_CAPTURE_MODE) {
+      merged.DSLR_CAPTURE_MODE = 'Capture';
+    }
     if (!merged.PRINT_DRY_RUN) {
       merged.PRINT_DRY_RUN = 'false';
     }
@@ -169,6 +173,11 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
         .slice(0, 400);
     }
 
+    if (patch.dslrCaptureMode !== undefined) {
+      const mode = String(patch.dslrCaptureMode || '').trim();
+      next.DSLR_CAPTURE_MODE = mode === 'CaptureNoAf' ? 'CaptureNoAf' : 'Capture';
+    }
+
     if (patch.browserPath !== undefined) {
       next.BROWSER_PATH = String(patch.browserPath || '')
         .replace(/[\r\n]/g, '')
@@ -236,6 +245,7 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       `DSLR_API_URL=${formatEnvValue(next.DSLR_API_URL)}`,
       `DSLR_CAPTURE_DIR=${formatEnvValue(next.DSLR_CAPTURE_DIR)}`,
       `DSLR_CAPTURE_CMD=${formatEnvValue(next.DSLR_CAPTURE_CMD)}`,
+      `DSLR_CAPTURE_MODE=${formatEnvValue(next.DSLR_CAPTURE_MODE || 'Capture')}`,
       '',
       '# Kiosk Display, Local Setup PIN & Domain OTA',
       `BROWSER_PATH=${formatEnvValue(next.BROWSER_PATH)}`,
@@ -277,6 +287,7 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       dslrApiUrl: env.DSLR_API_URL,
       dslrCaptureDir: env.DSLR_CAPTURE_DIR,
       dslrCaptureCmd: env.DSLR_CAPTURE_CMD,
+      dslrCaptureMode: env.DSLR_CAPTURE_MODE || 'Capture',
       browserPath: env.BROWSER_PATH,
       kioskScaleFactor: env.KIOSK_SCALE_FACTOR,
       boothBundleUrl: env.BOOTH_BUNDLE_URL,
