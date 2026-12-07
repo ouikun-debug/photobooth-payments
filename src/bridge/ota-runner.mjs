@@ -191,10 +191,15 @@ export function createWindowsOtaRunner({
 
     let child;
     try {
+      // IMPORTANT (Windows PowerShell 5.1 invariant): NEVER set `detached: true` here.
+      // On Windows, `detached: true` passes DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP to libuv,
+      // which causes powershell.exe spawned from a hidden node.exe to exit immediately (~129ms, code 0,
+      // empty log) before executing Invoke-Update. Keeping `detached: false` + `windowsHide: true`
+      // lets PowerShell run cleanly and survive Invoke-StopAll killing node.exe.
       child = spawnImpl(psExe, args, {
         cwd: repoRoot,
         env: childEnv,
-        detached: true,
+        detached: false,
         windowsHide: true,
         stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
       });

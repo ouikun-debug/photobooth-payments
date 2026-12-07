@@ -16,16 +16,25 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.11`** | แก้ปัญหา Windows OTA early exit-0, หยุด Force-Update 8s spam loop, แยก `exit 2` สำหรับตู้กำลังใช้งาน, กัน `$sameVersion` ack ทับ `failed`, และส่ง `PHOTOBOOTH_NODE_EXE` + `ENV_AGENT_PATH` |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.12`** | แก้ต้นตอ Windows PowerShell 5.1 ปิดตัวทันทีใน ~129ms (`exit 0`) ด้วยการเปลี่ยน `detached: true` → `detached: false` (คง `windowsHide: true`) ใน `src/bridge/ota-runner.mjs` |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
 | **Automated Test Suite** | 🟢 **45 / 45 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (45 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.11` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum, UTF-8 BOM และ Runbook ใน `docs/DEPLOYMENT_AND_OPERATIONS_TH.md` |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.12` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum, UTF-8 BOM และ `detached: false` ให้ตู้ Windows รัน OTA อัตโนมัติได้ 100% |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.12` แก้ขาดต้นตอ Windows PowerShell 5.1 ปิดตัวทันที (`exit 0` ใน ~129ms) ด้วย `detached: false` (Deployed on VPS + Windows OTA Published)
+**หัวข้อ:** เปลี่ยน option การ spawn PowerShell OTA updater บน Windows จาก `detached: true` เป็น `detached: false` (คง `windowsHide: true`) หลังยืนยันสาเหตุจริงบนเครื่องตู้ `LobFon`
+- **`src/bridge/ota-runner.mjs`**:
+  - เปลี่ยน `detached: true` → **`detached: false`** (คง `windowsHide: true`, `stdio: ['ignore', logFd, logFd]`, `-InputFormat None`, `PHOTOBOOTH_NODE_EXE`, `ENV_AGENT_PATH`, `PHOTOBOOTH_NON_INTERACTIVE=1`, และ `child.unref()`) เพื่อไม่ให้ `libuv` ส่ง flag `DETACHED_PROCESS` ซึ่งทำให้ Windows PowerShell 5.1 ปิดตัวทันทีด้วย `exit 0` โดยไม่รัน `Invoke-Update`
+  - ระบุคอมเมนต์ invariant กำกับชัดเจน และยังคงรอดเมื่อ `Invoke-StopAll` สั่ง `Stop-Process` ปิดเฉพาะ `node.exe` (พอร์ต 8181) และ Chrome Kiosk
+- **Automated Regression Test & Runbook**:
+  - ล็อก assertion `spawnedCalls[0].opts.detached === false` + `windowsHide === true` ใน `tests/pricing-and-bridge.test.mjs` ป้องกันการแก้กลับโดยไม่ตั้งใจ (45 / 45 ผ่านทั้งหมด)
+  - อัปเดตคู่มือแก้ปัญหาถาวรใน `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`
 
 ### 2026-12-07 — `v1.2.11` แก้ Windows OTA Exit-0 Loop, หยุด Force-Update ยิงซ้ำทุก 8 วิ, แยก `exit 2` ตู้ไม่ว่าง & รักษา Node 22 PATH (Deployed on VPS + Windows OTA Published)
 **หัวข้อ:** ปิดปัญหาตู้ Windows (`between-sunandmoon` บน `v1.2.8`) ที่ `powershell.exe` จบด้วย `code 0` ใน ~129ms โดย log ว่างและ Force Update ยิงซ้ำทุก 8 วินาทีไม่หยุด

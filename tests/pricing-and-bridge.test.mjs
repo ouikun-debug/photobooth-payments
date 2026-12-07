@@ -635,11 +635,15 @@ test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and 
       },
     });
 
-    // First attempt starts cleanly with hidden window, -InputFormat None, env handoff & file-backed stdio
+    // First attempt starts cleanly with hidden window, detached=false (PS 5.1 invariant), -InputFormat None, env handoff & file-backed stdio
     const r1 = winRunner.start({ targetReleaseId: 'rel-1' });
     assert.equal(r1.ok, true);
     assert.equal(spawnedCalls.length, 1);
-    assert.equal(spawnedCalls[0].opts.detached, true);
+    assert.equal(
+      spawnedCalls[0].opts.detached,
+      false,
+      'detached MUST be false so Windows PowerShell 5.1 does not exit immediately with code 0',
+    );
     assert.equal(spawnedCalls[0].opts.windowsHide, true);
     const inputFmtIdx = spawnedCalls[0].args.indexOf('-InputFormat');
     const fileIdx = spawnedCalls[0].args.indexOf('-File');
