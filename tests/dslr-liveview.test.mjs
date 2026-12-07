@@ -59,7 +59,12 @@ function startMockDigiCamControl() {
       res.end('OK');
       return;
     }
-    if (cmd === 'Capture' || cmd === 'CaptureNoAf') {
+    if (
+      cmd === 'Capture' ||
+      cmd === 'CaptureNoAf' ||
+      cmd === 'LiveView_Capture' ||
+      cmd === 'LiveView_CaptureNoAf'
+    ) {
       captureCommands.push(cmd);
       // Simulate USB shutter delay before new file appears
       setTimeout(() => {
@@ -159,7 +164,7 @@ test('DSLR adapter reports camera list readiness, deduplicates frames, waits for
     assert.match(shot.dataUrl, /^data:image\/jpeg;base64,/);
     const decoded = Buffer.from(shot.dataUrl.split(',')[1], 'base64');
     assert.equal(decoded.length, 3200, 'must return new DSC_0002.JPG, not stale DSC_0001.JPG');
-    assert.deepEqual(mock.stats().captureCommands, ['CaptureNoAf']);
+    assert.deepEqual(mock.stats().captureCommands, ['LiveView_CaptureNoAf']);
     assert.ok(
       mock.stats().liveViewShowCount > showsBeforeCapture,
       'must re-send LiveViewWnd_Show after capture for Nikon D5000',
@@ -390,7 +395,12 @@ test('Raw TCP DSLR client handles digiCamControl 2.1.6.0 (Griffin.Networking) du
           }
         } else if (slc === 'get' && param1 === 'lastcaptured') {
           writeGriffinResponse(socket, Buffer.from(lastCaptured, 'utf8'));
-        } else if (cmd === 'Capture' || cmd === 'CaptureNoAf') {
+        } else if (
+          cmd === 'Capture' ||
+          cmd === 'CaptureNoAf' ||
+          cmd === 'LiveView_Capture' ||
+          cmd === 'LiveView_CaptureNoAf'
+        ) {
           setTimeout(() => {
             lastCaptured = 'DSC_0101.JPG';
           }, 80);
@@ -460,5 +470,174 @@ test('Raw TCP DSLR client handles digiCamControl 2.1.6.0 (Griffin.Networking) du
   } finally {
     adapter.destroy();
     await new Promise((r) => rawServer.close(() => r()));
+  }
+});
+
+test('Nikon D5000 + digiCamControl 2.1.6.0: filters "-" lastcaptured, uses LiveView_Capture with fallback, retries full-res, and falls back to /preview.jpg', async () => {
+  let lastCaptured = '-';
+  let fullResCallsFor16 = 0;
+  let fullResAlwaysEmpty = false;
+  let rejectNoAf = false;
+  const requestedPaths = [];
+  const captureCommands = [];
+  const img16 = makeFakeJpeg(0x44, 5120);
+  const preview16k = makeFakeJpeg(0x55, 16384);
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    requestedPaths.push(u.pathname + u.search);
+    const slc = u.searchParams.get('slc');
+    const param1 = u.searchParams.get('param1');
+    const cmd = u.searchParams.get('CMD');
+
+    if (slc === 'get' && param1 === 'lastcaptured') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(lastCaptured);
+      return;
+    }
+    if (slc === 'list' && param1 === 'cameras') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('D5000\n');
+      return;
+    }
+    if (cmd === 'LiveViewWnd_Show' || cmd === 'LiveViewWnd_Hide') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('OK');
+      return;
+    }
+    if (cmd === 'LiveView_CaptureNoAf') {
+      captureCommands.push(cmd);
+      if (rejectNoAf) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Unknown command');
+        return;
+      }
+      setTimeout(() => {
+        lastCaptured = 'DSC_0017.jpg';
+      }, 60);
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('OK');
+      return;
+    }
+    if (cmd === 'LiveView_Capture' || cmd === 'Capture') {
+      captureCommands.push(cmd);
+      const nextFile =
+        cmd === 'LiveView_Capture' ? (rejectNoAf ? 'DSC_0017.jpg' : 'DSC_0016.jpg') : 'DSC_0018.jpg';
+      setTimeout(() => {
+        lastCaptured = nextFile;
+      }, 80);
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('OK');
+      return;
+    }
+    if (u.pathname === '/liveview.jpg') {
+      const frame = makeFakeJpeg(0x21, 750);
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': frame.length });
+      res.end(frame);
+      return;
+    }
+    if (u.pathname === '/image/DSC_0016.jpg') {
+      fullResCallsFor16 += 1;
+      if (fullResCallsFor16 < 3) {
+        // Simulate 0-byte file while camera is still writing to disk
+        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': 0 });
+        res.end(Buffer.alloc(0));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': img16.length });
+      res.end(img16);
+      return;
+    }
+    if (u.pathname === '/image/DSC_0017.jpg') {
+      if (fullResAlwaysEmpty) {
+        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': 0 });
+        res.end(Buffer.alloc(0));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': img16.length });
+      res.end(img16);
+      return;
+    }
+    if (u.pathname === '/image/DSC_0018.jpg') {
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': img16.length });
+      res.end(img16);
+      return;
+    }
+    if (u.pathname === '/preview.jpg') {
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': preview16k.length });
+      res.end(preview16k);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  // 1. Live View active + Capture mode + initial lastcaptured="-" -> uses LiveView_Capture, never requests /image/-, retries full-res until valid JPEG
+  const adapter1 = createDslrAdapter({
+    dslrApiUrl: baseUrl,
+    dslrCaptureMode: 'Capture',
+    minFrameIntervalMs: 20,
+    idleHideMs: 500,
+  });
+  try {
+    const unsub1 = adapter1.subscribeLiveView(() => {});
+    await new Promise((r) => setTimeout(r, 80));
+    const shot1 = await adapter1.capturePhoto();
+    assert.equal(shot1.source, 'digicamcontrol-full');
+    assert.equal(shot1.filename, 'DSC_0016.jpg');
+    assert.equal(Buffer.from(shot1.dataUrl.split(',')[1], 'base64').length, img16.length);
+    assert.equal(fullResCallsFor16, 3, 'must retry full-res JPEG download inside polling loop');
+    assert.ok(!requestedPaths.some((p) => p.includes('/image/-')), 'must never download /image/-');
+    assert.deepEqual(captureCommands, ['LiveView_Capture']);
+    unsub1();
+  } finally {
+    adapter1.destroy();
+  }
+
+  // 2. Live View active + CaptureNoAf unsupported -> falls back to LiveView_Capture, and when full-res stays empty falls back to /preview.jpg (NOT /image/preview.jpg)
+  rejectNoAf = true;
+  fullResAlwaysEmpty = true;
+  captureCommands.length = 0;
+  const adapter2 = createDslrAdapter({
+    dslrApiUrl: baseUrl,
+    dslrCaptureMode: 'CaptureNoAf',
+    minFrameIntervalMs: 20,
+    idleHideMs: 500,
+  });
+  try {
+    const unsub2 = adapter2.subscribeLiveView(() => {});
+    await new Promise((r) => setTimeout(r, 80));
+    const shot2 = await adapter2.capturePhoto();
+    assert.equal(shot2.source, 'digicamcontrol-preview');
+    assert.equal(shot2.filename, 'DSC_0017.jpg');
+    assert.equal(Buffer.from(shot2.dataUrl.split(',')[1], 'base64').length, preview16k.length);
+    assert.deepEqual(captureCommands, ['LiveView_CaptureNoAf', 'LiveView_Capture']);
+    assert.ok(requestedPaths.includes('/preview.jpg'), 'must use /preview.jpg fallback');
+    assert.ok(!requestedPaths.includes('/image/preview.jpg'), 'must never use broken /image/preview.jpg');
+    unsub2();
+  } finally {
+    adapter2.destroy();
+  }
+
+  // 3. Live View NOT active (no subscribers) -> triggers plain /?CMD=Capture
+  captureCommands.length = 0;
+  const adapter3 = createDslrAdapter({
+    dslrApiUrl: baseUrl,
+    dslrCaptureMode: 'Capture',
+    minFrameIntervalMs: 20,
+    idleHideMs: 500,
+  });
+  try {
+    const shot3 = await adapter3.capturePhoto();
+    assert.equal(shot3.source, 'digicamcontrol-full');
+    assert.equal(shot3.filename, 'DSC_0018.jpg');
+    assert.deepEqual(captureCommands, ['Capture']);
+  } finally {
+    adapter3.destroy();
+    await new Promise((r) => server.close(() => r()));
   }
 });

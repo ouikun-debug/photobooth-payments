@@ -158,7 +158,7 @@ function parseCameraListText(rawText) {
 
 function normalizeLastCaptured(rawText) {
   const cleaned = String(rawText || '').trim();
-  if (!cleaned || cleaned === '?' || /^none$/i.test(cleaned)) return '';
+  if (!cleaned || cleaned === '?' || cleaned === '-' || /^none$/i.test(cleaned)) return '';
   return cleaned;
 }
 
@@ -802,10 +802,33 @@ export function createDslrAdapter({
 
       const beforeFile = await getLastCaptured();
       const startedMs = Date.now() - 500;
+      const liveViewActive = hadViewers || subscribers.size > 0;
 
-      const captureRes = await requestLocalHttp(`/?CMD=${encodeURIComponent(captureCommand)}`, {
+      // When Live View is active on Nikon D5000 + digiCamControl 2.1.6.0, remote UI uses LiveView_Capture
+      // (plain CMD=Capture while Live View is open times out on D5000).
+      let activeCmd = liveViewActive
+        ? captureCommand === 'CaptureNoAf'
+          ? 'LiveView_CaptureNoAf'
+          : 'LiveView_Capture'
+        : captureCommand;
+      let didFallbackToLiveViewCapture = activeCmd === 'LiveView_Capture';
+
+      let captureRes = await requestLocalHttp(`/?CMD=${encodeURIComponent(activeCmd)}`, {
         timeoutMs: 12_000,
-      });
+      }).catch((err) => ({ ok: false, status: 0, body: Buffer.from(String(err?.message || ''), 'utf8') }));
+
+      if (
+        liveViewActive &&
+        activeCmd === 'LiveView_CaptureNoAf' &&
+        (!captureRes.ok || /\b(unknown|invalid|error)\b/i.test(captureRes.body?.toString('utf8') || ''))
+      ) {
+        activeCmd = 'LiveView_Capture';
+        didFallbackToLiveViewCapture = true;
+        captureRes = await requestLocalHttp('/?CMD=LiveView_Capture', {
+          timeoutMs: 12_000,
+        });
+      }
+
       if (!captureRes.ok) {
         throw new Error(`dslr_http_${captureRes.status}`);
       }
@@ -813,6 +836,7 @@ export function createDslrAdapter({
       // Poll until a genuinely new file is captured (prevents returning stale previous shot)
       const deadline = Date.now() + 9000;
       let sawChangedName = '';
+      let fullResAttempts = 0;
       while (Date.now() < deadline) {
         if (dslrCaptureDir) {
           const newest = findNewestImage(dslrCaptureDir, startedMs);
@@ -831,6 +855,7 @@ export function createDslrAdapter({
           const hasChanged = Boolean(currentFile && currentFile !== beforeFile);
           if (hasChanged) {
             sawChangedName = currentFile;
+            fullResAttempts += 1;
             const safeName = path.basename(currentFile);
             const fullRes = await requestLocalHttp(`/image/${encodeURIComponent(safeName)}`, {
               timeoutMs: 5000,
@@ -842,26 +867,34 @@ export function createDslrAdapter({
                 filename: safeName,
               };
             }
-            const prevRes = await requestLocalHttp('/image/preview.jpg', { timeoutMs: 4000 }).catch(
-              () => null,
-            );
-            if (prevRes && prevRes.ok && isJpegBuffer(prevRes.body)) {
-              return {
-                dataUrl: `data:image/jpeg;base64,${prevRes.body.toString('base64')}`,
-                source: 'digicamcontrol-preview',
-                filename: safeName,
-              };
+            // Retry full-res inside the polling loop while digiCamControl finishes writing the JPEG;
+            // fall back to /preview.jpg only after several retries or when close to deadline.
+            if (fullResAttempts >= 6 || Date.now() >= deadline - 1500) {
+              const prevRes = await requestLocalHttp('/preview.jpg', { timeoutMs: 4000 }).catch(() => null);
+              if (prevRes && prevRes.ok && isJpegBuffer(prevRes.body)) {
+                return {
+                  dataUrl: `data:image/jpeg;base64,${prevRes.body.toString('base64')}`,
+                  source: 'digicamcontrol-preview',
+                  filename: safeName,
+                };
+              }
             }
-          } else if (!beforeFile && Date.now() - startedMs > 1200) {
-            // Fallback for older digiCamControl versions that don't populate lastcaptured
-            const prevRes = await requestLocalHttp('/image/preview.jpg', { timeoutMs: 4000 }).catch(
-              () => null,
-            );
-            if (prevRes && prevRes.ok && isJpegBuffer(prevRes.body) && prevRes.body.length > 2000) {
-              return {
-                dataUrl: `data:image/jpeg;base64,${prevRes.body.toString('base64')}`,
-                source: 'digicamcontrol-http',
-              };
+          } else {
+            // If digiCamControl silently returned 200 OK for LiveView_CaptureNoAf without triggering shutter,
+            // fall back once to LiveView_Capture after 2.5s so capture still succeeds cleanly.
+            if (liveViewActive && !didFallbackToLiveViewCapture && Date.now() - startedMs > 3000) {
+              didFallbackToLiveViewCapture = true;
+              activeCmd = 'LiveView_Capture';
+              await requestLocalHttp('/?CMD=LiveView_Capture', { timeoutMs: 12_000 }).catch(() => null);
+            } else if (!beforeFile && Date.now() - startedMs > 5500) {
+              // Fallback for older digiCamControl versions that don't populate lastcaptured
+              const prevRes = await requestLocalHttp('/preview.jpg', { timeoutMs: 4000 }).catch(() => null);
+              if (prevRes && prevRes.ok && isJpegBuffer(prevRes.body) && prevRes.body.length > 2000) {
+                return {
+                  dataUrl: `data:image/jpeg;base64,${prevRes.body.toString('base64')}`,
+                  source: 'digicamcontrol-http',
+                };
+              }
             }
           }
         }

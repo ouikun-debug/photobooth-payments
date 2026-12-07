@@ -46,7 +46,7 @@ The Booth Bridge + Kiosk support three configurable camera modes (`cameraMode` i
     - Persistent HTTP Keep-Alive + `TCP_NODELAY` adaptive frame pumper with duplicate-frame skip (`src/bridge/camera-dslr.mjs`).
     - Zero-dependency loopback Binary WebSocket (`/ws/camera/liveview`) with backpressure drop-oldest (`writableLength > 0`) plus MJPEG fallback (`/api/camera/liveview.mjpg`).
     - Off-main-thread `createImageBitmap` decoding and 60Hz VSync `<canvas>` painting (`DslrLiveViewCanvas.tsx`), holding the last sharp frame during shutter clicks and automatically re-opening Live View post-capture (essential for Nikon D5000).
-    - Full-resolution shutter capture waits for `lastcaptured` filename change before fetching `/image/<filename>` (never returning stale previous shots) and supports `DSLR_CAPTURE_MODE=CaptureNoAf` for sub-second fixed-focus booths.
+    - Full-resolution shutter capture sends `/?CMD=LiveView_Capture` (or `LiveView_CaptureNoAf` with automatic fallback to `LiveView_Capture`) whenever Live View is active (`/?CMD=Capture` / `CaptureNoAf` when idle), filters `lastcaptured` placeholders (`?`, `-`, `none`), retries `/image/<filename>` until a valid JPEG is written, and falls back to `/preview.jpg` (never `/image/preview.jpg`) if full-res remains unavailable.
   - **Recommended Camera Settings (Nikon & Canon)**: JPG only (not RAW), AF-S (or fixed Manual Focus + `CaptureNoAf`), Single Shot drive mode, clean/formatted SD card (< 100 files), USB PTP mode, Wi-Fi OFF, direct motherboard USB port, and Windows USB Selective Suspend disabled.
 - `hybrid`:
   - Uses WebRTC webcam/HDMI feed for smooth live view + countdown, and fires the DSLR shutter via `POST /api/camera/capture` for high-resolution still frames.

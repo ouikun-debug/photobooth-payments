@@ -10,22 +10,32 @@
 
 ## 1. สถานะระบบปัจจุบัน (Current System Status)
 
-อัปเดตล่าสุด: **7 ธันวาคม 2026 (UTC+7)**
+อัปเดตล่าสุด: **8 ธันวาคม 2026 (UTC+7)**
 
 | รายการ | สถานะปัจจุบัน | รายละเอียด |
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.12`** | แก้ต้นตอ Windows PowerShell 5.1 ปิดตัวทันทีใน ~129ms (`exit 0`) ด้วยการเปลี่ยน `detached: true` → `detached: false` (คง `windowsHide: true`) ใน `src/bridge/ota-runner.mjs` |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.13`** | แก้ถ่ายรูป Nikon D5000 + digiCamControl 2.1.6.0 (`LiveView_Capture`, กรอง `lastcaptured = "-"` ไม่ให้โหลด `/image/-`, retry full-res JPEG และใช้ `/preview.jpg` แทน `/image/preview.jpg`) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **45 / 45 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (45 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **46 / 46 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (46 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.12` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum, UTF-8 BOM และ `detached: false` ให้ตู้ Windows รัน OTA อัตโนมัติได้ 100% |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.13` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum, UTF-8 BOM, `detached: false` และแพตช์ถ่ายรูป Nikon D5000 + digiCamControl 2.1.6.0 |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.13` แก้ชัตเตอร์และดาวน์โหลดภาพ Nikon D5000 + digiCamControl 2.1.6.0 (Windows OTA Published)
+**หัวข้อ:** แก้ปัญหา `dslr_capture_timeout` และ `dslr_image_download_failed` บนกล้อง Nikon D5000 + digiCamControl 2.1.6.0 (ยืนยันบนเครื่องจริง `LobFon`)
+- **`src/bridge/camera-dslr.mjs`**:
+  - `normalizeLastCaptured()`: กรองค่า `"-"` (single hyphen ที่ digiCamControl คืนเมื่อยังไม่เคยถ่ายรูป) ให้ถือเป็นค่าว่างเทียบเท่า `"?"` และ `"none"` ป้องกันไม่ให้ดาวน์โหลด `/image/-`
+  - `capturePhoto()`: เมื่อ Live View เปิดอยู่ (`hadViewers || subscribers.size > 0`) ให้ส่งคำสั่ง **`/?CMD=LiveView_Capture`** (หรือ `/?CMD=LiveView_CaptureNoAf` เมื่อตั้งค่า `CaptureNoAf` พร้อม fallback อัตโนมัติกลับเป็น `/?CMD=LiveView_Capture` หากไม่รองรับหรือยังไม่ตอบสนอง) แทน `/?CMD=Capture` ที่ทำให้ Nikon D5000 ค้างจนหมดเวลา (หาก Live View ไม่เปิดยังคงใช้ `/?CMD=${captureCommand}`)
+  - เปลี่ยน fallback preview path จาก `/image/preview.jpg` (0 bytes) เป็น **`/preview.jpg`** (16 KB JPEG) และเพิ่มการ retry โหลด full-res `/image/<filename>` ภายใน polling loop จนได้ไฟล์ JPEG ที่สมบูรณ์ก่อน fallback
+- **Automated Tests & Documentation**:
+  - เพิ่มชุดทดสอบใน `tests/dslr-liveview.test.mjs` ครอบคลุมการกรอง `lastcaptured = "-"`, `LiveView_Capture` / `LiveView_CaptureNoAf` fallback, retry full-res JPEG, `/preview.jpg` fallback, และ `Capture` เมื่อ Live View ปิด (รวม **46 / 46 ผ่านทั้งหมด**)
+  - อัปเดตรายละเอียดใน `docs/kiosk-and-hardware.md`
 
 ### 2026-12-08 — `v1.2.12` แก้ขาดต้นตอ Windows PowerShell 5.1 ปิดตัวทันที (`exit 0` ใน ~129ms) ด้วย `detached: false` (Deployed on VPS + Windows OTA Published)
 **หัวข้อ:** เปลี่ยน option การ spawn PowerShell OTA updater บน Windows จาก `detached: true` เป็น `detached: false` (คง `windowsHide: true`) หลังยืนยันสาเหตุจริงบนเครื่องตู้ `LobFon`
