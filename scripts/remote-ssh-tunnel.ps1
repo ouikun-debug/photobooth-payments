@@ -1,0 +1,437 @@
+﻿#!/usr/bin/env pwsh
+<#
+.SYNOPSIS
+  Photo Booth Studio — Independent 24/7 Remote SSH Cloudflare Tunnel Watchdog
+.DESCRIPTION
+  Runs completely independently from src/bridge/index.mjs and Chrome Kiosk
+  (typically via Windows Scheduled Task "PhotoBooth-RemoteSSH" at system startup).
+
+  Security invariant:
+  - Exposes ONLY ssh://localhost:22 (NEVER exposes 8181, 1500, or 3389).
+  - Never logs or transmits CF_SSH_TUNNEL_TOKEN or BOOTH_TOKEN.
+
+  Supported modes via .env.agent:
+  - Mode A (Named Tunnel, stable hostname): set CF_SSH_TUNNEL_TOKEN (and optional CF_SSH_HOSTNAME / CF_REMOTE_HOST).
+  - Mode B (Zero-config Quick Tunnel): leave CF_SSH_TUNNEL_TOKEN empty -> runs
+    `cloudflared tunnel --no-autoupdate --url ssh://localhost:22`, writes live hostname
+    to data/bridge/remote-ssh-state.json, and reports to Central POST /api/booths/:id/remote-access.
+#>
+
+$ErrorActionPreference = "Continue"
+
+try {
+  [Console]::InputEncoding  = [System.Text.Encoding]::UTF8
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+}
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$EnvFile  = Join-Path $RepoRoot ".env.agent"
+$LogDir   = Join-Path $RepoRoot "logs"
+$LogFile  = Join-Path $LogDir "remote-ssh-tunnel.log"
+$MaxLogBytes = 2097152 # 2 MB rotation threshold
+$BackoffSeconds = @(5, 15, 30)
+$KeepaliveIntervalSec = 120
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Ensure-Dir([string]$Path) {
+  if ($Path -and -not (Test-Path $Path)) {
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+  }
+}
+
+function Write-WatchdogLog {
+  param(
+    [string]$Level = "INFO",
+    [string]$Message = ""
+  )
+  try {
+    Ensure-Dir $LogDir
+    if (Test-Path $LogFile) {
+      $fi = Get-Item $LogFile -ErrorAction SilentlyContinue
+      if ($fi -and $fi.Length -ge $MaxLogBytes) {
+        $backupLog = "$LogFile.1"
+        if (Test-Path $backupLog) { Remove-Item $backupLog -Force -ErrorAction SilentlyContinue }
+        Move-Item -Path $LogFile -Destination $backupLog -Force -ErrorAction SilentlyContinue
+      }
+    }
+    $ts = (Get-Date).ToUniversalTime().ToString("o")
+    $line = "[$ts] [$Level] $Message"
+    [System.IO.File]::AppendAllText($LogFile, "$line`r`n", $Utf8NoBom)
+  } catch {}
+}
+
+function Parse-EnvFile([string]$Path) {
+  $map = @{}
+  if (-not (Test-Path $Path)) { return $map }
+  foreach ($rawLine in Get-Content $Path -Encoding UTF8 -ErrorAction SilentlyContinue) {
+    $line = ($rawLine -replace "^\uFEFF", "").Trim()
+    if (-not $line -or $line.StartsWith("#")) { continue }
+    $idx = $line.IndexOf("=")
+    if ($idx -lt 1) { continue }
+    $k = $line.Substring(0, $idx).Trim()
+    $v = $line.Substring($idx + 1).Trim()
+    if (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'"))) {
+      if ($v.Length -ge 2) { $v = $v.Substring(1, $v.Length - 2) }
+    }
+    $map[$k] = $v
+  }
+  return $map
+}
+
+function Resolve-BridgeDataDir([hashtable]$EnvMap) {
+  $raw = if ($EnvMap["BRIDGE_DATA_DIR"]) { $EnvMap["BRIDGE_DATA_DIR"].Trim() } else { "./data/bridge" }
+  if ([System.IO.Path]::IsPathRooted($raw)) {
+    return $raw
+  }
+  return [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $raw))
+}
+
+function Normalize-Hostname([string]$Raw) {
+  if (-not $Raw) { return $null }
+  $s = $Raw.Trim()
+  if (-not $s) { return $null }
+  if ($s -match "^https?://") {
+    try {
+      $u = [System.Uri]$s
+      $s = $u.Host
+    } catch { return $null }
+  } else {
+    $s = ($s -replace "/.*$", "")
+  }
+  $s = $s.Trim().ToLowerInvariant()
+  if ($s -match "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$") {
+    return $s
+  }
+  return $null
+}
+
+function Find-CloudflaredExe {
+  $candidates = @(
+    (Join-Path $env:ProgramFiles "cloudflared\cloudflared.exe"),
+    (Join-Path ${env:ProgramFiles(x86)} "cloudflared\cloudflared.exe"),
+    (Join-Path $env:SystemRoot "System32\cloudflared.exe")
+  )
+  if ($env:LOCALAPPDATA) {
+    $candidates += (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\cloudflared.exe")
+  }
+  if ($env:USERPROFILE) {
+    $candidates += (Join-Path $env:USERPROFILE ".cloudflared\cloudflared.exe")
+  }
+  foreach ($p in $candidates) {
+    if ($p -and (Test-Path $p)) { return $p }
+  }
+  $cmd = Get-Command cloudflared -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source) { return $cmd.Source }
+  return $null
+}
+
+function Find-ConfiguredSshHostname([hashtable]$EnvMap) {
+  $fromEnv = Normalize-Hostname $EnvMap["CF_SSH_HOSTNAME"]
+  if ($fromEnv) { return $fromEnv }
+  $fromRemote = Normalize-Hostname $EnvMap["CF_REMOTE_HOST"]
+  if ($fromRemote) { return $fromRemote }
+
+  $yamlCandidates = @()
+  if ($env:USERPROFILE) {
+    $yamlCandidates += (Join-Path $env:USERPROFILE ".cloudflared\config.yml")
+  }
+  $sysRoot = if ($env:SystemRoot) { $env:SystemRoot } else { "C:\Windows" }
+  $yamlCandidates += (Join-Path $sysRoot "System32\config\systemprofile\.cloudflared\config.yml")
+
+  foreach ($cfg in $yamlCandidates) {
+    if (-not (Test-Path $cfg)) { continue }
+    try {
+      $currentHost = $null
+      foreach ($rawLine in Get-Content $cfg -Encoding UTF8 -ErrorAction SilentlyContinue) {
+        $line = ($rawLine -replace "#.*$", "").Trim()
+        if (-not $line) { continue }
+        if ($line -match "^-?\s*hostname\s*:\s*['""]?([^'""\s]+)['""]?") {
+          $currentHost = Normalize-Hostname $Matches[1]
+          continue
+        }
+        if ($currentHost -and $line -match "^-?\s*service\s*:\s*['""]?([^'""\s]+)['""]?") {
+          $svc = $Matches[1].ToLowerInvariant()
+          if ($svc -match "^ssh://" -or $svc -match "^tcp://(127\.0\.0\.1|localhost):22\b") {
+            return $currentHost
+          }
+          $currentHost = $null
+        }
+      }
+    } catch {}
+  }
+  return $null
+}
+
+function Ensure-SshdRunning {
+  try {
+    $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+    if (-not $svc) {
+      return "NotInstalled"
+    }
+    if ($svc.Status -eq "Running") {
+      return "Running"
+    }
+    Write-WatchdogLog "INFO" "Windows OpenSSH Server (sshd) is $($svc.Status) - starting service..."
+    Start-Service -Name "sshd" -ErrorAction Stop
+    Start-Sleep -Milliseconds 600
+    $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -eq "Running") {
+      Write-WatchdogLog "INFO" "Windows OpenSSH Server (sshd) started successfully"
+      return "Running"
+    }
+    if ($svc) { return [string]$svc.Status }
+    return "Unknown"
+  } catch {
+    Write-WatchdogLog "WARN" "Could not start sshd service: $($_.Exception.Message)"
+    return "Error"
+  }
+}
+
+function Write-RemoteSshState {
+  param(
+    [string]$StateFilePath,
+    [int]$CloudflaredPid = 0,
+    [string]$Mode = "quick",
+    [string]$RemoteUrl = $null,
+    [string]$Hostname = $null,
+    [bool]$Running = $false,
+    [string]$SshdStatus = "Unknown",
+    [string]$ErrorMessage = $null
+  )
+  try {
+    Ensure-Dir (Split-Path -Parent $StateFilePath)
+    $payload = [ordered]@{
+      watchdogPid    = $PID
+      cloudflaredPid = if ($CloudflaredPid -gt 0) { $CloudflaredPid } else { $null }
+      mode           = $Mode
+      remoteUrl      = $RemoteUrl
+      hostname       = $Hostname
+      remoteProtocol = "ssh"
+      running        = $Running
+      sshdStatus     = $SshdStatus
+      error          = $ErrorMessage
+      updatedAt      = (Get-Date).ToUniversalTime().ToString("o")
+    }
+    $json = ($payload | ConvertTo-Json -Depth 4) + "`n"
+    $tmp = "$StateFilePath.tmp"
+    [System.IO.File]::WriteAllText($tmp, $json, $Utf8NoBom)
+    Move-Item -Path $tmp -Destination $StateFilePath -Force
+  } catch {
+    Write-WatchdogLog "WARN" "Failed to write state file: $($_.Exception.Message)"
+  }
+}
+
+function Send-RemoteAccessReport {
+  param(
+    [hashtable]$EnvMap,
+    [string]$Mode = "quick",
+    [string]$RemoteUrl = $null,
+    [string]$Hostname = $null,
+    [bool]$Running = $false,
+    [string]$SshdStatus = "Unknown",
+    [string]$ErrorMessage = $null
+  )
+  $centralUrl = if ($EnvMap["CENTRAL_API_URL"]) { $EnvMap["CENTRAL_API_URL"].Trim().TrimEnd("/") } else { "" }
+  $boothId    = if ($EnvMap["BOOTH_ID"]) { $EnvMap["BOOTH_ID"].Trim() } else { "" }
+  $boothToken = if ($EnvMap["BOOTH_TOKEN"]) { $EnvMap["BOOTH_TOKEN"].Trim() } else { "" }
+  if (-not $centralUrl -or -not $boothId -or -not $boothToken) {
+    return
+  }
+
+  $endpoint = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/remote-access"
+  $body = [ordered]@{
+    installed      = $true
+    running        = $Running
+    mode           = $Mode
+    remoteUrl      = $RemoteUrl
+    hostname       = $Hostname
+    remoteProtocol = "ssh"
+    sshdStatus     = $SshdStatus
+    error          = $ErrorMessage
+    updatedAt      = (Get-Date).ToUniversalTime().ToString("o")
+  } | ConvertTo-Json -Compress
+
+  try {
+    $headers = @{
+      Authorization  = "Bearer $boothToken"
+      "Content-Type" = "application/json"
+    }
+    Invoke-RestMethod -Method Post -Uri $endpoint -Headers $headers -Body $body -TimeoutSec 10 | Out-Null
+  } catch {
+    Write-WatchdogLog "WARN" "Central remote-access report failed: $($_.Exception.Message)"
+  }
+}
+
+function Extract-TryCloudflareUrl([string]$Line) {
+  if (-not $Line) { return $null }
+  if ($Line -match "(https://[a-z0-9-]+\.trycloudflare\.com)") {
+    return $Matches[1].ToLowerInvariant()
+  }
+  return $null
+}
+
+# --- Main Supervision Loop ---
+Write-WatchdogLog "INFO" "PhotoBooth Remote SSH Watchdog starting (PID=$PID, RepoRoot=$RepoRoot)"
+$failCount = 0
+
+while ($true) {
+  $envMap = Parse-EnvFile $EnvFile
+  $dataDir = Resolve-BridgeDataDir $envMap
+  $stateFile = Join-Path $dataDir "remote-ssh-state.json"
+
+  $sshdStatus = Ensure-SshdRunning
+  $cfExe = Find-CloudflaredExe
+  if (-not $cfExe) {
+    $errMsg = "cloudflared.exe not found"
+    Write-WatchdogLog "WARN" "$errMsg - retrying in 30s"
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
+    Start-Sleep -Seconds 30
+    continue
+  }
+
+  $sshToken = if ($envMap["CF_SSH_TUNNEL_TOKEN"]) { $envMap["CF_SSH_TUNNEL_TOKEN"].Trim() } else { "" }
+  $isNamed = [bool]$sshToken
+  $mode = if ($isNamed) { "named" } else { "quick" }
+  $namedHost = if ($isNamed) { Find-ConfiguredSshHostname $envMap } else { $null }
+  $namedUrl = if ($namedHost) { "https://$namedHost" } else { $null }
+
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $cfExe
+  if ($isNamed) {
+    # Mode A: Named Tunnel (stable hostname, token kept local only)
+    $psi.Arguments = "tunnel --no-autoupdate run --token $sshToken"
+    Write-WatchdogLog "INFO" "Launching Mode A (Named SSH Tunnel) host=$(if ($namedHost) { $namedHost } else { 'from-token' })"
+  } else {
+    # Mode B: Zero-config Quick Tunnel — strictly ssh://localhost:22 ONLY
+    $psi.Arguments = "tunnel --no-autoupdate --url ssh://localhost:22"
+    Write-WatchdogLog "INFO" "Launching Mode B (Quick SSH Tunnel -> ssh://localhost:22)"
+  }
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+
+  $startedAt = Get-Date
+  $currentUrl = if ($isNamed) { $namedUrl } else { $null }
+  $currentHost = if ($isNamed) { $namedHost } else { $null }
+  $isConnected = $false
+  $lastReportAt = [DateTime]::MinValue
+
+  try {
+    $started = $proc.Start()
+    if (-not $started) {
+      throw "cloudflared process failed to start"
+    }
+
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus
+
+    $stdoutTask = $proc.StandardOutput.ReadLineAsync()
+    $stderrTask = $proc.StandardError.ReadLineAsync()
+
+    while (-not $proc.HasExited) {
+      $lines = @()
+      if ($stdoutTask -and $stdoutTask.IsCompleted) {
+        try {
+          $l = $stdoutTask.Result
+          if ($null -ne $l) {
+            $lines += $l
+            $stdoutTask = $proc.StandardOutput.ReadLineAsync()
+          } else {
+            $stdoutTask = $null
+          }
+        } catch { $stdoutTask = $null }
+      }
+      if ($stderrTask -and $stderrTask.IsCompleted) {
+        try {
+          $l = $stderrTask.Result
+          if ($null -ne $l) {
+            $lines += $l
+            $stderrTask = $proc.StandardError.ReadLineAsync()
+          } else {
+            $stderrTask = $null
+          }
+        } catch { $stderrTask = $null }
+      }
+
+      foreach ($line in $lines) {
+        if ($isNamed) {
+          if (-not $isConnected -and $line -match "Registered tunnel connection|Connection .* registered") {
+            $isConnected = $true
+            Write-WatchdogLog "INFO" "Named SSH tunnel connected (PID=$($proc.Id), host=$currentHost)"
+            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+            Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+            $lastReportAt = Get-Date
+          }
+        } else {
+          $foundUrl = Extract-TryCloudflareUrl $line
+          if ($foundUrl -and ($foundUrl -ne $currentUrl -or -not $isConnected)) {
+            $currentUrl = $foundUrl
+            $currentHost = Normalize-Hostname $foundUrl
+            $isConnected = $true
+            Write-WatchdogLog "INFO" "Quick SSH tunnel live: $currentHost (PID=$($proc.Id))"
+            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+            Send-RemoteAccessReport -EnvMap $envMap -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+            $lastReportAt = Get-Date
+          }
+        }
+      }
+
+      # Optimistically mark Named Tunnel running after 4s alive
+      if ($isNamed -and -not $isConnected -and ((Get-Date) - $startedAt).TotalSeconds -ge 4) {
+        $isConnected = $true
+        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+        Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+        $lastReportAt = Get-Date
+      }
+
+      # Periodic keepalive refresh (updates sshd status, state timestamp, and Central report)
+      if ($isConnected -and ((Get-Date) - $lastReportAt).TotalSeconds -ge $KeepaliveIntervalSec) {
+        $sshdStatus = Ensure-SshdRunning
+        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+        Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+        $lastReportAt = Get-Date
+      }
+
+      Start-Sleep -Milliseconds 150
+    }
+
+    $exitCode = $proc.ExitCode
+    $uptimeSec = ((Get-Date) - $startedAt).TotalSeconds
+    if ($uptimeSec -ge 60) {
+      $failCount = 0
+    } else {
+      $failCount += 1
+    }
+    $errMsg = "cloudflared exited (code $exitCode)"
+    Write-WatchdogLog "WARN" "$errMsg after $([Math]::Round($uptimeSec, 1))s"
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
+  } catch {
+    $failCount += 1
+    $errMsg = "Watchdog error: $($_.Exception.Message)"
+    Write-WatchdogLog "ERROR" $errMsg
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
+  } finally {
+    try {
+      if ($proc -and -not $proc.HasExited) {
+        $proc.Kill()
+      }
+      if ($proc) { $proc.Dispose() }
+    } catch {}
+  }
+
+  $idx = [Math]::Min([Math]::Max($failCount - 1, 0), $BackoffSeconds.Length - 1)
+  $delaySec = $BackoffSeconds[$idx]
+  Write-WatchdogLog "INFO" "Restarting SSH tunnel in ${delaySec}s (attempt #$failCount)..."
+  Start-Sleep -Seconds $delaySec
+}

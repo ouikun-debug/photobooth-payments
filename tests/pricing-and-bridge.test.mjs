@@ -521,11 +521,21 @@ test('bridge env-store validates URLs, rejects non-loopback DSLR, and preserves 
     assert.equal(saved.env.AUTO_OTA_UPDATE, 'true');
     assert.equal(store.toPublicConfig(saved.env).autoOtaUpdate, true);
     // Second save without boothToken preserves existing secret and honors explicit opt-out
-    const saved2 = store.validateAndSave({ printerName: 'DNP DS620', autoOtaUpdate: false });
+    const saved2 = store.validateAndSave({
+      printerName: 'DNP DS620',
+      autoOtaUpdate: false,
+      cfSshTunnelToken: 'eyJhIjoiY2Zfc3NoX3Rva2VuX3NlY3JldF8xMjM0NTYifQ==',
+      cfSshHostname: 'https://ssh-booth01.example.com/',
+    });
     assert.equal(saved2.env.BOOTH_TOKEN, 'super_secret_booth_token_123456');
     assert.equal(saved2.env.PRINTER_NAME, 'DNP DS620');
     assert.equal(saved2.env.AUTO_OTA_UPDATE, 'false');
-    assert.equal(store.toPublicConfig(saved2.env).autoOtaUpdate, false);
+    assert.equal(saved2.env.CF_SSH_HOSTNAME, 'ssh-booth01.example.com');
+    const pub2 = store.toPublicConfig(saved2.env);
+    assert.equal(pub2.autoOtaUpdate, false);
+    assert.equal(pub2.hasCfSshTunnelToken, true);
+    assert.ok(!pub2.cfSshTunnelTokenMasked.includes('Y2Zfc3No'), 'CF_SSH_TUNNEL_TOKEN must be masked');
+    assert.equal(pub2.cfSshHostname, 'ssh-booth01.example.com');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -563,11 +573,52 @@ test('all Windows PowerShell scripts include UTF-8 BOM, PS 5.1 irm|iex safety, a
   assert.match(bootstrap, /Invoke-StartKiosk/);
   // Stop Kiosk browser BEFORE stopping Bridge to avoid race with Start-PhotoBooth watchdog
   const stopFnStart = bootstrap.indexOf('function Invoke-StopAll');
-  const stopFnEnd = bootstrap.indexOf('function Invoke-InstallAutoStart', stopFnStart);
+  const stopFnEnd = bootstrap.indexOf('function Invoke-InstallRemoteSsh', stopFnStart);
   const stopFnBody = bootstrap.slice(stopFnStart, stopFnEnd);
   assert.ok(
     stopFnBody.indexOf('kiosk-browser-profile') < stopFnBody.indexOf('Stop-StaleBridgeOnPort'),
     'Invoke-StopAll must close Kiosk browser before stopping Bridge',
+  );
+  // CRITICAL: Invoke-StopAll must preserve standalone PhotoBooth-RemoteSSH PIDs and only stop Bridge-owned tunnel PIDs
+  assert.match(
+    stopFnBody,
+    /Get-ProtectedRemoteSshPids/,
+    'Invoke-StopAll must load protected remote SSH PIDs',
+  );
+  assert.match(
+    stopFnBody,
+    /bridge-tunnel-pids\.json/,
+    'Invoke-StopAll must only stop Bridge-owned tunnel PIDs',
+  );
+  assert.match(
+    stopFnBody,
+    /\$protectedSshPids\s+-contains\s+\$tp/,
+    'Invoke-StopAll must skip any PID belonging to standalone remote-ssh-state.json',
+  );
+  assert.ok(
+    !/Stop-ScheduledTask.*PhotoBooth-RemoteSSH/i.test(stopFnBody),
+    'Invoke-StopAll must NEVER stop PhotoBooth-RemoteSSH Scheduled Task',
+  );
+
+  // Validate standalone remote-ssh-tunnel.ps1 security & supervision invariants
+  const sshWatchdog = fs.readFileSync(path.join(repoRoot, 'scripts/remote-ssh-tunnel.ps1'), 'utf8');
+  assert.match(sshWatchdog, /--url ssh:\/\/localhost:22/, 'Mode B must expose ssh://localhost:22');
+  assert.match(sshWatchdog, /CF_SSH_TUNNEL_TOKEN/, 'Mode A must support CF_SSH_TUNNEL_TOKEN');
+  assert.match(sshWatchdog, /remote-ssh-state\.json/, 'watchdog must persist remote-ssh-state.json');
+  assert.match(sshWatchdog, /\/remote-access/, 'watchdog must report directly to /remote-access');
+  assert.match(sshWatchdog, /Start-Service\s+-Name\s+"sshd"/, 'watchdog must ensure Windows sshd is running');
+  assert.ok(
+    !/--url\s+(https?:\/\/|rdp:\/\/|tcp:\/\/.*:(8181|1500|3389))/i.test(sshWatchdog),
+    'remote-ssh-tunnel.ps1 must NEVER expose 8181, 1500, or 3389',
+  );
+  // InstallRemoteSsh action must register PhotoBooth-RemoteSSH at startup with infinite execution & restarts
+  assert.match(bootstrap, /"InstallRemoteSsh"/, 'windows-bootstrap.ps1 must expose -Action InstallRemoteSsh');
+  assert.match(bootstrap, /PhotoBooth-RemoteSSH/, 'must register PhotoBooth-RemoteSSH task');
+  assert.match(bootstrap, /RestartCount\s+999/, 'PhotoBooth-RemoteSSH must auto-restart up to 999 times');
+  assert.match(
+    bootstrap,
+    /ExecutionTimeLimit\s+\(\[TimeSpan\]::Zero\)/,
+    'PhotoBooth-RemoteSSH must have no timeout',
   );
   // Ensure-Node22 must guard Read-Host when -NonInteractive is set
   const nodeFnStart = bootstrap.indexOf('function Ensure-Node22');

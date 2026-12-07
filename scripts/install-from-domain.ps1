@@ -98,7 +98,7 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   }
 
-  $Preserve = @(".env.agent", "data")
+  $Preserve = @(".env.agent", "data", "logs")
   Get-ChildItem $SrcRoot -Force | Where-Object { $Preserve -notcontains $_.Name } | ForEach-Object {
     $Dest = Join-Path $InstallDir $_.Name
     if ($_.PSIsContainer) {
@@ -147,6 +147,9 @@ CF_TUNNEL_TOKEN=
 CF_TUNNEL_PUBLIC_URL=
 CF_REMOTE_TARGET=auto
 CF_REMOTE_HOST=
+# Independent 24/7 Remote SSH Tunnel Watchdog (leave token blank for zero-config Quick Tunnel)
+CF_SSH_TUNNEL_TOKEN=
+CF_SSH_HOSTNAME=
 "@
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($EnvPath, $EnvContent, $Utf8NoBom)
@@ -171,6 +174,16 @@ CF_REMOTE_HOST=
   Write-Host "  - Double-click Doctor-PhotoBooth.bat to check camera, printer, and permissions" -ForegroundColor Gray
   Write-Host "  - Double-click Setup-CustomerCloudflare.bat to bind a custom Cloudflare Tunnel" -ForegroundColor Gray
   Write-Host ""
+
+  $InstallSsh = (Read-Host "  Install 24/7 Remote SSH Tunnel task (PhotoBooth-RemoteSSH)? [Y/n]").Trim().ToLower()
+  if ($InstallSsh -ne "n") {
+    try {
+      Set-Location $InstallDir
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir "scripts\windows-bootstrap.ps1") -Action InstallRemoteSsh
+    } catch {
+      Write-Host "  [WARN] Could not register PhotoBooth-RemoteSSH task: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
 
   $LaunchNow = (Read-Host "  Launch Start-PhotoBooth.bat now? [Y/n]").Trim().ToLower()
   if ($LaunchNow -ne "n") {

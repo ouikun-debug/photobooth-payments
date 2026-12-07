@@ -75,6 +75,7 @@ function cfConfigKey(envObj) {
     envObj.CF_TUNNEL_PUBLIC_URL || '',
     envObj.CF_REMOTE_TARGET || 'auto',
     envObj.CF_REMOTE_HOST || '',
+    envObj.CF_SSH_HOSTNAME || '',
   ]);
 }
 
@@ -88,11 +89,12 @@ function reloadCfTunnel(envObj, targetPort) {
   }
   cfTunnel = createCfTunnelManager({
     localPort: targetPort,
+    dataDir,
     autoStart: envObj.CF_TUNNEL_AUTO !== 'false',
     tunnelToken: envObj.CF_TUNNEL_TOKEN || '',
     configuredPublicUrl: envObj.CF_TUNNEL_PUBLIC_URL || '',
     configuredRemoteTarget: envObj.CF_REMOTE_TARGET || 'auto',
-    configuredRemoteHost: envObj.CF_REMOTE_HOST || '',
+    configuredRemoteHost: envObj.CF_REMOTE_HOST || envObj.CF_SSH_HOSTNAME || '',
     onStateChange: () => {
       if (!stopped && centralClient) {
         void syncHeartbeat().catch(() => {});

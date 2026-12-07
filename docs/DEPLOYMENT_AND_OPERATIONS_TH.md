@@ -207,6 +207,7 @@ RELEASE_CHANNEL=beta RELEASE_NOTES="ทดสอบฟิลเตอร์ใ�
 > **การแยก Cloudflare ของลูกค้า (Customer Cloudflare Isolation & White-Label):**
 > - **ค่าเริ่มต้น**: ตู้ลูกค้าเชื่อมแบบ Outbound HTTPS มาที่ `photobooth.betweensunandmoon.coffee` ด้วย `BOOTH_TOKEN` เท่านั้น ไม่ต้องมี Cloudflare อะไรบนเครื่องตู้เลย
 > - **ถ้าลูกค้าต้องการรีโมตเข้าตู้ตัวเอง**: ให้ลูกค้ารัน `Setup-CustomerCloudflare.bat` (Run as administrator) แล้วใส่ Tunnel Token จากบัญชี Cloudflare Zero Trust ของลูกค้าเอง
+> - **Remote SSH 24/7 สำหรับทีมช่าง (แยกจาก Kiosk & Bridge, ตั้งแต่ `v1.2.14`)**: รัน `Install-AutoStart.bat` (แนะนำ Run as administrator) หรือ `powershell -ExecutionPolicy Bypass -File scripts\windows-bootstrap.ps1 -Action InstallRemoteSsh` เพื่อลงทะเบียน Windows Scheduled Task **`PhotoBooth-RemoteSSH`** (`ONSTART`, `SYSTEM`, `RestartCount=999`, `ExecutionTimeLimit=0`) ที่รัน `scripts/remote-ssh-tunnel.ps1` เปิดเฉพาะ **`ssh://localhost:22`** ตลอด 24 ชั่วโมง (รองรับทั้ง **Mode A**: ตั้ง `CF_SSH_TUNNEL_TOKEN` + `CF_SSH_HOSTNAME` ใน `.env.agent` และ **Mode B**: Zero-config Quick Tunnel อัตโนมัติ) พร้อมรายงาน hostname ขึ้น Admin Dashboard (`POST /api/booths/:id/remote-access`) โดยไม่กระทบการแจ้งเตือนตู้ Offline และไม่ถูกปิดเมื่อสั่ง `Stop-PhotoBooth.bat` หรือ OTA `Invoke-StopAll`
 > - **ถ้าลูกค้าต้องการโดเมนดาวน์โหลดรูปเป็นชื่อร้านตัวเอง**: ลูกค้าตั้ง CNAME ใน Cloudflare ของเขาเอง + กรอก `https://photo.customershop.com` ในช่อง **โดเมนดาวน์โหลดของลูกค้าเอง** ของเครื่องบูธนั้นใน Admin Dashboard (QR บนตู้จะออกเป็นโดเมนของร้านลูกค้าทันที)
 
 ---

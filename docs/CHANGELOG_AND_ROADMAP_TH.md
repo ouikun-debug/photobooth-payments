@@ -16,16 +16,31 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.13`** | แก้ถ่ายรูป Nikon D5000 + digiCamControl 2.1.6.0 (`LiveView_Capture`, กรอง `lastcaptured = "-"` ไม่ให้โหลด `/image/-`, retry full-res JPEG และใช้ `/preview.jpg` แทน `/image/preview.jpg`) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.14`** | แยก Remote SSH Cloudflare Tunnel ออกเป็น 24/7 Standalone Watchdog (`PhotoBooth-RemoteSSH`) ไม่ดับเมื่อปิด Kiosk / Bridge ล่ม / OTA update พร้อม API `POST /api/booths/:id/remote-access` (ไม่กระทบการตรวจ Offline) และป้าย `SSH 24/7` บน Admin Dashboard |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **46 / 46 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (46 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **48 / 48 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (48 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.13` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum, UTF-8 BOM, `detached: false` และแพตช์ถ่ายรูป Nikon D5000 + digiCamControl 2.1.6.0 |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.14` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม `scripts/remote-ssh-tunnel.ps1`, Scheduled Task `PhotoBooth-RemoteSSH`, และการปกป้อง SSH PID ใน `Invoke-StopAll` |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.14` แยก Remote SSH Cloudflare Tunnel เป็น 24/7 Standalone Watchdog (`PhotoBooth-RemoteSSH`)
+**หัวข้อ:** แยกวงจรชีวิตของ SSH Cloudflare Tunnel ออกจาก Booth Bridge และ Chrome Kiosk เพื่อให้ช่างเทคนิคสามารถ SSH/RDP-tunnel เข้าเครื่องตู้ได้ตลอด 24/7 แม้ปิด `Start-PhotoBooth.bat`, Bridge แครช หรือกำลังรัน OTA `Invoke-StopAll`
+- **Standalone 24/7 Watchdog (`scripts/remote-ssh-tunnel.ps1`, UTF-8 BOM)**:
+  - ตรวจสอบและเปิด Windows OpenSSH Server (`Start-Service sshd`) อัตโนมัติ
+  - รองรับ 2 โหมดผ่าน `.env.agent`: **Mode A (Named Tunnel)** เมื่อตั้ง `CF_SSH_TUNNEL_TOKEN` (+ `CF_SSH_HOSTNAME`) และ **Mode B (Zero-config Quick Tunnel)** เปิดเฉพาะ `ssh://localhost:22` (ไม่เปิด 8181, 1500, 3389) พร้อมบันทึก `data/bridge/remote-ssh-state.json`, รายงานตรงเข้า Central `POST /api/booths/:id/remote-access`, auto-restart exponential backoff (`5s → 15s → 30s`), และ log rotation (`logs/remote-ssh-tunnel.log`, 2 MB)
+- **Windows Startup Scheduled Task & `Invoke-StopAll` Isolation (`scripts/windows-bootstrap.ps1`, `scripts/install-from-domain.ps1`, `scripts/pack-windows-booth.mjs`)**:
+  - เพิ่ม `-Action InstallRemoteSsh` ลงทะเบียน Scheduled Task `PhotoBooth-RemoteSSH` (`ONSTART`, `NT AUTHORITY\SYSTEM`, `RunLevel Highest`, `RestartCount=999`, `ExecutionTimeLimit=0`, Hidden) และเรียกให้อัตโนมัติใน `Install-AutoStart.bat` + prompt ใน `install.ps1`
+  - อัปเดต `Invoke-StopAll` ให้ป้องกัน PID ใน `remote-ssh-state.json` และปิดเฉพาะ Kiosk/Bridge/Bridge-owned `bridge-tunnel-pids.json` เท่านั้น (ไม่แตะ `PhotoBooth-RemoteSSH` เด็ดขาด) พร้อมเก็บโฟลเดอร์ `logs/` ข้าม OTA update
+- **Bridge Handoff, Central `/remote-access` API & Admin Dashboard (`src/bridge/cf-tunnel.mjs`, `src/bridge/index.mjs`, `src/bridge/env-store.mjs`, `src/server/auth.mjs`, `src/server/routes/booth.mjs`, `web/shared/types.ts`, `web/admin/src/components/CfTunnelBadge.tsx`)**:
+  - Bridge ตรวจ PID liveness จาก `remote-ssh-state.json` เพื่อไม่สร้าง SSH tunnel ซ้ำซ้อน และรวม hostname ขึ้นสถานะแบบเรียลไทม์
+  - เพิ่ม `POST /api/booths/:boothId/remote-access` (ใช้ `requireBoothNoTouch`) อัปเดตสถานะ SSH 24/7 **โดยไม่แตะ `booths.last_seen_at`** เพื่อให้ระบบแจ้งเตือนตู้ Offline ยังทำงานแม่นยำ 100%
+  - อัปเดต `CfTunnelBadge` บนหน้า Admin (ทั้ง Overview และ Booths) ให้แสดงป้าย **`SSH 24/7`** และปุ่มคัดลอกคำสั่ง SSH แม้ตู้จะขึ้นสถานะ "ออฟไลน์"
+- **Automated Tests & Documentation**:
+  - เพิ่มเทสต์ใน `tests/cf-tunnel.test.mjs` และ `tests/pricing-and-bridge.test.mjs` รวม **48 / 48 ผ่านทั้งหมด** และอัปเดต `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`
 
 ### 2026-12-08 — `v1.2.13` แก้ชัตเตอร์และดาวน์โหลดภาพ Nikon D5000 + digiCamControl 2.1.6.0 (Windows OTA Published)
 **หัวข้อ:** แก้ปัญหา `dslr_capture_timeout` และ `dslr_image_download_failed` บนกล้อง Nikon D5000 + digiCamControl 2.1.6.0 (ยืนยันบนเครื่องจริง `LobFon`)

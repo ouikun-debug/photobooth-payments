@@ -278,6 +278,11 @@ export interface CloudflareTunnelStatus {
   publicUrl: string | null;
   remoteUrl: string | null;
   remoteProtocol: 'ssh' | 'rdp' | 'tcp' | null;
+  remoteStandalone?: boolean;
+  remoteMode?: 'named' | 'quick' | 'stopped';
+  remoteRunning?: boolean;
+  remoteSshdStatus?: string | null;
+  remoteUpdatedAt?: string | null;
   serviceStatus: string | null;
   error: string | null;
   updatedAt?: string;

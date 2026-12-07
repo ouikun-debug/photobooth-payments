@@ -68,6 +68,7 @@ const filesToCopy = [
   'Stop-PhotoBooth.bat',
   '.env.agent.example',
   'scripts/windows-bootstrap.ps1',
+  'scripts/remote-ssh-tunnel.ps1',
   'scripts/start-kiosk.ps1',
   'dist/kiosk',
   'src/bridge',

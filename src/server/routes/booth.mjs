@@ -7,6 +7,32 @@ import { calculateOrderPricing, validateTicketUsability, validateVoucherUsabilit
 import { sha256 } from '../auth.mjs';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SAFE_CF_HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const VALID_CF_MODES = new Set(['service', 'named', 'quick', 'stopped', 'not_installed']);
+const VALID_CF_PROTOS = new Set(['ssh', 'rdp', 'tcp']);
+const VALID_STANDALONE_SSH_MODES = new Set(['named', 'quick', 'stopped']);
+
+function sanitizeCfHttpsUrl(val) {
+  const s = typeof val === 'string' ? val.trim().slice(0, 220) : '';
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:') return null;
+    if (!SAFE_CF_HOSTNAME_RE.test(u.hostname)) return null;
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeCfHostnameToUrl(val) {
+  const s = typeof val === 'string' ? val.trim().slice(0, 180) : '';
+  if (!s) return null;
+  if (/^https?:\/\//i.test(s)) return sanitizeCfHttpsUrl(s);
+  const clean = s.replace(/\/.*$/, '').toLowerCase();
+  return SAFE_CF_HOSTNAME_RE.test(clean) ? `https://${clean}` : null;
+}
 
 function parseJsonSafe(str, fallback) {
   try {
@@ -56,6 +82,79 @@ export function createBoothRouter({
   defaultPromptPayEmail = 'kiosk@photobooth.local',
 }) {
   const router = express.Router({ mergeParams: true });
+
+  // --- Independent 24/7 Remote SSH Tunnel Watchdog Report ---
+  // Mounted BEFORE requireBooth so it authenticates via BOOTH_ID + BOOTH_TOKEN WITHOUT
+  // updating booths.last_seen_at or clearing booth_offline incidents when Bridge is down.
+  const updateRemoteAccessStatus = db.transaction((boothId, report) => {
+    const row = db.prepare(`SELECT status_json FROM booths WHERE id = ?`).get(boothId);
+    const currentStatus = parseJsonSafe(row?.status_json || '{}', {}) || {};
+    const prevCf =
+      currentStatus.cloudflareTunnel && typeof currentStatus.cloudflareTunnel === 'object'
+        ? currentStatus.cloudflareTunnel
+        : {};
+
+    const nextCf = {
+      installed: true,
+      running: Boolean(prevCf.running),
+      mode: VALID_CF_MODES.has(String(prevCf.mode || '')) ? String(prevCf.mode) : report.mode,
+      publicUrl: sanitizeCfHttpsUrl(prevCf.publicUrl),
+      remoteUrl: report.remoteUrl,
+      remoteProtocol: 'ssh',
+      remoteStandalone: true,
+      remoteMode: report.mode,
+      remoteRunning: report.running,
+      remoteSshdStatus: report.sshdStatus,
+      remoteUpdatedAt: report.updatedAt,
+      serviceStatus: typeof prevCf.serviceStatus === 'string' ? prevCf.serviceStatus : null,
+      error: report.error || (typeof prevCf.error === 'string' ? prevCf.error : null),
+      updatedAt: typeof prevCf.updatedAt === 'string' ? prevCf.updatedAt : report.updatedAt,
+    };
+
+    const nextStatus = {
+      ...currentStatus,
+      cloudflareTunnel: nextCf,
+    };
+
+    db.prepare(`UPDATE booths SET status_json = ? WHERE id = ?`).run(JSON.stringify(nextStatus), boothId);
+    return nextCf;
+  });
+
+  router.post('/remote-access', boothAuth.requireBoothNoTouch || boothAuth.requireBooth, (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const mode = VALID_STANDALONE_SSH_MODES.has(String(body.mode || ''))
+      ? String(body.mode)
+      : body.running
+        ? 'quick'
+        : 'stopped';
+    const remoteUrl = sanitizeCfHttpsUrl(body.remoteUrl) || sanitizeCfHostnameToUrl(body.hostname);
+    const running = Boolean(body.running && mode !== 'stopped');
+    const sshdStatus =
+      typeof body.sshdStatus === 'string' && body.sshdStatus.trim()
+        ? body.sshdStatus.trim().slice(0, 32)
+        : null;
+    const error =
+      typeof body.error === 'string' && body.error.trim() ? body.error.trim().slice(0, 200) : null;
+    const updatedAt =
+      typeof body.updatedAt === 'string' && body.updatedAt.trim()
+        ? body.updatedAt.trim().slice(0, 40)
+        : nowIso();
+
+    const merged = updateRemoteAccessStatus(req.booth.id, {
+      mode,
+      remoteUrl,
+      running,
+      sshdStatus,
+      error,
+      updatedAt,
+    });
+
+    return res.json({
+      ok: true,
+      serverTime: nowIso(),
+      cloudflareTunnel: merged,
+    });
+  });
 
   router.use(boothAuth.requireBooth);
 
@@ -162,22 +261,21 @@ export function createBoothRouter({
         }
       : undefined;
 
+    const prevStatus = parseJsonSafe(req.booth.status_json || '{}', {}) || {};
+    const prevCf =
+      prevStatus.cloudflareTunnel && typeof prevStatus.cloudflareTunnel === 'object'
+        ? prevStatus.cloudflareTunnel
+        : null;
+    const prevStandaloneLive = Boolean(
+      prevCf &&
+      prevCf.remoteStandalone &&
+      sanitizeCfHttpsUrl(prevCf.remoteUrl) &&
+      prevCf.remoteMode !== 'stopped',
+    );
+
     const rawCf =
       status.cloudflareTunnel && typeof status.cloudflareTunnel === 'object' ? status.cloudflareTunnel : null;
-    const VALID_CF_MODES = new Set(['service', 'named', 'quick', 'stopped', 'not_installed']);
-    const VALID_CF_PROTOS = new Set(['ssh', 'rdp', 'tcp']);
-    const sanitizeCfHttpsUrl = (val) => {
-      const s = typeof val === 'string' ? val.trim().slice(0, 220) : '';
-      if (!s) return null;
-      try {
-        const u = new URL(s);
-        if (u.protocol !== 'https:') return null;
-        return u.toString().replace(/\/+$/, '');
-      } catch {
-        return null;
-      }
-    };
-    const cloudflareTunnel = rawCf
+    let cloudflareTunnel = rawCf
       ? {
           installed: Boolean(rawCf.installed),
           running: Boolean(rawCf.running),
@@ -187,6 +285,17 @@ export function createBoothRouter({
           remoteProtocol: VALID_CF_PROTOS.has(String(rawCf.remoteProtocol || ''))
             ? String(rawCf.remoteProtocol)
             : null,
+          ...(rawCf.remoteStandalone
+            ? {
+                remoteStandalone: true,
+                remoteMode: VALID_STANDALONE_SSH_MODES.has(String(rawCf.remoteMode || ''))
+                  ? String(rawCf.remoteMode)
+                  : 'quick',
+                remoteRunning: rawCf.remoteRunning !== false,
+                remoteUpdatedAt:
+                  typeof rawCf.remoteUpdatedAt === 'string' ? rawCf.remoteUpdatedAt.slice(0, 40) : nowIso(),
+              }
+            : {}),
           serviceStatus:
             typeof rawCf.serviceStatus === 'string' ? rawCf.serviceStatus.trim().slice(0, 32) : null,
           error:
@@ -194,6 +303,44 @@ export function createBoothRouter({
           updatedAt: typeof rawCf.updatedAt === 'string' ? rawCf.updatedAt.slice(0, 40) : nowIso(),
         }
       : undefined;
+
+    // Never let a Bridge heartbeat without remoteUrl overwrite an active standalone 24/7 SSH tunnel report
+    if (prevStandaloneLive) {
+      if (!cloudflareTunnel) {
+        cloudflareTunnel = {
+          installed: true,
+          running: Boolean(prevCf.running),
+          mode: VALID_CF_MODES.has(String(prevCf.mode || '')) ? String(prevCf.mode) : 'quick',
+          publicUrl: sanitizeCfHttpsUrl(prevCf.publicUrl),
+          remoteUrl: sanitizeCfHttpsUrl(prevCf.remoteUrl),
+          remoteProtocol: 'ssh',
+          remoteStandalone: true,
+          remoteMode: VALID_STANDALONE_SSH_MODES.has(String(prevCf.remoteMode || ''))
+            ? String(prevCf.remoteMode)
+            : 'quick',
+          remoteRunning: prevCf.remoteRunning !== false,
+          remoteSshdStatus: typeof prevCf.remoteSshdStatus === 'string' ? prevCf.remoteSshdStatus : null,
+          remoteUpdatedAt: typeof prevCf.remoteUpdatedAt === 'string' ? prevCf.remoteUpdatedAt : nowIso(),
+          serviceStatus: typeof prevCf.serviceStatus === 'string' ? prevCf.serviceStatus : null,
+          error: typeof prevCf.error === 'string' ? prevCf.error : null,
+          updatedAt: nowIso(),
+        };
+      } else if (!cloudflareTunnel.remoteUrl) {
+        cloudflareTunnel = {
+          ...cloudflareTunnel,
+          installed: true,
+          remoteUrl: sanitizeCfHttpsUrl(prevCf.remoteUrl),
+          remoteProtocol: 'ssh',
+          remoteStandalone: true,
+          remoteMode: VALID_STANDALONE_SSH_MODES.has(String(prevCf.remoteMode || ''))
+            ? String(prevCf.remoteMode)
+            : 'quick',
+          remoteRunning: prevCf.remoteRunning !== false,
+          remoteSshdStatus: typeof prevCf.remoteSshdStatus === 'string' ? prevCf.remoteSshdStatus : null,
+          remoteUpdatedAt: typeof prevCf.remoteUpdatedAt === 'string' ? prevCf.remoteUpdatedAt : nowIso(),
+        };
+      }
+    }
 
     boothAuth.touchLastSeen(req.booth.id, {
       cameraReady: Boolean(status.cameraReady),

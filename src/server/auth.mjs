@@ -241,16 +241,24 @@ export function createBoothAuth(db, { lastSeenThrottleMs = 20_000 } = {}) {
   const updateLastSeen = db.prepare(`UPDATE booths SET last_seen_at = ? WHERE id = ?`);
   const lastSeenCache = new Map();
 
-  function requireBooth(req, res, next) {
+  function verifyBoothRequest(req, res) {
     const boothId = req.params.boothId;
     const token = parseBearerToken(req.get('authorization'));
     if (!boothId || !token) {
-      return res.status(401).json({ error: 'unauthorized' });
+      res.status(401).json({ error: 'unauthorized' });
+      return null;
     }
     const booth = selectBooth.get(boothId);
     if (!booth || !safeEqualHex(sha256(token), booth.token_hash)) {
-      return res.status(401).json({ error: 'unauthorized' });
+      res.status(401).json({ error: 'unauthorized' });
+      return null;
     }
+    return booth;
+  }
+
+  function requireBooth(req, res, next) {
+    const booth = verifyBoothRequest(req, res);
+    if (!booth) return;
     req.booth = booth;
     const nowMs = Date.now();
     const prevMs = lastSeenCache.get(booth.id) || 0;
@@ -258,6 +266,15 @@ export function createBoothAuth(db, { lastSeenThrottleMs = 20_000 } = {}) {
       lastSeenCache.set(booth.id, nowMs);
       updateLastSeen.run(nowIso(), booth.id);
     }
+    return next();
+  }
+
+  // Authenticates booth token WITHOUT touching last_seen_at (used by standalone 24/7 Remote SSH watchdog
+  // so offline booth detection and booth_offline alerts remain accurate when Bridge is down).
+  function requireBoothNoTouch(req, res, next) {
+    const booth = verifyBoothRequest(req, res);
+    if (!booth) return;
+    req.booth = booth;
     return next();
   }
 
@@ -274,7 +291,7 @@ export function createBoothAuth(db, { lastSeenThrottleMs = 20_000 } = {}) {
     }
   }
 
-  return { requireBooth, touchLastSeen };
+  return { requireBooth, requireBoothNoTouch, touchLastSeen };
 }
 
 export function getClientIp(req, { trustCloudflare = false } = {}) {

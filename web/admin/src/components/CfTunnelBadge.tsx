@@ -56,6 +56,10 @@ export function CfTunnelBadge({
   }
 
   const remoteCmd = buildCfRemoteCommand(cf);
+  const standaloneSshLive = Boolean(
+    cf.remoteStandalone && cf.remoteUrl && cf.remoteMode !== 'stopped' && cf.remoteRunning !== false,
+  );
+  const anyTunnelHealthy = Boolean(cf.running || standaloneSshLive);
 
   async function copyText(key: 'web' | 'remote', text: string) {
     try {
@@ -70,10 +74,22 @@ export function CfTunnelBadge({
   if (compact) {
     return (
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4, alignItems: 'center' }}>
-        <span className={`badge ${cf.running ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
-          <Globe size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
-          CF {cf.running ? cfModeLabel(cf.mode) : 'หยุดอยู่'}
-        </span>
+        {standaloneSshLive && (
+          <span
+            className="badge ok"
+            style={{ fontSize: 11 }}
+            title={`Remote SSH ทำงานแยกจาก Kiosk 24/7 (${cf.remoteMode === 'named' ? 'Named Tunnel' : 'Quick Tunnel'})`}
+          >
+            <Terminal size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+            SSH 24/7
+          </span>
+        )}
+        {(cf.running || cf.publicUrl || !standaloneSshLive) && (
+          <span className={`badge ${cf.running ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
+            <Globe size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+            CF {cf.running ? cfModeLabel(cf.mode) : 'หยุดอยู่'}
+          </span>
+        )}
         {cf.publicUrl && (
           <a
             href={cf.publicUrl}
@@ -106,8 +122,8 @@ export function CfTunnelBadge({
   return (
     <div
       style={{
-        background: cf.running ? '#f0fdfa' : '#fffbeb',
-        border: `1px solid ${cf.running ? '#99f6e4' : '#fde68a'}`,
+        background: anyTunnelHealthy ? '#f0fdfa' : '#fffbeb',
+        border: `1px solid ${anyTunnelHealthy ? '#99f6e4' : '#fde68a'}`,
         borderRadius: 10,
         padding: '10px 12px',
         display: 'grid',
@@ -116,12 +132,19 @@ export function CfTunnelBadge({
       }}
     >
       <div className="between" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-          <Globe size={14} color={cf.running ? '#0f766e' : '#b45309'} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, flexWrap: 'wrap' }}>
+          <Globe size={14} color={anyTunnelHealthy ? '#0f766e' : '#b45309'} />
           <span>Cloudflare Tunnel</span>
-          <span className={`badge ${cf.running ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
-            {cf.running ? `ออนไลน์ (${cfModeLabel(cf.mode)})` : cfModeLabel(cf.mode)}
-          </span>
+          {standaloneSshLive && (
+            <span className="badge ok" style={{ fontSize: 11 }}>
+              SSH 24/7 ({cf.remoteMode === 'named' ? 'Named Tunnel' : 'Quick Tunnel'})
+            </span>
+          )}
+          {(cf.running || cf.publicUrl || !standaloneSshLive) && (
+            <span className={`badge ${cf.running ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
+              {cf.running ? `หน้าตู้ออนไลน์ (${cfModeLabel(cf.mode)})` : `หน้าตู้: ${cfModeLabel(cf.mode)}`}
+            </span>
+          )}
         </div>
         {cf.serviceStatus && (
           <span className="muted" style={{ fontSize: 11 }}>
@@ -162,7 +185,8 @@ export function CfTunnelBadge({
       {remoteCmd && (
         <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
           <code style={{ fontSize: 11, color: '#334155', wordBreak: 'break-all' }}>
-            {extractHostname(cf.remoteUrl)} ({(cf.remoteProtocol || 'ssh').toUpperCase()})
+            {extractHostname(cf.remoteUrl)} ({(cf.remoteProtocol || 'ssh').toUpperCase()}
+            {cf.remoteSshdStatus ? ` · sshd: ${cf.remoteSshdStatus}` : ''})
           </code>
           <button
             type="button"

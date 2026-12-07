@@ -8,7 +8,7 @@
   version verification against the Central Server, stale port cleanup, and crash recovery.
 #>
 param(
-  [ValidateSet("Start", "Update", "Doctor", "InstallAutoStart", "SetupCustomerCF", "Stop")]
+  [ValidateSet("Start", "Update", "Doctor", "InstallAutoStart", "InstallRemoteSsh", "SetupCustomerCF", "Stop")]
   [string]$Action = "Start",
   [switch]$NonInteractive
 )
@@ -510,10 +510,36 @@ function Stop-StaleBridgeOnPort([int]$Port) {
   }
 }
 
+function Resolve-BridgeDataDir([hashtable]$EnvMap) {
+  $raw = if ($EnvMap["BRIDGE_DATA_DIR"]) { $EnvMap["BRIDGE_DATA_DIR"].Trim() } else { "./data/bridge" }
+  if ([System.IO.Path]::IsPathRooted($raw)) {
+    return $raw
+  }
+  return [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $raw))
+}
+
+function Get-ProtectedRemoteSshPids([string]$DataDir) {
+  $protected = @()
+  $statePath = Join-Path $DataDir "remote-ssh-state.json"
+  if (Test-Path $statePath) {
+    try {
+      $st = Get-Content $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($st.watchdogPid -and [int]$st.watchdogPid -gt 0) { $protected += [int]$st.watchdogPid }
+      if ($st.cloudflaredPid -and [int]$st.cloudflaredPid -gt 0) { $protected += [int]$st.cloudflaredPid }
+    } catch {}
+  }
+  return ($protected | Select-Object -Unique)
+}
+
 function Invoke-StopAll {
   Write-Section "หยุดการทำงาน Photo Booth Bridge & Kiosk"
   $envMap = Parse-EnvFile $EnvFile
   $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
+  $dataDir = Resolve-BridgeDataDir $envMap
+
+  # CRITICAL INVARIANT: Never kill the standalone PhotoBooth-RemoteSSH Scheduled Task
+  # or its watchdog/cloudflared SSH tunnel PIDs so technicians always retain 24/7 SSH access.
+  $protectedSshPids = Get-ProtectedRemoteSshPids $dataDir
 
   # Close Kiosk Chrome/Edge FIRST so any existing Start-PhotoBooth watchdog exits cleanly
   # before we stop the Booth Bridge (prevents the old watchdog from immediately respawning Bridge).
@@ -529,7 +555,101 @@ function Invoke-StopAll {
 
   Start-Sleep -Milliseconds 700
   Stop-StaleBridgeOnPort -Port $port
-  Write-Ok "ปิด Booth Bridge และหน้าจอ Kiosk เรียบร้อยแล้ว"
+
+  # Stop ONLY Bridge-owned Kiosk 8181 tunnel PIDs recorded by Bridge (never touch standalone SSH PIDs)
+  $bridgeTunnelPidsPath = Join-Path $dataDir "bridge-tunnel-pids.json"
+  if (Test-Path $bridgeTunnelPidsPath) {
+    try {
+      $rec = Get-Content $bridgeTunnelPidsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      $bridgePids = @()
+      if ($rec.pids) {
+        foreach ($p in $rec.pids) {
+          if ($p -and [int]$p -gt 0) { $bridgePids += [int]$p }
+        }
+      }
+      foreach ($tp in ($bridgePids | Select-Object -Unique)) {
+        if ($protectedSshPids -contains $tp) { continue }
+        $proc = Get-Process -Id $tp -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ProcessName -eq "cloudflared") {
+          Stop-Process -Id $tp -Force -ErrorAction SilentlyContinue
+        }
+      }
+      Remove-Item $bridgeTunnelPidsPath -Force -ErrorAction SilentlyContinue
+    } catch {}
+  }
+
+  Write-Ok "ปิด Booth Bridge และหน้าจอ Kiosk เรียบร้อยแล้ว (คง PhotoBooth-RemoteSSH ไว้ทำงานต่อเนื่อง)"
+}
+
+function Invoke-InstallRemoteSsh {
+  param([switch]$Quiet)
+  if (-not $Quiet) {
+    Write-Section "ติดตั้ง 24/7 Remote SSH Tunnel Watchdog (PhotoBooth-RemoteSSH)"
+  }
+  $taskName = "PhotoBooth-RemoteSSH"
+  $watchdogScript = Join-Path $RepoRoot "scripts\remote-ssh-tunnel.ps1"
+  if (-not (Test-Path $watchdogScript)) {
+    throw "ไม่พบไฟล์ $watchdogScript"
+  }
+  Unblock-File -Path $watchdogScript -ErrorAction SilentlyContinue
+
+  # Ensure sshd starts automatically if installed
+  $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  if ($sshdSvc) {
+    try {
+      Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
+      if ($sshdSvc.Status -ne "Running") {
+        Start-Service -Name "sshd" -ErrorAction SilentlyContinue
+      }
+      Write-Ok "OpenSSH Server (sshd): พร้อมทำงานอัตโนมัติ"
+    } catch {}
+  } else {
+    Write-Warn "ยังไม่พบ Windows OpenSSH Server (sshd) — สามารถติดตั้งเพิ่มภายหลังได้ผ่าน Optional Features"
+  }
+
+  $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+  if (-not (Test-Path $psExe)) { $psExe = "powershell.exe" }
+  $taskArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$watchdogScript`""
+
+  $isAdmin = Test-IsAdministrator
+  try {
+    $action = New-ScheduledTaskAction -Execute $psExe -Argument $taskArgs -WorkingDirectory $RepoRoot
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $settings = New-ScheduledTaskSettingsSet `
+      -AllowStartIfOnBatteries `
+      -DontStopIfGoingOnBatteries `
+      -StartWhenAvailable `
+      -ExecutionTimeLimit ([TimeSpan]::Zero) `
+      -RestartCount 999 `
+      -RestartInterval (New-TimeSpan -Minutes 1) `
+      -MultipleInstances IgnoreNew
+
+    if ($isAdmin) {
+      $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+      Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "Photo Booth 24/7 Independent Remote SSH Cloudflare Tunnel Watchdog" -Force | Out-Null
+    } else {
+      Write-Warn "กำลังลงทะเบียนงาน $taskName แบบไม่มีสิทธิ์ Administrator (แนะนำให้คลิกขวา Run as Administrator เพื่อให้ทำงานตั้งแต่เปิดเครื่องก่อนล็อกอิน)"
+      $fallbackTrigger = New-ScheduledTaskTrigger -AtLogOn
+      $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+      Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $fallbackTrigger -Settings $settings -Principal $principal -Description "Photo Booth 24/7 Independent Remote SSH Cloudflare Tunnel Watchdog" -Force | Out-Null
+    }
+
+    Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    Write-Ok "ติดตั้งและเริ่มงาน $taskName เรียบร้อยแล้ว (SSH จะทำงาน 24/7 แยกจาก Kiosk & Bridge)"
+  } catch {
+    # Fallback to schtasks.exe for older/stripped Windows builds
+    $trCmd = "`"$psExe`" $taskArgs"
+    if ($isAdmin) {
+      & schtasks.exe /Create /TN $taskName /SC ONSTART /RU SYSTEM /RL HIGHEST /TR $trCmd /F | Out-Null
+    } else {
+      & schtasks.exe /Create /TN $taskName /SC ONLOGON /TR $trCmd /F | Out-Null
+    }
+    if ($LASTEXITCODE -ne 0) {
+      throw "ลงทะเบียน Scheduled Task '$taskName' ไม่สำเร็จ (exit $LASTEXITCODE): $($_.Exception.Message)"
+    }
+    & schtasks.exe /Run /TN $taskName 2>$null | Out-Null
+    Write-Ok "ติดตั้งและเริ่มงาน $taskName (schtasks) เรียบร้อยแล้ว"
+  }
 }
 
 function Invoke-InstallAutoStart {
@@ -548,6 +668,7 @@ function Invoke-InstallAutoStart {
     } else {
       Write-Ok "คงค่า Auto-Start ไว้ตามเดิม"
     }
+    try { Invoke-InstallRemoteSsh } catch { Write-Warn "ข้ามการติดตั้ง Remote SSH Task: $($_.Exception.Message)" }
     return
   }
 
@@ -559,6 +680,13 @@ function Invoke-InstallAutoStart {
   $sc.Description = "Photo Booth Studio Kiosk Auto-Start"
   $sc.Save()
   Write-Ok "สร้าง Auto-Start เรียบร้อยแล้วที่: $shortcutPath"
+
+  # Automatically register 24/7 independent Remote SSH Tunnel Watchdog alongside Kiosk Auto-Start
+  try {
+    Invoke-InstallRemoteSsh
+  } catch {
+    Write-Warn "ติดตั้ง Kiosk Auto-Start สำเร็จแล้ว แต่ติดตั้ง Remote SSH Task ไม่สำเร็จ: $($_.Exception.Message)"
+  }
 }
 
 function Invoke-Doctor {
@@ -949,7 +1077,7 @@ function Invoke-Update {
 
         Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 84 -Message "กำลังติดตั้งไฟล์เวอร์ชันใหม่ v$($rel.version)..."
         Write-Info "กำลังสลับไฟล์เป็นเวอร์ชัน v$($rel.version) (คง .env.agent และ data/ ไว้ครบถ้วน)..."
-        $excludeNames = @(".env.agent", "data")
+        $excludeNames = @(".env.agent", "data", "logs")
         Get-ChildItem $srcRoot -Force | Where-Object { $excludeNames -notcontains $_.Name } | ForEach-Object {
           $dest = Join-Path $RepoRoot $_.Name
           if ($_.PSIsContainer) {
@@ -1086,7 +1214,7 @@ function Invoke-Update {
 
     Invoke-StopAll
     Backup-CurrentRuntime $backupDir
-    $excludeNames = @(".env.agent", "data")
+    $excludeNames = @(".env.agent", "data", "logs")
     Get-ChildItem $srcRoot -Force | Where-Object { $excludeNames -notcontains $_.Name } | ForEach-Object {
       $dest = Join-Path $RepoRoot $_.Name
       if ($_.PSIsContainer) {
@@ -1404,6 +1532,7 @@ try {
     "Update"           { Invoke-Update }
     "Doctor"           { Invoke-Doctor }
     "InstallAutoStart" { Invoke-InstallAutoStart }
+    "InstallRemoteSsh" { Invoke-InstallRemoteSsh }
     "SetupCustomerCF"  { Invoke-SetupCustomerCloudflare }
     "Stop"             { Invoke-StopAll }
   }

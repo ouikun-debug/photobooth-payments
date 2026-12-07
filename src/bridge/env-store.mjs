@@ -27,6 +27,8 @@ export const EDITABLE_ENV_KEYS = [
   'CF_TUNNEL_PUBLIC_URL',
   'CF_REMOTE_TARGET',
   'CF_REMOTE_HOST',
+  'CF_SSH_TUNNEL_TOKEN',
+  'CF_SSH_HOSTNAME',
 ];
 
 export function maskSecret(value) {
@@ -283,6 +285,30 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       next.CF_REMOTE_HOST = rawHost;
     }
 
+    if (patch.cfSshTunnelToken !== undefined) {
+      const rawTok = String(patch.cfSshTunnelToken || '').trim();
+      if (rawTok === '__CLEAR__') {
+        next.CF_SSH_TUNNEL_TOKEN = '';
+      } else if (rawTok) {
+        if (rawTok.length < 16 || rawTok.length > 2048 || /[\r\n\s]/.test(rawTok)) {
+          throw Object.assign(new Error('invalid_cf_ssh_tunnel_token'), { status: 400 });
+        }
+        next.CF_SSH_TUNNEL_TOKEN = rawTok;
+      }
+    }
+
+    if (patch.cfSshHostname !== undefined) {
+      const rawHost = String(patch.cfSshHostname || '')
+        .replace(/^https?:\/\//i, '')
+        .replace(/\/.*$/, '')
+        .trim()
+        .toLowerCase();
+      if (rawHost && !/^[a-z0-9.-]{3,180}$/.test(rawHost)) {
+        throw Object.assign(new Error('invalid_cf_ssh_hostname'), { status: 400 });
+      }
+      next.CF_SSH_HOSTNAME = rawHost;
+    }
+
     const requiresKioskRestart =
       next.BROWSER_PATH !== current.BROWSER_PATH || next.KIOSK_SCALE_FACTOR !== current.KIOSK_SCALE_FACTOR;
 
@@ -323,6 +349,8 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       `CF_TUNNEL_PUBLIC_URL=${formatEnvValue(next.CF_TUNNEL_PUBLIC_URL)}`,
       `CF_REMOTE_TARGET=${formatEnvValue(next.CF_REMOTE_TARGET || 'auto')}`,
       `CF_REMOTE_HOST=${formatEnvValue(next.CF_REMOTE_HOST)}`,
+      `CF_SSH_TUNNEL_TOKEN=${formatEnvValue(next.CF_SSH_TUNNEL_TOKEN)}`,
+      `CF_SSH_HOSTNAME=${formatEnvValue(next.CF_SSH_HOSTNAME)}`,
     ];
 
     if (extraKeys.length > 0) {
@@ -369,6 +397,9 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       cfTunnelPublicUrl: env.CF_TUNNEL_PUBLIC_URL || '',
       cfRemoteTarget: env.CF_REMOTE_TARGET || 'auto',
       cfRemoteHost: env.CF_REMOTE_HOST || '',
+      hasCfSshTunnelToken: Boolean(env.CF_SSH_TUNNEL_TOKEN),
+      cfSshTunnelTokenMasked: maskSecret(env.CF_SSH_TUNNEL_TOKEN),
+      cfSshHostname: env.CF_SSH_HOSTNAME || '',
       envFilePath: resolvedPath,
     };
   }

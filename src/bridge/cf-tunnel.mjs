@@ -10,6 +10,99 @@ const execFileAsync = promisify(nodeExecFile);
 const TRY_CLOUDFLARE_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 const SAFE_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const RESTART_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000];
+const VALID_STANDALONE_SSH_MODES = new Set(['named', 'quick', 'stopped']);
+
+export function isProcessAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists (e.g., owned by SYSTEM) and we lack signal permissions
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Reads data/bridge/remote-ssh-state.json written by the standalone
+ * PhotoBooth-RemoteSSH watchdog (scripts/remote-ssh-tunnel.ps1) and verifies PID liveness.
+ */
+export function readStandaloneRemoteSshState(
+  stateFilePath,
+  { existsSync = fs.existsSync, readFileSync = fs.readFileSync, isPidAliveImpl = isProcessAlive } = {},
+) {
+  const empty = {
+    exists: false,
+    alive: false,
+    running: false,
+    mode: 'stopped',
+    remoteUrl: null,
+    hostname: null,
+    remoteProtocol: 'ssh',
+    sshdStatus: null,
+    error: null,
+    updatedAt: null,
+    watchdogPid: null,
+    cloudflaredPid: null,
+  };
+  if (!stateFilePath) return empty;
+  try {
+    if (!existsSync(stateFilePath)) return empty;
+    const raw = String(readFileSync(stateFilePath, 'utf8') || '').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return empty;
+
+    const watchdogPid =
+      Number.isInteger(Number(parsed.watchdogPid)) && Number(parsed.watchdogPid) > 0
+        ? Number(parsed.watchdogPid)
+        : null;
+    const cloudflaredPid =
+      Number.isInteger(Number(parsed.cloudflaredPid)) && Number(parsed.cloudflaredPid) > 0
+        ? Number(parsed.cloudflaredPid)
+        : null;
+
+    const watchdogAlive = watchdogPid ? Boolean(isPidAliveImpl(watchdogPid)) : false;
+    const cfAlive = cloudflaredPid ? Boolean(isPidAliveImpl(cloudflaredPid)) : false;
+    const alive = watchdogAlive || cfAlive;
+
+    // Require strict https:// URL (never accept http://, javascript:, etc.)
+    let remoteUrl = null;
+    if (typeof parsed.remoteUrl === 'string' && /^https:\/\//i.test(parsed.remoteUrl.trim())) {
+      remoteUrl = normalizeHttpsUrl(parsed.remoteUrl);
+    }
+    const hostname =
+      normalizeRemoteHost(parsed.hostname) || (remoteUrl ? normalizeRemoteHost(remoteUrl) : null);
+    if (!remoteUrl && hostname) {
+      remoteUrl = `https://${hostname}`;
+    }
+
+    const mode = VALID_STANDALONE_SSH_MODES.has(String(parsed.mode || ''))
+      ? String(parsed.mode)
+      : alive
+        ? 'quick'
+        : 'stopped';
+    const running = Boolean(alive && parsed.running !== false && (cfAlive || Boolean(remoteUrl)));
+
+    return {
+      exists: true,
+      alive,
+      running,
+      mode: alive ? mode : 'stopped',
+      remoteUrl: alive ? remoteUrl : null,
+      hostname: alive ? hostname : null,
+      remoteProtocol: 'ssh',
+      sshdStatus: typeof parsed.sshdStatus === 'string' ? parsed.sshdStatus.trim().slice(0, 32) : null,
+      error:
+        typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error.trim().slice(0, 200) : null,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt.slice(0, 40) : null,
+      watchdogPid,
+      cloudflaredPid,
+    };
+  } catch {
+    return empty;
+  }
+}
 
 export function extractTryCloudflareUrl(text) {
   const m = TRY_CLOUDFLARE_RE.exec(String(text || ''));
@@ -271,18 +364,29 @@ export function createCfTunnelManager({
   configuredPublicUrl = '',
   configuredRemoteTarget = 'auto',
   configuredRemoteHost = '',
+  dataDir = null,
+  remoteSshStatePath = null,
+  bridgePidsPath = null,
   platform = process.platform,
   env = process.env,
   spawnImpl = nodeSpawn,
   execFileImpl = execFileAsync,
   existsSync = fs.existsSync,
   readFileSync = fs.readFileSync,
+  writeFileSync = fs.writeFileSync,
+  mkdirSync = fs.mkdirSync,
+  rmSync = fs.rmSync,
+  isPidAliveImpl = isProcessAlive,
   homedir = os.homedir,
   findBinaryImpl = null,
   detectServiceImpl = null,
   probePortImpl = probeLocalTcpPort,
   onStateChange = () => {},
 } = {}) {
+  const resolvedRemoteSshStatePath =
+    remoteSshStatePath || (dataDir ? path.join(dataDir, 'remote-ssh-state.json') : null);
+  const resolvedBridgePidsPath =
+    bridgePidsPath || (dataDir ? path.join(dataDir, 'bridge-tunnel-pids.json') : null);
   let state = {
     installed: false,
     running: false,
@@ -366,6 +470,45 @@ export function createCfTunnelManager({
     }
   }
 
+  function syncBridgeTunnelPids() {
+    if (!resolvedBridgePidsPath) return;
+    const pids = [webChild?.pid, remoteChild?.pid, namedChild?.pid].filter(
+      (p) => Number.isInteger(p) && p > 0,
+    );
+    try {
+      if (pids.length === 0) {
+        rmSync(resolvedBridgePidsPath, { force: true });
+        return;
+      }
+      mkdirSync(path.dirname(resolvedBridgePidsPath), { recursive: true });
+      writeFileSync(
+        resolvedBridgePidsPath,
+        `${JSON.stringify(
+          {
+            bridgePid: process.pid,
+            pids,
+            updatedAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+    } catch {
+      // non-fatal best-effort PID tracking for Invoke-StopAll
+    }
+  }
+
+  function readLiveStandaloneSsh() {
+    if (!resolvedRemoteSshStatePath) return null;
+    const st = readStandaloneRemoteSshState(resolvedRemoteSshStatePath, {
+      existsSync,
+      readFileSync,
+      isPidAliveImpl,
+    });
+    return st.alive ? st : null;
+  }
+
   function spawnNamedTunnel(binary, cleanToken, fallbackWebUrl, fallbackRemoteHost, fallbackRemoteProto) {
     if (stopped) return;
     killChild(namedChild);
@@ -376,6 +519,7 @@ export function createCfTunnelManager({
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       namedChild = child;
+      syncBridgeTunnelPids();
       let sawConnected = false;
 
       const onOutput = (chunk) => {
@@ -463,6 +607,7 @@ export function createCfTunnelManager({
         },
       );
       webChild = child;
+      syncBridgeTunnelPids();
 
       const onOutput = (chunk) => {
         const foundUrl = extractTryCloudflareUrl(chunk.toString('utf8'));
@@ -519,6 +664,7 @@ export function createCfTunnelManager({
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       remoteChild = child;
+      syncBridgeTunnelPids();
 
       const onOutput = (chunk) => {
         const foundUrl = extractTryCloudflareUrl(chunk.toString('utf8'));
@@ -666,7 +812,17 @@ export function createCfTunnelManager({
     spawnQuickWebTunnel(binary);
 
     const parsedRemote = parseRemoteTarget(configuredRemoteTarget);
-    if (parsedRemote.mode === 'explicit' && parsedRemote.url) {
+    const standaloneSsh = readLiveStandaloneSsh();
+    if (standaloneSsh) {
+      // Independent PhotoBooth-RemoteSSH watchdog is already managing SSH (:22).
+      // Do NOT spawn a duplicate SSH cloudflared child inside Bridge.
+      updateState({
+        installed: true,
+        running: state.running || standaloneSsh.running,
+        remoteUrl: standaloneSsh.remoteUrl,
+        remoteProtocol: 'ssh',
+      });
+    } else if (parsedRemote.mode === 'explicit' && parsedRemote.url) {
       spawnQuickRemoteTunnel(binary, parsedRemote.url, parsedRemote.protocol);
     } else if (parsedRemote.mode === 'auto') {
       const sshOpen = await probePortImpl(22, 280);
@@ -693,6 +849,7 @@ export function createCfTunnelManager({
     webChild = null;
     remoteChild = null;
     namedChild = null;
+    syncBridgeTunnelPids();
   }
 
   async function restart() {
@@ -720,6 +877,24 @@ export function createCfTunnelManager({
   }
 
   function getPublicStatus() {
+    const standalone = readLiveStandaloneSsh();
+    if (standalone) {
+      return {
+        installed: true,
+        running: state.running || standalone.running,
+        mode: state.mode === 'not_installed' ? standalone.mode : state.mode,
+        publicUrl: state.publicUrl,
+        remoteUrl: standalone.remoteUrl || state.remoteUrl,
+        remoteProtocol: 'ssh',
+        remoteStandalone: true,
+        remoteMode: standalone.mode,
+        remoteUpdatedAt: standalone.updatedAt,
+        serviceStatus: state.serviceStatus,
+        error: state.error,
+        binaryFound: Boolean(resolvedBinary || standalone.alive),
+        updatedAt: state.updatedAt,
+      };
+    }
     return {
       installed: state.installed,
       running: state.running,
@@ -727,6 +902,7 @@ export function createCfTunnelManager({
       publicUrl: state.publicUrl,
       remoteUrl: state.remoteUrl,
       remoteProtocol: state.remoteProtocol,
+      remoteStandalone: false,
       serviceStatus: state.serviceStatus,
       error: state.error,
       binaryFound: Boolean(resolvedBinary),

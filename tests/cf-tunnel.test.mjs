@@ -9,13 +9,15 @@ import {
   extractTryCloudflareUrl,
   parseCloudflaredIngressYaml,
   parseRemoteTarget,
+  readStandaloneRemoteSshState,
 } from '../src/bridge/cf-tunnel.mjs';
 import { openDatabase } from '../src/server/db.mjs';
 import { createMediaStore } from '../src/server/storage.mjs';
 import { createApp } from '../src/server/app.mjs';
 
-function createFakeChild() {
+function createFakeChild(pid = 4242) {
   const child = new EventEmitter();
+  child.pid = pid;
   child.stdout = new EventEmitter();
   child.stderr = new EventEmitter();
   child.killed = false;
@@ -231,4 +233,291 @@ test('Central heartbeat sanitizes cloudflareTunnel URLs (HTTPS-only) and exposes
   assert.equal(b2.hardwareStatus.cloudflareTunnel.publicUrl, null);
   assert.equal(b2.hardwareStatus.cloudflareTunnel.remoteUrl, null);
   assert.equal(b2.hardwareStatus.cloudflareTunnel.remoteProtocol, null);
+});
+
+test('Standalone 24/7 Remote SSH watchdog state handoff avoids duplicate SSH tunnels and tracks Bridge-only PIDs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-standalone-ssh-'));
+  const statePath = path.join(tmpDir, 'remote-ssh-state.json');
+  const bridgePidsPath = path.join(tmpDir, 'bridge-tunnel-pids.json');
+
+  try {
+    // 1. Live standalone watchdog state is parsed & validated
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        watchdogPid: 9101,
+        cloudflaredPid: 9102,
+        mode: 'quick',
+        remoteUrl: 'https://ssh-booth-24x7.trycloudflare.com',
+        hostname: 'ssh-booth-24x7.trycloudflare.com',
+        remoteProtocol: 'ssh',
+        running: true,
+        sshdStatus: 'Running',
+        updatedAt: '2026-12-08T01:00:00.000Z',
+      }),
+      'utf8',
+    );
+    const liveState = readStandaloneRemoteSshState(statePath, {
+      isPidAliveImpl: (pid) => pid === 9101 || pid === 9102,
+    });
+    assert.equal(liveState.alive, true);
+    assert.equal(liveState.running, true);
+    assert.equal(liveState.mode, 'quick');
+    assert.equal(liveState.remoteUrl, 'https://ssh-booth-24x7.trycloudflare.com');
+    assert.equal(liveState.watchdogPid, 9101);
+    assert.equal(liveState.cloudflaredPid, 9102);
+
+    // 2. Dead PID -> treated as not alive (remoteUrl nulled)
+    const deadState = readStandaloneRemoteSshState(statePath, {
+      isPidAliveImpl: () => false,
+    });
+    assert.equal(deadState.alive, false);
+    assert.equal(deadState.remoteUrl, null);
+
+    // 3. Non-HTTPS / XSS remoteUrl is stripped safely (falls back to hostname if safe, or null if malicious)
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        watchdogPid: 9101,
+        mode: 'quick',
+        remoteUrl: 'javascript:alert(1)',
+        hostname: 'bad host/xss',
+        running: true,
+      }),
+      'utf8',
+    );
+    const badState = readStandaloneRemoteSshState(statePath, {
+      isPidAliveImpl: (pid) => pid === 9101,
+    });
+    assert.equal(badState.alive, true);
+    assert.equal(badState.remoteUrl, null);
+
+    // Restore valid standalone SSH state before starting Bridge cfTunnel manager
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        watchdogPid: 9101,
+        cloudflaredPid: 9102,
+        mode: 'quick',
+        remoteUrl: 'https://ssh-booth-24x7.trycloudflare.com',
+        hostname: 'ssh-booth-24x7.trycloudflare.com',
+        remoteProtocol: 'ssh',
+        running: true,
+        sshdStatus: 'Running',
+        updatedAt: '2026-12-08T01:05:00.000Z',
+      }),
+      'utf8',
+    );
+
+    const spawned = [];
+    const children = [];
+    const mgr = createCfTunnelManager({
+      localPort: 8181,
+      dataDir: tmpDir,
+      platform: 'win32',
+      configuredRemoteTarget: 'auto',
+      isPidAliveImpl: (pid) => pid === 9101 || pid === 9102,
+      findBinaryImpl: async () => 'C:\\Program Files\\cloudflared\\cloudflared.exe',
+      detectServiceImpl: async () => ({ exists: false, status: null }),
+      probePortImpl: async () => true,
+      spawnImpl: (bin, args) => {
+        spawned.push({ bin, args });
+        const ch = createFakeChild(7700 + spawned.length);
+        children.push(ch);
+        return ch;
+      },
+    });
+
+    await mgr.start();
+    // MUST spawn ONLY 1 cloudflared (Web Kiosk :8181), NEVER a duplicate SSH tunnel!
+    assert.equal(
+      spawned.length,
+      1,
+      'must NOT spawn duplicate SSH cloudflared when standalone watchdog is alive',
+    );
+    assert.deepEqual(spawned[0].args, ['tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:8181']);
+
+    // Bridge-owned tunnel PID is recorded (and never includes standalone SSH PIDs 9101/9102)
+    assert.ok(fs.existsSync(bridgePidsPath), 'must write bridge-tunnel-pids.json');
+    const rec = JSON.parse(fs.readFileSync(bridgePidsPath, 'utf8'));
+    assert.deepEqual(rec.pids, [7701]);
+
+    // Status merges live standalone SSH URL + picks up rotated Quick Tunnel URL dynamically
+    children[0].stderr.emit('data', Buffer.from('INF |  https://kiosk-8181-only.trycloudflare.com  |\n'));
+    const st1 = mgr.getPublicStatus();
+    assert.equal(st1.publicUrl, 'https://kiosk-8181-only.trycloudflare.com');
+    assert.equal(st1.remoteUrl, 'https://ssh-booth-24x7.trycloudflare.com');
+    assert.equal(st1.remoteProtocol, 'ssh');
+    assert.equal(st1.remoteStandalone, true);
+    assert.equal(st1.remoteMode, 'quick');
+
+    // Simulate standalone watchdog rotating Quick Tunnel URL while Bridge stays up
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        watchdogPid: 9101,
+        cloudflaredPid: 9102,
+        mode: 'quick',
+        remoteUrl: 'https://ssh-rotated-99.trycloudflare.com',
+        hostname: 'ssh-rotated-99.trycloudflare.com',
+        remoteProtocol: 'ssh',
+        running: true,
+        updatedAt: '2026-12-08T01:10:00.000Z',
+      }),
+      'utf8',
+    );
+    const st2 = mgr.getPublicStatus();
+    assert.equal(st2.remoteUrl, 'https://ssh-rotated-99.trycloudflare.com');
+
+    // Stopping Bridge kills ONLY Bridge's web tunnel and clears bridge-tunnel-pids.json
+    mgr.stop();
+    assert.equal(children[0].killed, true);
+    assert.equal(fs.existsSync(bridgePidsPath), false, 'bridge-tunnel-pids.json must be cleared on stop');
+    assert.ok(fs.existsSync(statePath), 'standalone remote-ssh-state.json must remain untouched');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/booths/:boothId/remote-access updates live SSH status without touching last_seen_at and survives Bridge heartbeats', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-remote-ssh-api-'));
+  const adminToken = 'remote-ssh-api-test-admin-secret-token-32chars';
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(path.join(tmpDir, 'media'));
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://photobooth.example.com',
+      webhookSecret: 'whsec_remote_ssh_test',
+      adminToken,
+      enableRateLimit: false,
+      secureCookie: false,
+      releasesDir: path.join(tmpDir, 'releases'),
+      backupsDir: path.join(tmpDir, 'backups'),
+    },
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((r) => server.once('listening', r));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  t.after(async () => {
+    app.closeRateLimiters();
+    await new Promise((r) => server.close(r));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const adminHeaders = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+  const boothA = await (
+    await fetch(`${baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-ssh-a', name: 'Booth A' }),
+    })
+  ).json();
+  const boothB = await (
+    await fetch(`${baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-ssh-b', name: 'Booth B' }),
+    })
+  ).json();
+
+  // 1. Auth & cross-booth isolation guards (401)
+  const unauth = await fetch(`${baseUrl}/api/booths/booth-ssh-a/remote-access`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ running: true, mode: 'quick', hostname: 'evil.trycloudflare.com' }),
+  });
+  assert.equal(unauth.status, 401);
+
+  const wrongBooth = await fetch(`${baseUrl}/api/booths/booth-ssh-a/remote-access`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothB.deviceToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ running: true, mode: 'quick', hostname: 'cross.trycloudflare.com' }),
+  });
+  assert.equal(wrongBooth.status, 401);
+
+  // 2. Valid standalone SSH report while Bridge has NEVER sent a heartbeat (booth is Offline)
+  const r1 = await fetch(`${baseUrl}/api/booths/booth-ssh-a/remote-access`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothA.deviceToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      running: true,
+      mode: 'quick',
+      remoteUrl: 'https://offline-booth-ssh.trycloudflare.com',
+      hostname: 'offline-booth-ssh.trycloudflare.com',
+      sshdStatus: 'Running',
+    }),
+  });
+  assert.equal(r1.status, 200);
+  const r1Body = await r1.json();
+  assert.equal(r1Body.ok, true);
+  assert.equal(r1Body.cloudflareTunnel.remoteUrl, 'https://offline-booth-ssh.trycloudflare.com');
+  assert.equal(r1Body.cloudflareTunnel.remoteStandalone, true);
+
+  // Verify booths.last_seen_at is STILL null (booth remains Offline on Admin Dashboard!)
+  const rawRow = db.prepare(`SELECT last_seen_at FROM booths WHERE id = ?`).get('booth-ssh-a');
+  assert.equal(rawRow.last_seen_at, null, '/remote-access must NEVER touch booths.last_seen_at');
+
+  const adminBooths1 = await (await fetch(`${baseUrl}/api/admin/booths`, { headers: adminHeaders })).json();
+  const a1 = adminBooths1.find((x) => x.id === 'booth-ssh-a');
+  assert.equal(a1.last_seen_at, null);
+  assert.equal(a1.hardwareStatus.cloudflareTunnel.remoteUrl, 'https://offline-booth-ssh.trycloudflare.com');
+  assert.equal(a1.hardwareStatus.cloudflareTunnel.remoteStandalone, true);
+  assert.equal(a1.hardwareStatus.cloudflareTunnel.remoteMode, 'quick');
+  assert.equal(a1.hardwareStatus.cloudflareTunnel.remoteSshdStatus, 'Running');
+
+  // 3. Subsequent Bridge heartbeat WITHOUT remoteUrl MUST preserve standalone SSH tunnel info
+  const hb = await fetch(`${baseUrl}/api/booths/booth-ssh-a/heartbeat`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothA.deviceToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      cameraReady: true,
+      printerReady: true,
+      bridgeVersion: '1.2.14',
+      cloudflareTunnel: {
+        installed: true,
+        running: true,
+        mode: 'quick',
+        publicUrl: 'https://kiosk-web-a.trycloudflare.com',
+        remoteUrl: null,
+        remoteProtocol: null,
+      },
+    }),
+  });
+  assert.equal(hb.status, 200);
+
+  const adminBooths2 = await (await fetch(`${baseUrl}/api/admin/booths`, { headers: adminHeaders })).json();
+  const a2 = adminBooths2.find((x) => x.id === 'booth-ssh-a');
+  assert.ok(a2.last_seen_at, 'heartbeat should update last_seen_at');
+  assert.equal(a2.hardwareStatus.cloudflareTunnel.publicUrl, 'https://kiosk-web-a.trycloudflare.com');
+  assert.equal(
+    a2.hardwareStatus.cloudflareTunnel.remoteUrl,
+    'https://offline-booth-ssh.trycloudflare.com',
+    'Bridge heartbeat without remoteUrl must preserve active standalone SSH hostname',
+  );
+  assert.equal(a2.hardwareStatus.cloudflareTunnel.remoteStandalone, true);
+
+  // 4. Mode A Named Tunnel with hostname-only + XSS rejection check
+  const r2 = await fetch(`${baseUrl}/api/booths/booth-ssh-a/remote-access`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothA.deviceToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      running: true,
+      mode: 'named',
+      remoteUrl: 'javascript:alert(1)',
+      hostname: 'ssh-booth01.betweensunandmoon.coffee',
+      sshdStatus: 'Running',
+    }),
+  });
+  assert.equal(r2.status, 200);
+  const r2Body = await r2.json();
+  assert.equal(r2Body.cloudflareTunnel.remoteUrl, 'https://ssh-booth01.betweensunandmoon.coffee');
+  assert.equal(r2Body.cloudflareTunnel.remoteMode, 'named');
 });
