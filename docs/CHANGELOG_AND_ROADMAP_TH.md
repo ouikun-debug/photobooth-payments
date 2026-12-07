@@ -16,16 +16,36 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.10`** | 3-Layer OTA Idle Defense + Customer OTA Updating Modal (`0–100%` + ETA) + `windows-bootstrap.ps1` same-version ACK & `-NonInteractive` stdout/log capture |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.11`** | แก้ปัญหา Windows OTA early exit-0, หยุด Force-Update 8s spam loop, แยก `exit 2` สำหรับตู้กำลังใช้งาน, กัน `$sameVersion` ack ทับ `failed`, และส่ง `PHOTOBOOTH_NODE_EXE` + `ENV_AGENT_PATH` |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **44 / 44 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (44 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **45 / 45 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (45 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.10` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.11` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum, UTF-8 BOM และ Runbook ใน `docs/DEPLOYMENT_AND_OPERATIONS_TH.md` |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-07 — `v1.2.11` แก้ Windows OTA Exit-0 Loop, หยุด Force-Update ยิงซ้ำทุก 8 วิ, แยก `exit 2` ตู้ไม่ว่าง & รักษา Node 22 PATH (Deployed on VPS + Windows OTA Published)
+**หัวข้อ:** ปิดปัญหาตู้ Windows (`between-sunandmoon` บน `v1.2.8`) ที่ `powershell.exe` จบด้วย `code 0` ใน ~129ms โดย log ว่างและ Force Update ยิงซ้ำทุก 8 วินาทีไม่หยุด
+- **Harden `src/bridge/ota-runner.mjs`**:
+  - ส่ง `-InputFormat None` ก่อน `-File` เพื่อให้ Windows PowerShell 5.1 ทำงานสะอาดภายใต้ `detached: true` + `stdio: ['ignore', logFd, logFd]`
+  - ส่ง `PHOTOBOOTH_NODE_EXE: process.execPath`, `ENV_AGENT_PATH: envFilePath`, และ `PHOTOBOOTH_NON_INTERACTIVE: '1'` ให้ PowerShell ทุกครั้ง
+  - เพิ่ม `OTA_DEFERRED_EXIT_CODE = 2` แยกกรณี updater เลื่อนการอัปเดต (ตู้มีลูกค้าถ่ายอยู่) ออกเป็น `{ nonFatal: true, deferred: true }`
+- **แก้ 8-Second Emergency Loop & Exit Outcome Classification (`src/bridge/ota-eligibility.mjs`, `src/bridge/index.mjs`)**:
+  - เพิ่ม `resolveEmergencyBackoffReset()` ให้ `emergencyUpdate` รีเซ็ต backoff **เพียงครั้งเดียว** ต่อ 1 `targetReleaseId` (เลิกส่ง `manual: emergencyUpdate` ทุก 8 วินาที) เพื่อให้ exponential backoff (`2m → 5m → 15m → 30m → 60m`) ทำงานจริงเมื่อเกิดข้อผิดพลาด
+  - เพิ่ม `classifyOtaExitOutcome()`:
+    - `exit 2` (`deferred`) → ไม่ทับสถานะ `'queued'` บน Admin ด้วยสีแดง `'failed'`
+    - `exit 0` หลัง `$sameVersion` ACK / `POST /api/local/ota/progress` (`completed` → `succeeded` พร้อมเคลียร์ `pendingUpdate = false`) → ถือเป็น `already_completed`, รีเซ็ต backoff และไม่ยิง `'failed'` ทับ
+    - `exit 0` โดย `pendingUpdate` ยังเป็น `true` (early exit ผิดปกติ) → รายงาน `status: 'failed'` พร้อม `logTail` ขึ้น Admin ทันที (ไม่ค้าง `10%`)
+- **Harden `scripts/windows-bootstrap.ps1` (คง UTF-8 BOM `0xEF 0xBB 0xBF`)**:
+  - `Write-BootstrapLine` เรียก `[Console]::Out.Flush()` / `[Console]::Error.Flush()` ทุกบรรทัด และเปิด `$NonInteractive = $true` อัตโนมัติเมื่อ `$env:PHOTOBOOTH_NON_INTERACTIVE -eq "1"`
+  - `Refresh-ProcessPath` เก็บ `$env:Path` เดิมและวางโฟลเดอร์ `PHOTOBOOTH_NODE_EXE` ไว้หน้าสุด + `Get-NodeStatus` ตรวจ `PHOTOBOOTH_NODE_EXE` ก่อน + เพิ่ม `Resolve-NodeExe` ใช้ใน `Test-BridgeStartupHealth` และ `Invoke-StartKiosk` (ทั้งตอนเริ่มและ watchdog restart)
+  - `Invoke-Update` พิมพ์ startup banner ที่บรรทัดแรก, fallback อ่าน `CENTRAL_API_URL`/`BOOTH_ID`/`BOOTH_TOKEN`/`LOCAL_PORT` จาก env, ส่ง `status = "queued"` + **`exit 2`** เมื่อติด `activeOrderId`, และส่ง `status = "failed"` + **`exit 1`** ทุกเคสที่ล้มเหลวในโหมด `-NonInteractive` (ไม่ `return` exit 0 แบบเงียบๆ อีกต่อไป)
+- **Runbook & Automated Tests**:
+  - บันทึกคู่มือวินิจฉัยและวิธีแก้ถาวรไว้ใน `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`
+  - เพิ่มชุดทดสอบใน `tests/pricing-and-bridge.test.mjs` รวม **45 / 45 ผ่านทั้งหมด**
 
 ### 2026-12-07 — `v1.2.10` 3-Layer Defense แก้บั๊ก OTA ค้างรอตู้ว่างไม่สิ้นสุด + Customer OTA Updating Modal (`0–100%` + ETA) + PS1 Log/ACK Fix (Deployed on VPS + Windows OTA Published)
 **หัวข้อ:** ป้องกันตู้ค้างที่หน้าถ่ายรูป/ถ่ายซ่อม/แต่งรูป/แท็บค้างแล้วบล็อกการอัปเดต OTA ถาวร ด้วยระบบป้องกัน 3 ชั้น (Kiosk Global Inactivity Auto-Reset + Bridge Stale-Activity Fallback + Admin Force Update)

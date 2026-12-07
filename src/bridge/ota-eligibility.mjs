@@ -190,3 +190,87 @@ export function evaluateOtaEligibility({
     remainingStaleMs: remainingMs,
   };
 }
+
+/**
+ * Determine whether an emergency/force OTA push should bypass existing retry backoff.
+ * Resets backoff ONLY ONCE per (emergencyUpdate + targetReleaseId) so a failing updater
+ * never enters an infinite 8-second heartbeat retry loop.
+ */
+export function resolveEmergencyBackoffReset({
+  pendingUpdate = false,
+  emergencyUpdate = false,
+  targetReleaseId = null,
+  lastEmergencyResetKey = '',
+} = {}) {
+  if (!pendingUpdate || !emergencyUpdate) {
+    return {
+      bypassBackoff: false,
+      nextEmergencyResetKey: '',
+    };
+  }
+  const currentKey = String(targetReleaseId || 'latest');
+  if (lastEmergencyResetKey !== currentKey) {
+    return {
+      bypassBackoff: true,
+      nextEmergencyResetKey: currentKey,
+    };
+  }
+  return {
+    bypassBackoff: false,
+    nextEmergencyResetKey: currentKey,
+  };
+}
+
+/**
+ * Classify how Bridge should respond when the Windows PowerShell OTA updater exits
+ * while Bridge is still running.
+ * - deferred (exit code 2): booth busy (e.g. active guest session) -> keep 'queued' on Central, never report red 'failed'.
+ * - already_completed (exit code 0 after same-version ack / 'completed' progress or pendingUpdate cleared) -> do not report failure.
+ * - unexpected_exit_zero (exit code 0 while pendingUpdate still true) -> report 'failed' with logTail so Admin never sticks at 10%.
+ * - failed (non-zero exit or spawn error) -> report 'failed' with logTail.
+ */
+export function classifyOtaExitOutcome({
+  exitCode = null,
+  nonFatal = false,
+  deferred = false,
+  pendingUpdate = false,
+  localOtaStatus = 'idle',
+} = {}) {
+  if (deferred || exitCode === 2) {
+    return {
+      kind: 'deferred',
+      reportFailedToCentral: false,
+      resetBackoff: false,
+      nextLocalProgressStatus: 'idle',
+      severity: 'info',
+    };
+  }
+
+  if (exitCode === 0 && (localOtaStatus === 'succeeded' || !pendingUpdate)) {
+    return {
+      kind: 'already_completed',
+      reportFailedToCentral: false,
+      resetBackoff: true,
+      nextLocalProgressStatus: 'succeeded',
+      severity: 'info',
+    };
+  }
+
+  if (exitCode === 0 && nonFatal) {
+    return {
+      kind: 'unexpected_exit_zero',
+      reportFailedToCentral: true,
+      resetBackoff: false,
+      nextLocalProgressStatus: 'failed',
+      severity: 'warn',
+    };
+  }
+
+  return {
+    kind: 'failed',
+    reportFailedToCentral: true,
+    resetBackoff: false,
+    nextLocalProgressStatus: 'failed',
+    severity: 'error',
+  };
+}

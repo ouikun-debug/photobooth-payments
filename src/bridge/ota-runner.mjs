@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
 
+export const OTA_DEFERRED_EXIT_CODE = 2;
+
 const DEFAULT_BACKOFF_SCHEDULE_MS = [
   2 * 60 * 1000,
   5 * 60 * 1000,
@@ -59,6 +61,8 @@ export function computeBackoffMs(consecutiveFailures, schedule = DEFAULT_BACKOFF
  */
 export function createWindowsOtaRunner({
   repoRoot,
+  envFilePath = '',
+  nodeExecPath = process.execPath,
   platform = process.platform,
   spawnImpl = nodeSpawn,
   existsSync = fs.existsSync,
@@ -112,6 +116,8 @@ export function createWindowsOtaRunner({
         consecutiveFailures,
         nextRetryAt: new Date(nextRetryAt).toISOString(),
         logPath,
+        nonFatal: false,
+        deferred: false,
       });
     } catch {
       // never throw from failure callback
@@ -163,6 +169,8 @@ export function createWindowsOtaRunner({
     const psExe = resolveWindowsPowerShell({ env, existsSync });
     const args = [
       '-NoProfile',
+      '-InputFormat',
+      'None',
       '-ExecutionPolicy',
       'Bypass',
       '-File',
@@ -171,6 +179,12 @@ export function createWindowsOtaRunner({
       'Update',
       '-NonInteractive',
     ];
+    const childEnv = {
+      ...env,
+      ...(nodeExecPath ? { PHOTOBOOTH_NODE_EXE: nodeExecPath } : {}),
+      ...(envFilePath ? { ENV_AGENT_PATH: envFilePath } : {}),
+      PHOTOBOOTH_NON_INTERACTIVE: '1',
+    };
 
     inFlight = true;
     lastAttemptAt = new Date(currentTime).toISOString();
@@ -179,6 +193,7 @@ export function createWindowsOtaRunner({
     try {
       child = spawnImpl(psExe, args, {
         cwd: repoRoot,
+        env: childEnv,
         detached: true,
         windowsHide: true,
         stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
@@ -223,15 +238,39 @@ export function createWindowsOtaRunner({
       // Note: On a successful OTA update, Invoke-StopAll kills this Node bridge process
       // before the PowerShell updater finishes. If we are still alive when PowerShell exits,
       // the updater exited without replacing this Bridge runtime.
-      if (code !== 0) {
+      if (code === OTA_DEFERRED_EXIT_CODE) {
+        // Exit code 2 = updater intentionally deferred (e.g. active guest photo session).
+        // Apply backoff cleanly without reporting a red 'failed' error to Central.
+        clearInFlightTimer();
+        inFlight = false;
+        consecutiveFailures += 1;
+        nextRetryAt = now() + computeBackoffMs(consecutiveFailures, backoffScheduleMs);
+        const logTail = readLogTail(logPath, 400);
+        lastError = `Updater deferred (code ${OTA_DEFERRED_EXIT_CODE})${logTail ? `: ${logTail.slice(-180)}` : ''}`;
+        try {
+          onFailure({
+            targetReleaseId,
+            exitCode: code,
+            signal,
+            error: lastError,
+            logTail,
+            consecutiveFailures,
+            nextRetryAt: new Date(nextRetryAt).toISOString(),
+            logPath,
+            nonFatal: true,
+            deferred: true,
+          });
+        } catch {
+          // ignore
+        }
+      } else if (code !== 0) {
         recordFailure({
           targetReleaseId,
           exitCode: code,
           signal,
         });
       } else {
-        // Exited cleanly (e.g. already up-to-date or refused because of active session) — still apply backoff
-        // so we don't spin every 25s if central still reports pendingUpdate=true.
+        // Exited with code 0 without replacing Bridge (either already up-to-date ack or silent early return).
         clearInFlightTimer();
         inFlight = false;
         consecutiveFailures += 1;
@@ -249,6 +288,7 @@ export function createWindowsOtaRunner({
             nextRetryAt: new Date(nextRetryAt).toISOString(),
             logPath,
             nonFatal: true,
+            deferred: false,
           });
         } catch {
           // ignore

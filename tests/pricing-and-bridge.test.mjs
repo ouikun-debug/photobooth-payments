@@ -15,6 +15,7 @@ import { assertSafeCentralUrl, createCentralClient } from '../src/bridge/central
 import { createDslrAdapter } from '../src/bridge/camera-dslr.mjs';
 import { createEnvStore } from '../src/bridge/env-store.mjs';
 import {
+  OTA_DEFERRED_EXIT_CODE,
   computeBackoffMs,
   createWindowsOtaRunner,
   resolveWindowsPowerShell,
@@ -22,9 +23,11 @@ import {
 import {
   DEFAULT_OTA_ABANDONED_SESSION_MS,
   DEFAULT_OTA_STALE_IDLE_MS,
+  classifyOtaExitOutcome,
   estimateOtaEtaSeconds,
   evaluateOtaEligibility,
   parseDurationMs,
+  resolveEmergencyBackoffReset,
 } from '../src/bridge/ota-eligibility.mjs';
 import { openDatabase } from '../src/server/db.mjs';
 import { createMediaStore } from '../src/server/storage.mjs';
@@ -611,6 +614,8 @@ test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and 
 
     const winRunner = createWindowsOtaRunner({
       repoRoot: tmpDir,
+      envFilePath: path.join(tmpDir, '.env.agent'),
+      nodeExecPath: 'C:\\custom-node\\v22\\node.exe',
       platform: 'win32',
       now: () => fakeNow,
       backoffScheduleMs: [60_000, 180_000],
@@ -630,12 +635,19 @@ test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and 
       },
     });
 
-    // First attempt starts cleanly with hidden window & file-backed stdio (not 'ignore')
+    // First attempt starts cleanly with hidden window, -InputFormat None, env handoff & file-backed stdio
     const r1 = winRunner.start({ targetReleaseId: 'rel-1' });
     assert.equal(r1.ok, true);
     assert.equal(spawnedCalls.length, 1);
     assert.equal(spawnedCalls[0].opts.detached, true);
     assert.equal(spawnedCalls[0].opts.windowsHide, true);
+    const inputFmtIdx = spawnedCalls[0].args.indexOf('-InputFormat');
+    const fileIdx = spawnedCalls[0].args.indexOf('-File');
+    assert.ok(inputFmtIdx >= 0 && spawnedCalls[0].args[inputFmtIdx + 1] === 'None');
+    assert.ok(inputFmtIdx < fileIdx, '-InputFormat None must appear before -File');
+    assert.equal(spawnedCalls[0].opts.env.PHOTOBOOTH_NODE_EXE, 'C:\\custom-node\\v22\\node.exe');
+    assert.equal(spawnedCalls[0].opts.env.ENV_AGENT_PATH, path.join(tmpDir, '.env.agent'));
+    assert.equal(spawnedCalls[0].opts.env.PHOTOBOOTH_NON_INTERACTIVE, '1');
     assert.ok(Array.isArray(spawnedCalls[0].opts.stdio), 'stdio must redirect to ota-updater.log fd');
     assert.equal(spawnedCalls[0].opts.stdio[0], 'ignore');
     assert.equal(typeof spawnedCalls[0].opts.stdio[1], 'number');
@@ -670,14 +682,21 @@ test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and 
     assert.equal(rNewTarget.ok, true);
     assert.equal(spawnedCalls.length, 3);
 
-    // After backoff expires, retry is allowed again
+    // After backoff expires, retry is allowed again; exit code 2 marks deferred (busy booth, nonFatal)
     children[2].emit('exit', 0, null);
     assert.equal(failures.length, 3);
     assert.equal(failures[2].nonFatal, true);
+    assert.equal(failures[2].deferred, false);
     assert.equal(winRunner.start({ targetReleaseId: 'rel-2' }).error, 'ota_retry_backoff');
     fakeNow += 61_000;
     const rAfterBackoff = winRunner.start({ targetReleaseId: 'rel-2' });
     assert.equal(rAfterBackoff.ok, true);
+    children[3].emit('exit', OTA_DEFERRED_EXIT_CODE, null);
+    assert.equal(failures.length, 4);
+    assert.equal(failures[3].exitCode, 2);
+    assert.equal(failures[3].nonFatal, true);
+    assert.equal(failures[3].deferred, true);
+    assert.equal(winRunner.start({ targetReleaseId: 'rel-2' }).error, 'ota_retry_backoff');
 
     winRunner.stop();
   } finally {
@@ -955,4 +974,123 @@ test('estimateOtaEtaSeconds and customer-facing OtaUpdatingModal provide live pr
   // Must write directly to stdout/stderr/log file in -NonInteractive mode so ota-updater.log & Admin logTail capture messages
   assert.match(psSrc, /function Write-BootstrapLine[\s\S]*?\[Console\]::Out\.WriteLine/);
   assert.match(psSrc, /\[Console\]::Error\.WriteLine/);
+});
+
+test('v1.2.11 OTA hardening: emergency single-reset prevents 8s loop, exit-2 deferred preserves queued, sameVersion ack avoids failed, and PS preserves Node 22', () => {
+  // 1. Emergency backoff reset fires ONLY ONCE per targetReleaseId (never every 8s heartbeat!)
+  const firstEmergency = resolveEmergencyBackoffReset({
+    pendingUpdate: true,
+    emergencyUpdate: true,
+    targetReleaseId: 'rel-10',
+    lastEmergencyResetKey: '',
+  });
+  assert.equal(firstEmergency.bypassBackoff, true);
+  assert.equal(firstEmergency.nextEmergencyResetKey, 'rel-10');
+
+  const secondHeartbeatSameTarget = resolveEmergencyBackoffReset({
+    pendingUpdate: true,
+    emergencyUpdate: true,
+    targetReleaseId: 'rel-10',
+    lastEmergencyResetKey: firstEmergency.nextEmergencyResetKey,
+  });
+  assert.equal(secondHeartbeatSameTarget.bypassBackoff, false);
+  assert.equal(secondHeartbeatSameTarget.nextEmergencyResetKey, 'rel-10');
+
+  const newEmergencyTarget = resolveEmergencyBackoffReset({
+    pendingUpdate: true,
+    emergencyUpdate: true,
+    targetReleaseId: 'rel-11',
+    lastEmergencyResetKey: secondHeartbeatSameTarget.nextEmergencyResetKey,
+  });
+  assert.equal(newEmergencyTarget.bypassBackoff, true);
+  assert.equal(newEmergencyTarget.nextEmergencyResetKey, 'rel-11');
+
+  const clearedEmergency = resolveEmergencyBackoffReset({
+    pendingUpdate: false,
+    emergencyUpdate: false,
+    targetReleaseId: null,
+    lastEmergencyResetKey: newEmergencyTarget.nextEmergencyResetKey,
+  });
+  assert.equal(clearedEmergency.bypassBackoff, false);
+  assert.equal(clearedEmergency.nextEmergencyResetKey, '');
+
+  // 2. Exit outcome classification covers deferred (exit 2), sameVersion ack (exit 0 + succeeded), unexpected exit 0, and exit 1
+  const deferredOutcome = classifyOtaExitOutcome({
+    exitCode: 2,
+    nonFatal: true,
+    deferred: true,
+    pendingUpdate: true,
+    localOtaStatus: 'downloading',
+  });
+  assert.equal(deferredOutcome.kind, 'deferred');
+  assert.equal(deferredOutcome.reportFailedToCentral, false);
+  assert.equal(deferredOutcome.nextLocalProgressStatus, 'idle');
+
+  const sameVersionAckOutcome = classifyOtaExitOutcome({
+    exitCode: 0,
+    nonFatal: true,
+    deferred: false,
+    pendingUpdate: false,
+    localOtaStatus: 'succeeded',
+  });
+  assert.equal(sameVersionAckOutcome.kind, 'already_completed');
+  assert.equal(sameVersionAckOutcome.reportFailedToCentral, false);
+  assert.equal(sameVersionAckOutcome.resetBackoff, true);
+
+  // Even if pendingUpdate hasn't refreshed yet, localOtaStatus='succeeded' protects against false 'failed'
+  const sameVersionRaceOutcome = classifyOtaExitOutcome({
+    exitCode: 0,
+    nonFatal: true,
+    deferred: false,
+    pendingUpdate: true,
+    localOtaStatus: 'succeeded',
+  });
+  assert.equal(sameVersionRaceOutcome.kind, 'already_completed');
+  assert.equal(sameVersionRaceOutcome.reportFailedToCentral, false);
+
+  const unexpectedZeroOutcome = classifyOtaExitOutcome({
+    exitCode: 0,
+    nonFatal: true,
+    deferred: false,
+    pendingUpdate: true,
+    localOtaStatus: 'downloading',
+  });
+  assert.equal(unexpectedZeroOutcome.kind, 'unexpected_exit_zero');
+  assert.equal(unexpectedZeroOutcome.reportFailedToCentral, true);
+  assert.equal(unexpectedZeroOutcome.nextLocalProgressStatus, 'failed');
+
+  const fatalOutcome = classifyOtaExitOutcome({
+    exitCode: 1,
+    nonFatal: false,
+    deferred: false,
+    pendingUpdate: true,
+    localOtaStatus: 'downloading',
+  });
+  assert.equal(fatalOutcome.kind, 'failed');
+  assert.equal(fatalOutcome.reportFailedToCentral, true);
+
+  // 3. Static invariants on windows-bootstrap.ps1 & bridge/index.mjs
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const psSrc = fs.readFileSync(path.join(repoRoot, 'scripts/windows-bootstrap.ps1'), 'utf8');
+  const bridgeSrc = fs.readFileSync(path.join(repoRoot, 'src/bridge/index.mjs'), 'utf8');
+
+  assert.match(psSrc, /PHOTOBOOTH_NON_INTERACTIVE/);
+  assert.match(psSrc, /\[Console\]::Out\.Flush\(\)/);
+  assert.match(psSrc, /\[Console\]::Error\.Flush\(\)/);
+  assert.match(psSrc, /function Refresh-ProcessPath[\s\S]*?PHOTOBOOTH_NODE_EXE[\s\S]*?\$currentPath/);
+  assert.match(psSrc, /function Get-NodeStatus[\s\S]*?PHOTOBOOTH_NODE_EXE/);
+  assert.match(psSrc, /function Resolve-NodeExe/);
+  assert.match(psSrc, /function Test-BridgeStartupHealth[\s\S]*?Resolve-NodeExe/);
+  assert.match(psSrc, /function Invoke-StartKiosk[\s\S]*?Resolve-NodeExe/);
+  assert.match(psSrc, /OTA Update started \(PS=/);
+  assert.match(psSrc, /if \(\$rd\.activeOrderId\)[\s\S]*?Send-OtaProgress -Status "queued"[\s\S]*?exit 2/);
+  assert.match(psSrc, /if \(-not \(Ensure-Node22\)\)[\s\S]*?Send-OtaProgress -Status "failed"[\s\S]*?exit 1/);
+  assert.match(psSrc, /if \(-not \$hasCentralCreds -and \$NonInteractive\)[\s\S]*?exit 1/);
+  assert.match(psSrc, /Manifest fetch failed[\s\S]*?exit 1/);
+
+  // Bridge must wire resolveEmergencyBackoffReset and classifyOtaExitOutcome (never manual: emergencyUpdate)
+  assert.ok(!bridgeSrc.includes('spawnWindowsOtaUpdater({ manual: emergencyUpdate })'));
+  assert.match(bridgeSrc, /resolveEmergencyBackoffReset\(/);
+  assert.match(bridgeSrc, /classifyOtaExitOutcome\(/);
+  assert.match(bridgeSrc, /if \(status === 'succeeded'\)\s*\{[\s\S]*?pendingUpdate = false;/);
 });

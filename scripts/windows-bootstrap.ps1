@@ -13,6 +13,10 @@ param(
   [switch]$NonInteractive
 )
 
+if ($env:PHOTOBOOTH_NON_INTERACTIVE -eq "1") {
+  $NonInteractive = $true
+}
+
 $ErrorActionPreference = "Stop"
 
 # Force UTF-8 console output and TLS 1.2 for older Windows 10 builds
@@ -51,8 +55,10 @@ function Write-BootstrapLine([string]$Line, [ConsoleColor]$Color = [ConsoleColor
     try {
       if ($IsError) {
         [Console]::Error.WriteLine($formatted)
+        [Console]::Error.Flush()
       } else {
         [Console]::Out.WriteLine($formatted)
+        [Console]::Out.Flush()
       }
       $wroteStd = $true
     } catch {}
@@ -86,9 +92,17 @@ function Write-Err($msg)  { Write-BootstrapLine "  [ERR]  $msg" -Color Red -IsEr
 function Write-Info($msg) { Write-BootstrapLine "  [INFO] $msg" -Color Gray }
 
 function Refresh-ProcessPath {
+  $nodeHintDir = $null
+  if ($env:PHOTOBOOTH_NODE_EXE -and (Test-Path $env:PHOTOBOOTH_NODE_EXE)) {
+    $nodeHintDir = Split-Path $env:PHOTOBOOTH_NODE_EXE -Parent
+  }
+  $currentPath = $env:Path
   $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
   $combined = @()
+  # Always prioritize the running Node.js 22 directory passed from Booth Bridge and preserve inherited PATH
+  if ($nodeHintDir) { $combined += $nodeHintDir }
+  if ($currentPath) { $combined += $currentPath }
   if ($machinePath) { $combined += $machinePath }
   if ($userPath) { $combined += $userPath }
   $extraDirs = @(
@@ -101,7 +115,18 @@ function Refresh-ProcessPath {
   foreach ($d in $extraDirs) {
     if ($d -and (Test-Path $d)) { $combined += $d }
   }
-  $env:Path = ($combined -join ";")
+  $seen = @{}
+  $unique = @()
+  foreach ($chunk in $combined) {
+    foreach ($entry in ($chunk -split ";")) {
+      $trimmed = $entry.Trim()
+      if ($trimmed -and (-not $seen.ContainsKey($trimmed.ToLower()))) {
+        $seen[$trimmed.ToLower()] = $true
+        $unique += $trimmed
+      }
+    }
+  }
+  $env:Path = ($unique -join ";")
 }
 
 function Get-WindowsInfo {
@@ -128,13 +153,20 @@ function Get-WindowsInfo {
 
 function Get-NodeStatus {
   Refresh-ProcessPath
-  $cmd = Get-Command node -ErrorAction SilentlyContinue
-  if (-not $cmd) {
+  $nodePath = $null
+  if ($env:PHOTOBOOTH_NODE_EXE -and (Test-Path $env:PHOTOBOOTH_NODE_EXE)) {
+    $nodePath = $env:PHOTOBOOTH_NODE_EXE
+  } else {
+    $cmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($cmd) { $nodePath = $cmd.Source }
+  }
+  if (-not $nodePath) {
     return [PSCustomObject]@{ Found = $false; Path = $null; Version = $null; Major = 0; Minor = 0; Compatible = $false }
   }
-  $raw = (& $cmd.Source -v 2>$null)
+  $raw = (& $nodePath -v 2>$null)
+  if ($raw -is [array]) { $raw = $raw[0] }
   if (-not $raw) {
-    return [PSCustomObject]@{ Found = $false; Path = $cmd.Source; Version = $null; Major = 0; Minor = 0; Compatible = $false }
+    return [PSCustomObject]@{ Found = $false; Path = $nodePath; Version = $null; Major = 0; Minor = 0; Compatible = $false }
   }
   $vText = $raw.Trim().TrimStart("v")
   $parts = $vText.Split(".")
@@ -143,12 +175,23 @@ function Get-NodeStatus {
   $ok = ($maj -gt 22) -or ($maj -eq 22 -and $min -ge 5)
   return [PSCustomObject]@{
     Found = $true
-    Path = $cmd.Source
+    Path = $nodePath
     Version = "v$vText"
     Major = $maj
     Minor = $min
     Compatible = $ok
   }
+}
+
+function Resolve-NodeExe {
+  $st = Get-NodeStatus
+  if ($st.Found -and $st.Compatible -and $st.Path) {
+    return $st.Path
+  }
+  if ($env:PHOTOBOOTH_NODE_EXE -and (Test-Path $env:PHOTOBOOTH_NODE_EXE)) {
+    return $env:PHOTOBOOTH_NODE_EXE
+  }
+  return "node"
 }
 
 function Ensure-Node22 {
@@ -682,7 +725,8 @@ function Restore-RuntimeBackup($backupDir) {
 }
 
 function Test-BridgeStartupHealth([int]$Port) {
-  $proc = Start-Process -FilePath "node" `
+  $nodeExe = Resolve-NodeExe
+  $proc = Start-Process -FilePath $nodeExe `
     -ArgumentList "--env-file=.env.agent", "src/bridge/index.mjs" `
     -WorkingDirectory $RepoRoot `
     -PassThru `
@@ -708,14 +752,45 @@ function Test-BridgeStartupHealth([int]$Port) {
 
 function Invoke-Update {
   Write-Section "อัปเดตโปรแกรม Photo Booth Studio (Domain OTA + SHA-256 + Auto-Rollback)"
-  if (-not (Ensure-Node22)) { return }
+  Write-Info "OTA Update started (PS=$($PSVersionTable.PSVersion), PID=$PID, NonInteractive=$NonInteractive, RepoRoot=$RepoRoot, EnvFile=$EnvFile, NodeExeHint=$($env:PHOTOBOOTH_NODE_EXE))"
 
   $envMap = Parse-EnvFile $EnvFile
-  $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
-  $centralUrl = if ($envMap["CENTRAL_API_URL"]) { $envMap["CENTRAL_API_URL"].TrimEnd("/") } else { "" }
-  $boothId = $envMap["BOOTH_ID"]
-  $boothToken = $envMap["BOOTH_TOKEN"]
+  $portRaw = if ($envMap["LOCAL_PORT"]) { $envMap["LOCAL_PORT"] } elseif ($env:LOCAL_PORT) { $env:LOCAL_PORT } else { "8181" }
+  $port = [int]$portRaw
+  $centralUrlRaw = if ($envMap["CENTRAL_API_URL"]) { $envMap["CENTRAL_API_URL"] } elseif ($env:CENTRAL_API_URL) { $env:CENTRAL_API_URL } else { "" }
+  $centralUrl = if ($centralUrlRaw) { $centralUrlRaw.TrimEnd("/") } else { "" }
+  $boothId = if ($envMap["BOOTH_ID"]) { $envMap["BOOTH_ID"] } elseif ($env:BOOTH_ID) { $env:BOOTH_ID } else { "" }
+  $boothToken = if ($envMap["BOOTH_TOKEN"]) { $envMap["BOOTH_TOKEN"] } elseif ($env:BOOTH_TOKEN) { $env:BOOTH_TOKEN } else { "" }
   $localInfo = Get-LocalBuildInfo
+
+  $hasCentralCreds = ($centralUrl -and $boothId -and $boothToken -and $boothToken -ne "provisioned-once-from-dashboard")
+  $headers = if ($hasCentralCreds) { @{ Authorization = "Bearer $boothToken" } } else { @{} }
+  $statusUrl = if ($hasCentralCreds) { "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/status" } else { "" }
+  $manifestUrl = if ($hasCentralCreds) { "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/latest" } else { "" }
+
+  function Send-OtaProgress([string]$Status, [string]$ReleaseId = "", [string]$Version = "", [string]$ErrMsg = "", [int]$Progress = -1, [string]$Message = "") {
+    $obj = @{ status = $Status; releaseId = $ReleaseId; version = $Version; error = $ErrMsg }
+    if ($Progress -ge 0) { $obj["progress"] = $Progress }
+    if ($Message) { $obj["message"] = $Message }
+    $payload = $obj | ConvertTo-Json -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+    try {
+      Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/local/ota/progress" -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 2 | Out-Null
+    } catch {}
+    if ($statusUrl) {
+      try {
+        Invoke-RestMethod -Method Post -Uri $statusUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 8 | Out-Null
+      } catch {}
+    }
+  }
+
+  if (-not (Ensure-Node22)) {
+    if ($NonInteractive) {
+      Send-OtaProgress -Status "failed" -Progress 0 -ErrMsg "Node.js v22.5+ not found in PATH or PHOTOBOOTH_NODE_EXE" -Message "ไม่พบ Node.js v22.5+ บนเครื่องตู้ — ยกเลิกการอัปเดต"
+      exit 1
+    }
+    return
+  }
 
   Write-Info "เวอร์ชันปัจจุบัน: v$($localInfo.Version) $(if ($localInfo.Commit) { "($($localInfo.Commit))" }) [โหมด: $($localInfo.Mode)]"
 
@@ -723,30 +798,26 @@ function Invoke-Update {
   try {
     $rd = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/readiness" -TimeoutSec 2
     if ($rd.activeOrderId) {
-      Write-Err "กำลังมีลูกค้าใช้งานเซสชันอยู่ (Order $($rd.activeOrderId)) — กรุณารอให้ลูกค้าถ่ายเสร็จก่อนแล้วค่อยอัปเดต"
+      Write-Warn "กำลังมีลูกค้าใช้งานเซสชันอยู่ (Order $($rd.activeOrderId)) — เลื่อนการอัปเดตไปก่อน"
+      if ($NonInteractive) {
+        Send-OtaProgress -Status "queued" -Progress 5 -Message "มีลูกค้ากำลังใช้งานอยู่ (Order $($rd.activeOrderId)) · จะอัปเดตทันทีที่ถ่ายเสร็จ"
+        exit 2
+      }
       return
     }
   } catch {}
 
-  # Mode 1 (Primary): Authenticated Domain OTA from Central Server (/api/booths/:id/releases/latest)
-  if ($centralUrl -and $boothId -and $boothToken -and $boothToken -ne "provisioned-once-from-dashboard") {
-    $headers = @{ Authorization = "Bearer $boothToken" }
-    $statusUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/status"
-    $manifestUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/latest"
+  if (-not $hasCentralCreds -and $NonInteractive) {
+    $missingKeys = @()
+    if (-not $centralUrl) { $missingKeys += "CENTRAL_API_URL" }
+    if (-not $boothId) { $missingKeys += "BOOTH_ID" }
+    if (-not $boothToken -or $boothToken -eq "provisioned-once-from-dashboard") { $missingKeys += "BOOTH_TOKEN" }
+    Write-Err "ไม่พบค่าตั้งค่าสำหรับ OTA ใน $EnvFile (ขาด: $($missingKeys -join ', '))"
+    exit 1
+  }
 
-    function Send-OtaProgress([string]$Status, [string]$ReleaseId, [string]$Version, [string]$ErrMsg = "", [int]$Progress = -1, [string]$Message = "") {
-      $obj = @{ status = $Status; releaseId = $ReleaseId; version = $Version; error = $ErrMsg }
-      if ($Progress -ge 0) { $obj["progress"] = $Progress }
-      if ($Message) { $obj["message"] = $Message }
-      $payload = $obj | ConvertTo-Json -Compress
-      $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
-      try {
-        Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/local/ota/progress" -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 2 | Out-Null
-      } catch {}
-      try {
-        Invoke-RestMethod -Method Post -Uri $statusUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 8 | Out-Null
-      } catch {}
-    }
+  # Mode 1 (Primary): Authenticated Domain OTA from Central Server (/api/booths/:id/releases/latest)
+  if ($hasCentralCreds) {
 
     function Download-OtaZipWithProgress([string]$Url, [string]$OutFile, [string]$ReleaseId, [string]$Version, [long]$ExpectedBytes) {
       $req = $null
@@ -800,9 +871,10 @@ function Invoke-Update {
       $manifest = Invoke-RestMethod -Uri $manifestUrl -Headers $headers -TimeoutSec 15
     } catch {
       $manifestErr = $_.Exception.Message
-      Write-Warn "ดึงข้อมูล OTA จากเซิร์ฟเวอร์ไม่สำเร็จ: $manifestErr"
+      Write-Err "ดึงข้อมูล OTA จากเซิร์ฟเวอร์ไม่สำเร็จ: $manifestErr"
       if ($NonInteractive) {
         Send-OtaProgress -Status "failed" -ReleaseId "" -Version "" -ErrMsg "Manifest fetch failed: $manifestErr" -Progress 0 -Message "ดึงข้อมูลเวอร์ชันจากเซิร์ฟเวอร์ไม่สำเร็จ: $manifestErr"
+        exit 1
       }
     }
 
@@ -928,7 +1000,7 @@ function Invoke-Update {
             Write-Warn "กำลังเปิด Kiosk กลับขึ้นมาอัตโนมัติหลังยกเลิกการอัปเดต..."
             Invoke-StartKiosk
           }
-          return
+          exit 1
         }
         throw
       } finally {
@@ -936,6 +1008,11 @@ function Invoke-Update {
         Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
       }
       return
+    }
+    if ($NonInteractive) {
+      Write-Err "ไม่พบไฟล์ Release สำหรับอัปเดตบนเซิร์ฟเวอร์กลาง (hasRelease=false)"
+      Send-OtaProgress -Status "failed" -ReleaseId "" -Version "" -ErrMsg "No release available from Central manifest" -Progress 0 -Message "ไม่พบไฟล์ Release บนเซิร์ฟเวอร์กลาง"
+      exit 1
     }
     Write-Info "ยังไม่มีไฟล์ Release บนเซิร์ฟเวอร์กลาง จะตรวจวิธีสำรอง (Git / USB ZIP)..."
   }
@@ -969,8 +1046,8 @@ function Invoke-Update {
   $zipSource = $envMap["BOOTH_BUNDLE_URL"]
   if (-not $zipSource) {
     if ($NonInteractive) {
-      Write-Info "โหมดอัตโนมัติ: ไม่มีไฟล์อัปเดตใหม่จากโดเมน"
-      return
+      Write-Err "โหมดอัตโนมัติ: ไม่มีไฟล์อัปเดตใหม่จากโดเมนหรือ BOOTH_BUNDLE_URL"
+      exit 1
     }
     Write-Host ""
     Write-Host "  วาง URL หรือพาธไฟล์ photobooth-windows-booth.zip จาก USB (เว้นว่างเพื่อยกเลิก)" -ForegroundColor Yellow
@@ -1249,8 +1326,9 @@ function Invoke-StartKiosk {
   $outLog = Join-Path $logsDir "bridge-stdout.log"
   $errLog = Join-Path $logsDir "bridge-stderr.log"
 
-  Write-Info "กำลังสตาร์ต Booth Bridge บน http://127.0.0.1:$port ..."
-  $bridgeProc = Start-Process -FilePath "node" `
+  $nodeExe = Resolve-NodeExe
+  Write-Info "กำลังสตาร์ต Booth Bridge บน http://127.0.0.1:$port ($nodeExe) ..."
+  $bridgeProc = Start-Process -FilePath $nodeExe `
     -ArgumentList "--env-file=.env.agent", "src/bridge/index.mjs" `
     -WorkingDirectory $RepoRoot `
     -RedirectStandardOutput $outLog `
@@ -1302,7 +1380,7 @@ function Invoke-StartKiosk {
     Start-Sleep -Seconds 2
     if ($bridgeProc.HasExited) {
       Write-Warn "ตรวจพบ Booth Bridge หยุดทำงานกะทันหัน — กำลังรีสตาร์ตอัตโนมัติ..."
-      $bridgeProc = Start-Process -FilePath "node" `
+      $bridgeProc = Start-Process -FilePath $nodeExe `
         -ArgumentList "--env-file=.env.agent", "src/bridge/index.mjs" `
         -WorkingDirectory $RepoRoot `
         -RedirectStandardOutput $outLog `

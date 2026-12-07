@@ -15,9 +15,11 @@ import { createWindowsOtaRunner } from './ota-runner.mjs';
 import {
   DEFAULT_OTA_ABANDONED_SESSION_MS,
   DEFAULT_OTA_STALE_IDLE_MS,
+  classifyOtaExitOutcome,
   estimateOtaEtaSeconds,
   evaluateOtaEligibility,
   parseDurationMs,
+  resolveEmergencyBackoffReset,
 } from './ota-eligibility.mjs';
 import { createCfTunnelManager } from './cf-tunnel.mjs';
 
@@ -155,6 +157,7 @@ let activeOrderStartedAt = 0;
 let pendingUpdate = false;
 let targetReleaseId = null;
 let emergencyUpdate = false;
+let lastEmergencyResetKey = '';
 let lastReportedOtaBlock = '';
 let centralMaintenance = { paused: false, pausePaymentsOnly: true, message: '', scope: 'none' };
 let kioskScreen = 'welcome';
@@ -286,6 +289,7 @@ function getPublicOtaProgress(now = Date.now()) {
 
 const otaRunner = createWindowsOtaRunner({
   repoRoot,
+  envFilePath,
   onFailure: ({
     targetReleaseId: failedTargetId,
     exitCode,
@@ -294,15 +298,60 @@ const otaRunner = createWindowsOtaRunner({
     consecutiveFailures,
     nextRetryAt,
     nonFatal,
+    deferred,
   }) => {
+    const outcome = classifyOtaExitOutcome({
+      exitCode,
+      nonFatal,
+      deferred,
+      pendingUpdate,
+      localOtaStatus: otaLiveProgress.status,
+    });
+
+    if (outcome.kind === 'already_completed') {
+      otaRunner.resetBackoff();
+      telemetry.record({
+        category: 'ota',
+        severity: 'info',
+        code: 'ota_already_up_to_date',
+        message: 'เครื่องตู้เป็นเวอร์ชันล่าสุดและยืนยัน ACK เรียบร้อยแล้ว',
+        metadata: { targetReleaseId: failedTargetId || targetReleaseId || null, exitCode },
+      });
+      void telemetry.flush().catch(() => {});
+      return;
+    }
+
+    if (outcome.kind === 'deferred') {
+      updateOtaLiveProgress({
+        status: 'idle',
+        progress: 0,
+        message: '',
+      });
+      telemetry.record({
+        category: 'ota',
+        severity: 'info',
+        code: 'ota_updater_deferred',
+        message: error || 'เลื่อนการอัปเดต OTA ชั่วคราวเนื่องจากมีลูกค้ากำลังใช้งานอยู่',
+        metadata: {
+          targetReleaseId: failedTargetId || targetReleaseId || null,
+          exitCode,
+          consecutiveFailures,
+          nextRetryAt,
+          logTail,
+        },
+      });
+      void telemetry.flush().catch(() => {});
+      return;
+    }
+
     updateOtaLiveProgress({
-      status: nonFatal ? 'idle' : 'failed',
+      status: outcome.nextLocalProgressStatus,
       progress: 0,
       message: '',
     });
     telemetry.record({
       category: 'ota',
-      severity: nonFatal ? 'warn' : 'error',
+      severity: outcome.severity,
       code: 'ota_updater_failed',
       message: error,
       metadata: {
@@ -314,14 +363,21 @@ const otaRunner = createWindowsOtaRunner({
       },
     });
     void telemetry.flush().catch(() => {});
-    if (!nonFatal && centralClient) {
+    if (outcome.reportFailedToCentral && centralClient) {
+      const compactTail = typeof logTail === 'string' ? logTail.trim().slice(-240) : '';
+      const detailErr =
+        compactTail && !String(error || '').includes(compactTail.slice(-60))
+          ? `${error} | ${compactTail}`
+          : String(error || 'PowerShell OTA updater failed');
       void centralClient
         .request(centralClient.boothPath('/releases/status'), {
           method: 'POST',
           body: {
             status: 'failed',
+            progress: 0,
+            message: `ตัวอัปเดตหยุดทำงาน (exit ${exitCode ?? 'err'})${compactTail ? `: ${compactTail.slice(-160)}` : ''}`,
             releaseId: failedTargetId || targetReleaseId || undefined,
-            error: String(error || 'PowerShell OTA updater failed').slice(0, 500),
+            error: detailErr.slice(0, 500),
           },
           timeoutMs: 8000,
         })
@@ -835,6 +891,11 @@ app.post('/api/local/ota/progress', (req, res) => {
   const status = rawStatus === 'completed' ? 'succeeded' : rawStatus;
   if (!VALID_LOCAL_OTA_STATUSES.has(status)) {
     return res.status(400).json({ error: 'invalid_ota_status' });
+  }
+  if (status === 'succeeded') {
+    pendingUpdate = false;
+    emergencyUpdate = false;
+    lastEmergencyResetKey = '';
   }
   updateOtaLiveProgress({
     status,
@@ -1570,7 +1631,11 @@ async function syncHeartbeat() {
     // Auto-apply OTA cleanly when pushed from central (or immediate/emergency override)
     if (!pendingUpdate) {
       lastReportedOtaBlock = '';
+      lastEmergencyResetKey = '';
     } else {
+      if (!emergencyUpdate) {
+        lastEmergencyResetKey = '';
+      }
       clearStaleActiveOrder();
       // Never let a ghost/already-completed order block OTA
       if (activeOrderId) {
@@ -1623,7 +1688,15 @@ async function syncHeartbeat() {
           activeOrderStartedAt = 0;
         }
 
-        const otaResult = spawnWindowsOtaUpdater({ manual: emergencyUpdate });
+        const { bypassBackoff, nextEmergencyResetKey } = resolveEmergencyBackoffReset({
+          pendingUpdate,
+          emergencyUpdate,
+          targetReleaseId,
+          lastEmergencyResetKey,
+        });
+        lastEmergencyResetKey = nextEmergencyResetKey;
+
+        const otaResult = spawnWindowsOtaUpdater({ manual: bypassBackoff });
         if (otaResult.ok) {
           lastReportedOtaBlock = '';
           telemetry.record({
