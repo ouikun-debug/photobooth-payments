@@ -22,6 +22,7 @@ import { bridgeApi } from './api';
 import { formatBaht, getRequiredShotCount, hasSharedPhotoSlots } from '../../shared/format';
 import { getContrastTextColor, resolveKioskUi } from '../../shared/kioskThemes';
 import type {
+  BridgeOtaProgress,
   BridgeReadiness,
   CreateOrderResponse,
   FrameCategory,
@@ -34,13 +35,20 @@ import type {
 import { CaptureStudio } from './components/CaptureStudio';
 import { TicketQrScanner } from './components/TicketQrScanner';
 import { LocalSetupModal } from './components/LocalSetupModal';
+import { OtaUpdatingModal } from './components/OtaUpdatingModal';
 import { FILTER_PRESETS, getFilterCss } from './utils/filters';
 import { createAnimatedGifDataUrl, formatFilmDateStamp, renderCompositeDataUrl } from './utils/composer';
 import { captureSecuritySnapshot } from './utils/securitySnapshot';
 import { playTapSound } from './utils/sound';
 import { reportKioskEvent, reportUxStep } from './utils/telemetry';
+import {
+  INACTIVITY_WARNING_SECONDS,
+  KIOSK_ACTIVITY_EVENT,
+  resolveInactivityTimeoutSeconds,
+  type KioskScreenName,
+} from './utils/inactivity';
 
-type Screen = 'welcome' | 'tutorial' | 'select-frame' | 'payment' | 'capture' | 'review' | 'result';
+type Screen = KioskScreenName;
 
 type PayTab = 'promptpay' | 'voucher' | 'ticket';
 
@@ -56,7 +64,17 @@ export default function App() {
   const [showLocalSetup, setShowLocalSetup] = useState(
     () => typeof window !== 'undefined' && window.location.pathname === '/setup',
   );
+  const showLocalSetupRef = useRef<boolean>(showLocalSetup);
+  showLocalSetupRef.current = showLocalSetup;
+  const reportedScreenRef = useRef<string>('welcome');
+  reportedScreenRef.current = showLocalSetup ? 'setup' : screen;
   const secretTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
+  const [inactivityWarningSec, setInactivityWarningSec] = useState<number | null>(null);
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const inactivityResettingRef = useRef<boolean>(false);
+  const [otaOverlayProgress, setOtaOverlayProgress] = useState<BridgeOtaProgress | null>(null);
+  const otaWasActiveRef = useRef<boolean>(false);
+  const otaReloadScheduledRef = useRef<boolean>(false);
 
   // Selection state
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('');
@@ -121,16 +139,54 @@ export default function App() {
     }
   }, []);
 
-  const checkReadiness = useCallback(async () => {
+  const checkReadiness = useCallback(async (screenOverride?: string) => {
     try {
-      const r = await bridgeApi<BridgeReadiness>(
-        `/api/readiness?screen=${encodeURIComponent(screenRef.current)}`,
-      );
+      const targetScreen = screenOverride ?? reportedScreenRef.current;
+      const r = await bridgeApi<BridgeReadiness>(`/api/readiness?screen=${encodeURIComponent(targetScreen)}`);
       setReadiness(r);
       if (r.setupRequired) {
         setShowLocalSetup(true);
       }
+      if (r.otaProgress?.active) {
+        otaWasActiveRef.current = true;
+        setOtaOverlayProgress(r.otaProgress);
+      } else if (otaWasActiveRef.current) {
+        if (r.otaProgress?.status === 'failed' || r.otaProgress?.status === 'rolled_back') {
+          otaWasActiveRef.current = false;
+          setOtaOverlayProgress(null);
+        } else if (r.ready) {
+          otaWasActiveRef.current = false;
+          setOtaOverlayProgress((prev) => ({
+            active: false,
+            status: 'succeeded',
+            progress: 100,
+            message: 'อัปเดตเสร็จเรียบร้อย · กำลังโหลดหน้าจอใหม่...',
+            targetVersion: prev?.targetVersion || r.bridgeVersion || null,
+            startedAt: prev?.startedAt || null,
+            etaSeconds: 0,
+          }));
+          if (!otaReloadScheduledRef.current) {
+            otaReloadScheduledRef.current = true;
+            window.setTimeout(() => {
+              window.location.reload();
+            }, 1500);
+          }
+        }
+      }
     } catch {
+      if (otaWasActiveRef.current) {
+        // Bridge is momentarily restarting during OTA swap — keep showing restarting progress smoothly
+        setOtaOverlayProgress((prev) => ({
+          active: true,
+          status: 'restarting',
+          progress: Math.max(prev?.progress || 84, 92),
+          message: 'กำลังรีสตาร์ตระบบและเปิดหน้าจอใหม่...',
+          targetVersion: prev?.targetVersion || null,
+          startedAt: prev?.startedAt || null,
+          etaSeconds: 10,
+        }));
+        return;
+      }
       setReadiness({
         ready: false,
         centralReachable: false,
@@ -144,14 +200,25 @@ export default function App() {
     }
   }, []);
 
+  // Fast 1.5s readiness polling while an OTA update is actively running so the progress bar glides smoothly
+  useEffect(() => {
+    if (!otaOverlayProgress) return;
+    const fastTimer = window.setInterval(() => {
+      void checkReadiness();
+    }, 1500);
+    return () => window.clearInterval(fastTimer);
+  }, [otaOverlayProgress, checkReadiness]);
+
   useEffect(() => {
     void checkReadiness();
-  }, [screen, checkReadiness]);
+  }, [screen, showLocalSetup, checkReadiness]);
 
   useEffect(() => {
     loadBootstrap();
-    checkReadiness();
-    const readyTimer = setInterval(checkReadiness, 10_000);
+    void checkReadiness();
+    const readyTimer = setInterval(() => {
+      void checkReadiness();
+    }, 10_000);
     const cfgTimer = setInterval(loadBootstrap, 60_000);
     return () => {
       clearInterval(readyTimer);
@@ -589,6 +656,86 @@ export default function App() {
     return () => clearInterval(t);
   }, [idleCountdown, resetToWelcome, screen]);
 
+  const handleInactivityTimeout = useCallback(async () => {
+    if (inactivityResettingRef.current) return;
+    inactivityResettingRef.current = true;
+    try {
+      setInactivityWarningSec(null);
+      reportUxStep(
+        'idle_reset',
+        { screen: screenRef.current, showLocalSetup: showLocalSetupRef.current },
+        activeOrder?.orderId,
+      );
+      await bridgeApi('/api/camera/liveview/stop', { method: 'POST' }).catch(() => {});
+      setShowLocalSetup(false);
+      await resetToWelcome();
+      reportedScreenRef.current = 'welcome';
+      await checkReadiness('welcome');
+    } finally {
+      inactivityResettingRef.current = false;
+    }
+  }, [activeOrder?.orderId, checkReadiness, resetToWelcome]);
+
+  const extendSessionActivity = useCallback(() => {
+    lastActivityAtRef.current = Date.now();
+    setInactivityWarningSec(null);
+  }, []);
+
+  // Global inactivity auto-reset across ALL non-home screens (including Capture, Retake, Review, Payment & LocalSetupModal)
+  const inactivityTimeoutSec = resolveInactivityTimeoutSeconds({
+    screen,
+    showLocalSetup,
+    setupRequired: Boolean(readiness?.setupRequired),
+    idleResetSeconds: bootstrap?.config.studio.idleResetSeconds ?? 90,
+  });
+
+  useEffect(() => {
+    if (inactivityTimeoutSec === null) {
+      setInactivityWarningSec(null);
+      return;
+    }
+
+    lastActivityAtRef.current = Date.now();
+    setInactivityWarningSec(null);
+
+    const onUserActivity = (ev?: Event) => {
+      if (ev?.target instanceof Element && ev.target.closest('[data-inactivity-ignore="true"]')) {
+        return;
+      }
+      lastActivityAtRef.current = Date.now();
+      setInactivityWarningSec((prev) => (prev !== null ? null : prev));
+    };
+
+    window.addEventListener('pointerdown', onUserActivity, { passive: true });
+    window.addEventListener('keydown', onUserActivity, { passive: true });
+    window.addEventListener('touchstart', onUserActivity, { passive: true });
+    window.addEventListener(KIOSK_ACTIVITY_EVENT, onUserActivity);
+
+    const timer = window.setInterval(() => {
+      if (inactivityResettingRef.current) return;
+      const elapsedSec = (Date.now() - lastActivityAtRef.current) / 1000;
+      const remainingSec = Math.ceil(inactivityTimeoutSec - elapsedSec);
+      if (remainingSec <= 0) {
+        window.clearInterval(timer);
+        void handleInactivityTimeout();
+        return;
+      }
+      if (remainingSec <= INACTIVITY_WARNING_SECONDS) {
+        setInactivityWarningSec(remainingSec);
+      } else {
+        setInactivityWarningSec((prev) => (prev !== null ? null : prev));
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('pointerdown', onUserActivity);
+      window.removeEventListener('keydown', onUserActivity);
+      window.removeEventListener('touchstart', onUserActivity);
+      window.removeEventListener(KIOSK_ACTIVITY_EVENT, onUserActivity);
+    };
+  }, [handleInactivityTimeout, inactivityTimeoutSec]);
+
   async function handleSendEmail(e: FormEvent) {
     e.preventDefault();
     if (!sessionResult?.sessionId || !guestEmail.trim()) return;
@@ -664,7 +811,8 @@ export default function App() {
     setScreen(cfg.tutorial.enabled && cfg.tutorial.steps.length > 0 ? 'tutorial' : 'select-frame');
   }
 
-  const isOffline = readiness && !readiness.ready && screen === 'welcome' && !showLocalSetup;
+  const isOffline =
+    readiness && !readiness.ready && !otaOverlayProgress && screen === 'welcome' && !showLocalSetup;
   const showcaseFrames = (bootstrap?.frames || []).slice(0, 2);
   const showShowcase =
     kioskUi.showWelcomeShowcase &&
@@ -714,7 +862,7 @@ export default function App() {
             <h1>เครื่องบูธไม่พร้อมรับชำระเงินชั่วคราว</h1>
             <p style={{ opacity: 0.85, fontSize: 18 }}>{readiness.reason || 'กรุณาติดต่อเจ้าหน้าที่'}</p>
             <div style={{ display: 'flex', gap: 12, justifyContent: 'center', marginTop: 16 }}>
-              <button type="button" className="btn secondary" onClick={checkReadiness}>
+              <button type="button" className="btn secondary" onClick={() => void checkReadiness()}>
                 <RefreshCw size={18} /> ตรวจสอบอีกครั้ง
               </button>
               <button type="button" className="btn" onClick={() => setShowLocalSetup(true)}>
@@ -733,6 +881,48 @@ export default function App() {
           loadBootstrap();
         }}
       />
+
+      {otaOverlayProgress && <OtaUpdatingModal otaProgress={otaOverlayProgress} />}
+
+      {inactivityWarningSec !== null && !otaOverlayProgress && (
+        <div
+          className="modal-mask"
+          role="dialog"
+          aria-modal="true"
+          aria-label="แจ้งเตือนไม่มีการใช้งาน"
+          style={{ zIndex: 120 }}
+        >
+          <div className="modal-card" style={{ maxWidth: 440 }}>
+            <div className="kiosk-eyebrow" style={{ marginBottom: 6 }}>
+              AUTO RESET
+            </div>
+            <h2 style={{ margin: '0 0 8px', fontSize: 26 }}>ยังใช้งานอยู่ไหมครับ?</h2>
+            <p style={{ margin: '0 0 22px', fontSize: 18, opacity: 0.9 }}>
+              ระบบจะกลับหน้าหลักใน{' '}
+              <strong style={{ fontSize: 24, color: 'var(--kb-primary)' }}>{inactivityWarningSec}</strong>{' '}
+              วินาที
+            </p>
+            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn"
+                style={{ minWidth: 180, fontSize: 18 }}
+                onClick={extendSessionActivity}
+              >
+                ใช้งานต่อ
+              </button>
+              <button
+                type="button"
+                className="btn secondary"
+                data-inactivity-ignore="true"
+                onClick={() => void handleInactivityTimeout()}
+              >
+                กลับหน้าหลักตอนนี้
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="kiosk-screen">
         {!bootstrap ? (

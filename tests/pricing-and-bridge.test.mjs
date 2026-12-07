@@ -19,6 +19,13 @@ import {
   createWindowsOtaRunner,
   resolveWindowsPowerShell,
 } from '../src/bridge/ota-runner.mjs';
+import {
+  DEFAULT_OTA_ABANDONED_SESSION_MS,
+  DEFAULT_OTA_STALE_IDLE_MS,
+  estimateOtaEtaSeconds,
+  evaluateOtaEligibility,
+  parseDurationMs,
+} from '../src/bridge/ota-eligibility.mjs';
 import { openDatabase } from '../src/server/db.mjs';
 import { createMediaStore } from '../src/server/storage.mjs';
 import { createApp } from '../src/server/app.mjs';
@@ -277,9 +284,68 @@ test('live Booth Bridge process enforces DNS-rebinding Host guard, caches assets
   const busyRes = await fetch(`${bridgeUrl}/api/readiness?screen=payment`);
   const busyState = await busyRes.json();
   assert.equal(busyState.kioskIdle, false);
+  assert.ok(busyState.lastKioskActivityAt, 'readiness must expose lastKioskActivityAt');
+  assert.equal(typeof busyState.otaStaleIdleMs, 'number');
+
+  // Repeated identical screen polls must NOT reset lastKioskActivityAt (prevents frozen tab blocking OTA forever)
+  await new Promise((r) => setTimeout(r, 25));
+  const repeatPoll = await (await fetch(`${bridgeUrl}/api/readiness?screen=payment`)).json();
+  assert.equal(
+    repeatPoll.lastKioskActivityAt,
+    busyState.lastKioskActivityAt,
+    'repeated identical screen polls must not refresh lastKioskActivityAt',
+  );
 
   const backIdleRes = await fetch(`${bridgeUrl}/api/readiness?screen=welcome`);
-  assert.equal((await backIdleRes.json()).kioskIdle, true);
+  const backIdle = await backIdleRes.json();
+  assert.equal(backIdle.kioskIdle, true);
+  assert.notEqual(
+    backIdle.lastKioskActivityAt,
+    busyState.lastKioskActivityAt,
+    'screen transition must update lastKioskActivityAt',
+  );
+
+  // 3b. Loopback POST /api/local/ota/progress drives Kiosk customer-facing updating modal & ETA cleanly
+  const badOtaProg = await fetch(`${bridgeUrl}/api/local/ota/progress`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'not_a_status' }),
+  });
+  assert.equal(badOtaProg.status, 400);
+
+  const dlProgRes = await fetch(`${bridgeUrl}/api/local/ota/progress`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      status: 'downloading',
+      progress: 48,
+      version: '1.2.10',
+      message: 'กำลังดาวน์โหลด v1.2.10 (48%)',
+    }),
+  });
+  assert.equal(dlProgRes.status, 200);
+  const duringOta = await (await fetch(`${bridgeUrl}/api/readiness?screen=welcome`)).json();
+  assert.equal(duringOta.ready, false);
+  assert.equal(duringOta.otaProgress.active, true);
+  assert.equal(duringOta.otaProgress.progress, 48);
+  assert.equal(duringOta.otaProgress.targetVersion, '1.2.10');
+  assert.equal(typeof duringOta.otaProgress.etaSeconds, 'number');
+  assert.ok(duringOta.otaProgress.etaSeconds > 0);
+
+  // Clearing OTA progress via 'completed' (alias for 'succeeded') restores booth readiness immediately
+  const compProgRes = await fetch(`${bridgeUrl}/api/local/ota/progress`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'completed', progress: 100, message: 'อัปเดตสำเร็จ' }),
+  });
+  assert.equal(compProgRes.status, 200);
+  const compProgJson = await compProgRes.json();
+  assert.equal(compProgJson.otaProgress.status, 'succeeded');
+  assert.equal(compProgJson.otaProgress.active, false);
+
+  const afterOta = await (await fetch(`${bridgeUrl}/api/readiness?screen=welcome`)).json();
+  assert.equal(afterOta.otaProgress.active, false);
+  assert.equal(afterOta.ready, true);
 
   // 4. Create free voucher order & upload session through Bridge
   const ordRes = await fetch(`${bridgeUrl}/api/orders`, {
@@ -696,4 +762,197 @@ test('CaptureStudio hybrid mode auto-falls back to real-time DSLR Live View with
     /\breturn;/,
     'hybrid fallback branch must return early so critical camera_lost is not reported',
   );
+});
+
+test('OTA eligibility enforces recent-activity wait, 5-min stale-idle fallback, 15-min abandoned-session fallback, and immediate emergency override', () => {
+  const baseNow = 1_700_000_000_000;
+  assert.equal(DEFAULT_OTA_STALE_IDLE_MS, 5 * 60 * 1000);
+  assert.equal(DEFAULT_OTA_ABANDONED_SESSION_MS, 15 * 60 * 1000);
+  assert.equal(parseDurationMs('180000', 300_000), 180_000);
+  assert.equal(parseDurationMs('invalid', 300_000), 300_000);
+  assert.equal(parseDurationMs('50', 300_000, 1000), 300_000);
+
+  // 1. Normal OTA waits while kioskIdle === false and activity is recent (< 5 min)
+  const waitingRecent = evaluateOtaEligibility({
+    pendingUpdate: true,
+    emergencyUpdate: false,
+    autoOtaUpdate: true,
+    platform: 'win32',
+    kioskIdle: false,
+    kioskScreen: 'capture',
+    activeOrderId: null,
+    lastKioskActivityAt: baseNow - 2 * 60 * 1000, // 2 minutes ago
+    now: baseNow,
+  });
+  assert.equal(waitingRecent.eligible, false);
+  assert.equal(waitingRecent.otaWaitReason, 'waiting_kiosk_idle');
+  assert.equal(waitingRecent.staleIdleOverride, false);
+  assert.match(waitingRecent.blockReason, /รอหน้าตู้ว่าง/);
+
+  // 2. Normal OTA proceeds automatically once lastKioskActivityAt exceeds OTA_STALE_IDLE_MS (5 min) with no active order
+  const staleReady = evaluateOtaEligibility({
+    pendingUpdate: true,
+    emergencyUpdate: false,
+    autoOtaUpdate: true,
+    platform: 'win32',
+    kioskIdle: false,
+    kioskScreen: 'capture',
+    activeOrderId: null,
+    lastKioskActivityAt: baseNow - 5 * 60 * 1000 - 1000, // 5m01s ago
+    now: baseNow,
+  });
+  assert.equal(staleReady.eligible, true);
+  assert.equal(staleReady.otaWaitReason, 'stale_idle_ready');
+  assert.equal(staleReady.staleIdleOverride, true);
+  assert.equal(staleReady.abandonedSessionOverride, false);
+
+  // 3. Active order waits while activity is < 15 min, then proceeds via Abandoned Session Fallback at >= 15 min
+  const activeWaiting = evaluateOtaEligibility({
+    pendingUpdate: true,
+    emergencyUpdate: false,
+    autoOtaUpdate: true,
+    platform: 'win32',
+    kioskIdle: false,
+    kioskScreen: 'review',
+    activeOrderId: 'ord-12345678',
+    lastKioskActivityAt: baseNow - 8 * 60 * 1000, // 8 min ago (< 15 min)
+    now: baseNow,
+  });
+  assert.equal(activeWaiting.eligible, false);
+  assert.equal(activeWaiting.otaWaitReason, 'waiting_active_order');
+
+  const abandonedReady = evaluateOtaEligibility({
+    pendingUpdate: true,
+    emergencyUpdate: false,
+    autoOtaUpdate: true,
+    platform: 'win32',
+    kioskIdle: false,
+    kioskScreen: 'review',
+    activeOrderId: 'ord-12345678',
+    lastKioskActivityAt: baseNow - 15 * 60 * 1000 - 500, // > 15 min ago
+    now: baseNow,
+  });
+  assert.equal(abandonedReady.eligible, true);
+  assert.equal(abandonedReady.otaWaitReason, 'abandoned_session_ready');
+  assert.equal(abandonedReady.staleIdleOverride, true);
+  assert.equal(abandonedReady.abandonedSessionOverride, true);
+
+  // 4. Emergency OTA proceeds IMMEDIATELY regardless of kioskIdle, recent activity, activeOrderId, or autoOtaUpdate=false
+  const emergencyNow = evaluateOtaEligibility({
+    pendingUpdate: true,
+    emergencyUpdate: true,
+    autoOtaUpdate: false,
+    platform: 'win32',
+    kioskIdle: false,
+    kioskScreen: 'capture',
+    activeOrderId: 'ord-99999999',
+    lastKioskActivityAt: baseNow - 5_000, // 5 seconds ago
+    now: baseNow,
+  });
+  assert.equal(emergencyNow.eligible, true);
+  assert.equal(emergencyNow.otaWaitReason, 'emergency_ready');
+
+  // 5. Clean idle proceeds immediately without stale override
+  const cleanIdle = evaluateOtaEligibility({
+    pendingUpdate: true,
+    emergencyUpdate: false,
+    autoOtaUpdate: true,
+    platform: 'win32',
+    kioskIdle: true,
+    kioskScreen: 'welcome',
+    activeOrderId: null,
+    lastKioskActivityAt: baseNow - 1_000,
+    now: baseNow,
+  });
+  assert.equal(cleanIdle.eligible, true);
+  assert.equal(cleanIdle.otaWaitReason, null);
+  assert.equal(cleanIdle.staleIdleOverride, false);
+
+  // 6. Non-Windows and disabled Auto-OTA (non-emergency) report explicit wait reasons
+  assert.equal(
+    evaluateOtaEligibility({ pendingUpdate: true, platform: 'darwin' }).otaWaitReason,
+    'unsupported_platform',
+  );
+  assert.equal(
+    evaluateOtaEligibility({ pendingUpdate: true, platform: 'win32', autoOtaUpdate: false }).otaWaitReason,
+    'auto_ota_disabled',
+  );
+  assert.equal(evaluateOtaEligibility({ pendingUpdate: false, platform: 'win32' }).otaWaitReason, null);
+});
+
+test('Kiosk global inactivity utility and App.tsx wire countdown modal, liveview stop, and Bridge idle sync across all non-home screens', () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const utilSrc = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/utils/inactivity.ts'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/App.tsx'), 'utf8');
+  const captureSrc = fs.readFileSync(
+    path.join(repoRoot, 'web/kiosk/src/components/CaptureStudio.tsx'),
+    'utf8',
+  );
+
+  // Utility covers capture/review/LocalSetupModal grace window & 15s warning constant
+  assert.match(utilSrc, /export const INACTIVITY_WARNING_SECONDS = 15;/);
+  assert.match(utilSrc, /showLocalSetup \|\| screen === 'capture' \|\| screen === 'review'/);
+  assert.match(utilSrc, /Math\.max\(base, 180\)/);
+
+  // App.tsx listens to pointerdown, keydown, touchstart, and shutter events; stops live view and reports welcome on timeout
+  assert.match(appSrc, /window\.addEventListener\('pointerdown'/);
+  assert.match(appSrc, /window\.addEventListener\('keydown'/);
+  assert.match(appSrc, /window\.addEventListener\('touchstart'/);
+  assert.match(appSrc, /window\.addEventListener\(KIOSK_ACTIVITY_EVENT/);
+  assert.match(appSrc, /ยังใช้งานอยู่ไหมครับ\?/);
+  assert.match(appSrc, /ระบบจะกลับหน้าหลักใน/);
+  assert.match(appSrc, /ใช้งานต่อ/);
+  assert.match(appSrc, /\/api\/camera\/liveview\/stop/);
+  assert.match(appSrc, /checkReadiness\('welcome'\)/);
+
+  // CaptureStudio dispatches shutter activity notifications
+  assert.match(captureSrc, /notifyKioskActivity\(\)/);
+});
+
+test('estimateOtaEtaSeconds and customer-facing OtaUpdatingModal provide live progress bar, ETA, and loopback feed', () => {
+  const baseNow = 1_700_000_000_000;
+  assert.equal(estimateOtaEtaSeconds({ progress: 100, status: 'succeeded' }), 0);
+  const earlyEta = estimateOtaEtaSeconds({
+    progress: 14,
+    status: 'downloading',
+    startedAt: baseNow - 3_000,
+    now: baseNow,
+  });
+  assert.ok(earlyEta >= 15 && earlyEta <= 60, `early ETA should be realistic (got ${earlyEta})`);
+
+  const midEta = estimateOtaEtaSeconds({
+    progress: 50,
+    status: 'downloading',
+    startedAt: baseNow - 20_000,
+    now: baseNow,
+  });
+  assert.ok(midEta >= 10 && midEta <= 40, `mid ETA should blend elapsed rate cleanly (got ${midEta})`);
+
+  const restartEta = estimateOtaEtaSeconds({
+    progress: 90,
+    status: 'restarting',
+    startedAt: baseNow - 30_000,
+    now: baseNow,
+  });
+  assert.ok(restartEta >= 3 && restartEta <= 15, `restart ETA should be short (got ${restartEta})`);
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const modalSrc = fs.readFileSync(
+    path.join(repoRoot, 'web/kiosk/src/components/OtaUpdatingModal.tsx'),
+    'utf8',
+  );
+  assert.match(modalSrc, /กำลังอัปเดตระบบตู้ถ่ายรูป/);
+  assert.match(modalSrc, /role="progressbar"/);
+  assert.match(modalSrc, /formatOtaEtaTh/);
+
+  const psSrc = fs.readFileSync(path.join(repoRoot, 'scripts/windows-bootstrap.ps1'), 'utf8');
+  assert.match(psSrc, /\/api\/local\/ota\/progress/);
+  // Must ack + send completed status when already on target version so server clears pendingUpdate immediately
+  assert.match(
+    psSrc,
+    /if \(\$sameVersion -and \(-not \$manifest\.forceUpdate\)\)[\s\S]*?\/releases\/ack[\s\S]*?Send-OtaProgress -Status "completed"/,
+  );
+  // Must write directly to stdout/stderr/log file in -NonInteractive mode so ota-updater.log & Admin logTail capture messages
+  assert.match(psSrc, /function Write-BootstrapLine[\s\S]*?\[Console\]::Out\.WriteLine/);
+  assert.match(psSrc, /\[Console\]::Error\.WriteLine/);
 });

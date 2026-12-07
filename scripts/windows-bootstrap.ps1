@@ -39,17 +39,51 @@ $DefaultCentralUrl = "https://photobooth.betweensunandmoon.coffee"
 
 # --- Helper Functions ---
 
+$OtaLogFile = Join-Path $RepoRoot "logs\ota-updater.log"
+
+function Write-BootstrapLine([string]$Line, [ConsoleColor]$Color = [ConsoleColor]::Gray, [switch]$IsError) {
+  if ($NonInteractive) {
+    $ts = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss")
+    $formatted = "[$ts] $Line"
+    # Write directly to OS stdout/stderr (never Write-Output, which would pollute PowerShell function return pipelines!)
+    # so ota-runner.mjs captures every status/error line into logs/ota-updater.log and Admin logTail.
+    $wroteStd = $false
+    try {
+      if ($IsError) {
+        [Console]::Error.WriteLine($formatted)
+      } else {
+        [Console]::Out.WriteLine($formatted)
+      }
+      $wroteStd = $true
+    } catch {}
+    if (-not $wroteStd) {
+      try {
+        $logDir = Split-Path $OtaLogFile -Parent
+        if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($OtaLogFile, "$formatted`r`n", $utf8NoBom)
+      } catch {}
+    }
+    return
+  }
+  Write-Host $Line -ForegroundColor $Color
+}
+
 function Write-Section($title) {
+  if ($NonInteractive) {
+    Write-BootstrapLine "=== $title ===" -Color Cyan
+    return
+  }
   Write-Host ""
   Write-Host "============================================================" -ForegroundColor Cyan
   Write-Host "  $title" -ForegroundColor Cyan
   Write-Host "============================================================" -ForegroundColor Cyan
 }
 
-function Write-Ok($msg)   { Write-Host "  [OK]   $msg" -ForegroundColor Green }
-function Write-Warn($msg) { Write-Host "  [WARN] $msg" -ForegroundColor Yellow }
-function Write-Err($msg)  { Write-Host "  [ERR]  $msg" -ForegroundColor Red }
-function Write-Info($msg) { Write-Host "  [INFO] $msg" -ForegroundColor Gray }
+function Write-Ok($msg)   { Write-BootstrapLine "  [OK]   $msg" -Color Green }
+function Write-Warn($msg) { Write-BootstrapLine "  [WARN] $msg" -Color Yellow }
+function Write-Err($msg)  { Write-BootstrapLine "  [ERR]  $msg" -Color Red -IsError }
+function Write-Info($msg) { Write-BootstrapLine "  [INFO] $msg" -Color Gray }
 
 function Refresh-ProcessPath {
   $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -701,12 +735,15 @@ function Invoke-Update {
     $manifestUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/latest"
 
     function Send-OtaProgress([string]$Status, [string]$ReleaseId, [string]$Version, [string]$ErrMsg = "", [int]$Progress = -1, [string]$Message = "") {
+      $obj = @{ status = $Status; releaseId = $ReleaseId; version = $Version; error = $ErrMsg }
+      if ($Progress -ge 0) { $obj["progress"] = $Progress }
+      if ($Message) { $obj["message"] = $Message }
+      $payload = $obj | ConvertTo-Json -Compress
+      $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
       try {
-        $obj = @{ status = $Status; releaseId = $ReleaseId; version = $Version; error = $ErrMsg }
-        if ($Progress -ge 0) { $obj["progress"] = $Progress }
-        if ($Message) { $obj["message"] = $Message }
-        $payload = $obj | ConvertTo-Json -Compress
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+        Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/local/ota/progress" -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 2 | Out-Null
+      } catch {}
+      try {
         Invoke-RestMethod -Method Post -Uri $statusUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 8 | Out-Null
       } catch {}
     }
@@ -774,6 +811,12 @@ function Invoke-Update {
       $sameVersion = ($rel.version -eq $localInfo.Version) -and ((-not $rel.commitSha) -or ($rel.commitSha -eq $localInfo.Commit))
       if ($sameVersion -and (-not $manifest.forceUpdate)) {
         Write-Ok "เครื่องตู้เป็นเวอร์ชันล่าสุดแล้ว (v$($rel.version) $($rel.commitSha))!"
+        try {
+          $ackUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/ack"
+          $ackBody = @{ releaseId = $rel.id; version = $rel.version } | ConvertTo-Json -Compress
+          Invoke-RestMethod -Method Post -Uri $ackUrl -Headers $headers -ContentType "application/json" -Body $ackBody -TimeoutSec 10 | Out-Null
+        } catch {}
+        Send-OtaProgress -Status "completed" -ReleaseId $rel.id -Version $rel.version -Progress 100 -Message "เครื่องตู้เป็นเวอร์ชันล่าสุดแล้ว (v$($rel.version))"
         return
       }
 

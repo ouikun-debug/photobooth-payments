@@ -202,6 +202,17 @@ export function createBoothRouter({
       bridgeVersion: typeof status.bridgeVersion === 'string' ? status.bridgeVersion.slice(0, 48) : '1.0.0',
       ...(typeof status.kioskIdle === 'boolean' ? { kioskIdle: status.kioskIdle } : {}),
       ...(typeof status.kioskScreen === 'string' ? { kioskScreen: status.kioskScreen.slice(0, 32) } : {}),
+      ...(typeof status.lastKioskActivityAt === 'string'
+        ? { lastKioskActivityAt: status.lastKioskActivityAt.slice(0, 40) }
+        : {}),
+      ...(typeof status.otaWaitReason === 'string'
+        ? { otaWaitReason: status.otaWaitReason.slice(0, 48) }
+        : status.otaWaitReason === null
+          ? { otaWaitReason: null }
+          : {}),
+      ...(typeof status.otaStaleIdleMs === 'number' && Number.isFinite(status.otaStaleIdleMs)
+        ? { otaStaleIdleMs: Math.max(10_000, Math.min(3_600_000, Math.floor(status.otaStaleIdleMs))) }
+        : {}),
       ...(typeof status.autoOtaUpdate === 'boolean' ? { autoOtaUpdate: status.autoOtaUpdate } : {}),
       ...(typeof status.platform === 'string' ? { platform: status.platform.slice(0, 24) } : {}),
       ...(hardwareHealth ? { hardwareHealth } : {}),

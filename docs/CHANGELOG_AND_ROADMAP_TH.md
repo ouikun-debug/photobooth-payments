@@ -16,16 +16,37 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.9`** | Hybrid Mode Auto-Fallback to Real-Time DSLR Live View + Windows PS 5.1 UTF-8 BOM & `/install.ps1` ASCII Fix + Cloudflare Tunnel Auto-Run & Dashboard Share |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.10`** | 3-Layer OTA Idle Defense + Customer OTA Updating Modal (`0–100%` + ETA) + `windows-bootstrap.ps1` same-version ACK & `-NonInteractive` stdout/log capture |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **41 / 41 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (41 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **44 / 44 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (44 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.9` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.10` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-07 — `v1.2.10` 3-Layer Defense แก้บั๊ก OTA ค้างรอตู้ว่างไม่สิ้นสุด + Customer OTA Updating Modal (`0–100%` + ETA) + PS1 Log/ACK Fix (Deployed on VPS + Windows OTA Published)
+**หัวข้อ:** ป้องกันตู้ค้างที่หน้าถ่ายรูป/ถ่ายซ่อม/แต่งรูป/แท็บค้างแล้วบล็อกการอัปเดต OTA ถาวร ด้วยระบบป้องกัน 3 ชั้น (Kiosk Global Inactivity Auto-Reset + Bridge Stale-Activity Fallback + Admin Force Update)
+- **ชั้นที่ 1 — Kiosk Global Inactivity Auto-Reset (`web/kiosk/src/utils/inactivity.ts`, `web/kiosk/src/App.tsx`, `web/kiosk/src/components/CaptureStudio.tsx`)**:
+  - เพิ่มตัวจับเวลาไม่มีการใช้งานครอบคลุม **ทุกหน้าที่ไม่ใช่หน้าหลัก** (`tutorial`, `select-frame`, `payment`, `capture`, `review`, และ `LocalSetupModal` โดยใช้ `Math.max(idleResetSeconds, 180)` วินาทีสำหรับช่วงถ่ายรูป/ถ่ายซ่อม/แต่งรูป/ตั้งค่า)
+  - รีเซ็ตตัวจับเวลาอัตโนมัติทุกครั้งที่มี `pointerdown`, `keydown`, `touchstart`, หรือการกดชัตเตอร์ (`KIOSK_ACTIVITY_EVENT`)
+  - แจ้งเตือนก่อนรีเซ็ต 15 วินาทีด้วย Modal นับถอยหลัง (`"ยังใช้งานอยู่ไหมครับ? ระบบจะกลับหน้าหลักใน X วินาที"` + ปุ่ม `"ใช้งานต่อ"`) หากไม่มีการตอบกลับจะสั่งปิด Live View (`POST /api/camera/liveview/stop`), เคลียร์เซสชัน, กลับหน้าหลัก, และรายงาน `kioskIdle = true` ไปยัง Bridge ทันที
+- **ชั้นที่ 2 — Bridge Stale-Activity Idle Fallback (`src/bridge/ota-eligibility.mjs`, `src/bridge/index.mjs`, `src/server/routes/booth.mjs`, `web/shared/types.ts`)**:
+  - ติดตาม `lastKioskActivityAt` จากกิจกรรมจริง (การเปลี่ยนหน้าจอ, UX events, order/capture/print/session) โดย **ไม่รีเซ็ต** เมื่อเป็นการ poll `GET /api/readiness?screen=<เดิม>` ซ้ำๆ
+  - ยอมให้ OTA เริ่มทำงานอัตโนมัติเมื่อ: (1) `emergencyUpdate === true`, (2) `kioskIdle === true && !activeOrderId`, (3) **Stale Idle Fallback**: `!activeOrderId` และไม่มีการใช้งานครบ `OTA_STALE_IDLE_MS` (ค่าเริ่มต้น 5 นาที), หรือ (4) **Abandoned Session Fallback**: แม้ `activeOrderId` ยังค้างแต่ไม่มีการใช้งานครบ `OTA_ABANDONED_SESSION_MS` (ค่าเริ่มต้น 15 นาที) พร้อมบันทึก telemetry `system/ota_stale_idle_override`
+  - ส่ง `lastKioskActivityAt`, `otaWaitReason`, และ `otaStaleIdleMs` ทั้งใน `GET /api/readiness` และ `POST /heartbeat` (เก็บใน `booths.status_json`)
+- **ชั้นที่ 3 — Admin Dashboard Visibility & Force Update (`web/admin/src/components/ReleasesTab.tsx`)**:
+  - แสดงป้ายสถานะชัดเจนเมื่อรอหน้าตู้ว่าง (`"รอหน้าตู้ว่าง (จะอัปเดตอัตโนมัติเมื่อว่างครบ 5 นาที)"`) พร้อมเวลาที่ไม่มีการใช้งานล่าสุด
+  - เพิ่มปุ่ม **"บังคับอัปเดตทันที (Force Update)"** แยกชัดเจนสำหรับ Super Admin (พร้อมกล่องยืนยันว่าไม่มีลูกค้าอยู่หน้าตู้) เพื่อส่ง `emergencyUpdate: true` ข้ามเงื่อนไข `kioskIdle` ทันที
+- **หน้าจอแจ้งอัปเดตสำหรับลูกค้าบน Kiosk (`web/kiosk/src/components/OtaUpdatingModal.tsx`, `web/kiosk/src/App.tsx`, `web/kiosk/src/styles.css`, `src/bridge/index.mjs`, `scripts/windows-bootstrap.ps1`, `src/server/routes/releases.mjs`)**:
+  - เพิ่ม `POST /api/local/ota/progress` (loopback-only) ให้ `windows-bootstrap.ps1` ส่ง `%` ความคืบหน้าแบบเรียลไทม์มายัง Bridge พร้อมคำนวณเวลาคาดการณ์ (`estimateOtaEtaSeconds`) และส่งต่อผ่าน `GET /api/readiness` (`otaProgress`)
+  - แสดง Modal `"กำลังอัปเดตระบบตู้ถ่ายรูป"` พร้อม **หลอด Loading `0% → 100%`**, **เวลาคาดการณ์จนเสร็จ (~วินาที)**, 4 ขั้นตอน (`ดาวน์โหลด → ตรวจสอบ → ติดตั้ง & รีสตาร์ต → พร้อมใช้งาน`), poll ถี่ขึ้นทุก 1.5 วินาทีขณะอัปเดต, คงสถานะรีสตาร์ต `92%` แทนหน้าจอ Offline ตอน Bridge รีสตาร์ต และรีโหลดหน้า Kiosk อัตโนมัติเมื่อครบ `100%`
+  - ใน `scripts/windows-bootstrap.ps1`: เมื่อ `$sameVersion -and (-not $manifest.forceUpdate)` ยิง `POST /releases/ack` + `Send-OtaProgress -Status "completed"` ทันที (รองรับ alias `"completed"` → `'succeeded'` บนทั้ง Central และ Bridge เพื่อเคลียร์ `pendingUpdate` ไม่ให้วนซ้ำ), และปรับ `Write-Ok`/`Write-Info`/`Write-Warn`/`Write-Err`/`Write-Section` ให้เขียนลง stdout/stderr (`[Console]::Out/Error.WriteLine` + fallback `logs\ota-updater.log` โดยไม่ทำลาย return pipeline ของ PowerShell) ในโหมด `-NonInteractive` เพื่อให้ `logTail` บน Admin Dashboard เห็นข้อความจริงครบถ้วน
+- **Automated Tests & Browser QA**:
+  - เพิ่ม unit & integration tests ใน `tests/pricing-and-bridge.test.mjs` และ `tests/server.test.mjs` รวม **44 / 44 ผ่านทั้งหมด**
+  - ตรวจสอบหน้า Admin (`ReleasesTab`) และ Kiosk (`OtaUpdatingModal`) จริงใน Headless Chrome ทั้ง Desktop (`1280×800`) และ iPhone (`390×844`): **0 console/network errors, `overflowX === false`**
 
 ### 2026-12-07 — `v1.2.9` Hybrid Mode Real-Time DSLR Live View Auto-Fallback, Windows PS 5.1 UTF-8 BOM Fix & Cloudflare Tunnel Auto-Run
 **หัวข้อ:** ทำให้กล้อง Nikon D5000 + `digiCamControl 2.1.6.0` แสดงภาพสด Real-Time Live View ทันทีแม้ตั้งค่า `cameraMode: "hybrid"` โดยไม่มี Webcam เสียบอยู่, แก้ `ParserError` บน Windows PowerShell 5.1 ทั้งไฟล์ `.ps1` และ `/install.ps1`, พร้อม Cloudflare Tunnel Auto-Run + แชร์ลิงก์/รีโมทขึ้นหน้า Admin Dashboard

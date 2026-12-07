@@ -1359,3 +1359,207 @@ input {
     max-height: 30vh;
   }
 }
+
+/* --- Customer-Facing OTA Updating Modal --- */
+.ota-modal-mask {
+  z-index: 130;
+  background: rgba(10, 14, 24, 0.78);
+  backdrop-filter: blur(10px);
+}
+
+.ota-modal-card {
+  max-width: 560px;
+  padding: 32px 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.ota-modal-icon {
+  width: 68px;
+  height: 68px;
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--kb-primary, #18181b) 14%, transparent);
+  color: var(--kb-primary, #18181b);
+  display: grid;
+  place-items: center;
+}
+
+@keyframes otaSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ota-spin {
+  animation: otaSpin 1.6s linear infinite;
+}
+
+.ota-modal-eyebrow-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ota-version-pill {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--kb-primary, #18181b) 12%, transparent);
+  color: var(--kb-primary, #18181b);
+}
+
+.ota-modal-title {
+  margin: 0;
+  font-size: clamp(22px, 3vw, 28px);
+  line-height: 1.25;
+}
+
+.ota-modal-subtitle {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.5;
+  opacity: 0.82;
+  max-width: 460px;
+}
+
+.ota-progress-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.ota-eta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 13.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--kb-primary, #18181b) 10%, transparent);
+  color: var(--kb-text);
+}
+
+.ota-pct-num {
+  font-size: 26px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: var(--kb-primary, #18181b);
+}
+
+.ota-bar-track {
+  width: 100%;
+  height: 16px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--kb-text, #18181b) 12%, transparent);
+  overflow: hidden;
+  position: relative;
+}
+
+@keyframes otaShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.ota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--kb-primary, #18181b) 0%,
+    color-mix(in srgb, var(--kb-primary, #18181b) 72%, #ffffff) 50%,
+    var(--kb-primary, #18181b) 100%
+  );
+  background-size: 200% 100%;
+  animation: otaShimmer 2.2s linear infinite;
+  transition: width 0.45s ease;
+}
+
+.ota-bar-fill.done {
+  background: #16a34a;
+  animation: none;
+}
+
+.ota-stage-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ota-stage-pill {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 6px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--kb-border);
+  opacity: 0.5;
+}
+
+.ota-stage-pill.active {
+  opacity: 1;
+  border-color: var(--kb-primary, #18181b);
+  background: color-mix(in srgb, var(--kb-primary, #18181b) 10%, transparent);
+}
+
+.ota-stage-pill.done {
+  opacity: 0.9;
+  border-color: #16a34a;
+  color: #15803d;
+}
+
+.ota-stage-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--kb-text, #18181b) 12%, transparent);
+  display: inline-grid;
+  place-items: center;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.ota-stage-pill.active .ota-stage-dot {
+  background: var(--kb-primary, #18181b);
+  color: var(--kb-primary-fg, #ffffff);
+}
+
+.ota-stage-pill.done .ota-stage-dot {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.ota-step-message {
+  font-size: 13px;
+  opacity: 0.72;
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+@media (max-width: 520px) {
+  .ota-modal-card {
+    padding: 24px 18px;
+  }
+  .ota-stage-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

@@ -2755,17 +2755,36 @@ test('central fleet OTA push, rollback, status/ack incident recovery, RBAC isola
   assert.equal(rollbackPush.updatedCount, 2);
   assert.equal(rollbackPush.emergency, true);
 
-  // Heartbeat delivers pendingUpdate + emergencyUpdate + targetReleaseId
+  // Heartbeat delivers pendingUpdate + emergencyUpdate + targetReleaseId and persists stale-idle OTA telemetry
   const hbA = await (
     await fetch(`${env.baseUrl}/api/booths/booth-ota-a/heartbeat`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${boothAToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cameraReady: true, printerReady: true, bridgeVersion: '1.2.5' }),
+      body: JSON.stringify({
+        cameraReady: true,
+        printerReady: true,
+        bridgeVersion: '1.2.5',
+        kioskIdle: false,
+        kioskScreen: 'capture',
+        lastKioskActivityAt: '2026-12-07T10:00:00.000Z',
+        otaWaitReason: 'waiting_kiosk_idle',
+        otaStaleIdleMs: 300000,
+      }),
     })
   ).json();
   assert.equal(hbA.pendingUpdate, true);
   assert.equal(hbA.emergencyUpdate, true);
   assert.equal(hbA.targetReleaseId, rel1.release.id);
+
+  const adminBooths = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, { headers: adminHeaders })
+  ).json();
+  const boothARow = adminBooths.find((b) => b.id === 'booth-ota-a');
+  assert.equal(boothARow.hardwareStatus.kioskIdle, false);
+  assert.equal(boothARow.hardwareStatus.kioskScreen, 'capture');
+  assert.equal(boothARow.hardwareStatus.lastKioskActivityAt, '2026-12-07T10:00:00.000Z');
+  assert.equal(boothARow.hardwareStatus.otaWaitReason, 'waiting_kiosk_idle');
+  assert.equal(boothARow.hardwareStatus.otaStaleIdleMs, 300000);
 
   // 4. Booth reports OTA progress -> rolled_back (clears target_release_id + opens ota_rolled_back incident) -> ack (auto-resolves!)
   const badStatusRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/releases/status`, {
@@ -2848,6 +2867,29 @@ test('central fleet OTA push, rollback, status/ack incident recovery, RBAC isola
   assert.equal(boothBView.otaProgress, 5);
   assert.match(boothBView.otaMessage, /AUTO_OTA_UPDATE=false/);
   assert.equal(boothBView.targetReleaseEmergency, true);
+
+  // Booth reporting status='completed' (same-version short-circuit) maps to 'succeeded' and clears pendingUpdate immediately
+  const compStatusRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-b/releases/status`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothBToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      status: 'completed',
+      progress: 100,
+      message: 'เครื่องตู้เป็นเวอร์ชันล่าสุดแล้ว',
+      releaseId: rel1.release.id,
+      version: '1.2.4',
+    }),
+  });
+  assert.equal(compStatusRes.status, 200);
+  const compRow = env.db
+    .prepare(
+      `SELECT target_release_id, target_release_emergency, ota_status, ota_progress FROM booths WHERE id = 'booth-ota-b'`,
+    )
+    .get();
+  assert.equal(compRow.target_release_id, null);
+  assert.equal(compRow.target_release_emergency, 0);
+  assert.equal(compRow.ota_status, 'succeeded');
+  assert.equal(compRow.ota_progress, 100);
 
   // Subsequent successful OTA ack resolves the incident and sets ota_status = 'succeeded' + ota_progress = 100
   const ackRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/releases/ack`, {

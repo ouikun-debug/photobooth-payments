@@ -525,6 +525,8 @@ export function mountReleaseRoutes(
     'downloading',
     'verifying',
     'restarting',
+    'succeeded',
+    'completed',
     'rolled_back',
     'failed',
   ]);
@@ -533,6 +535,7 @@ export function mountReleaseRoutes(
     downloading: 25,
     verifying: 65,
     restarting: 90,
+    succeeded: 100,
     rolled_back: 0,
     failed: 0,
   };
@@ -541,16 +544,18 @@ export function mountReleaseRoutes(
     downloading: 'กำลังดาวน์โหลดไฟล์อัปเดต...',
     verifying: 'กำลังตรวจสอบ SHA-256 และติดตั้งไฟล์...',
     restarting: 'กำลังรีสตาร์ตโปรแกรม & ทดสอบสุขภาพ...',
+    succeeded: 'อัปเดตสำเร็จพร้อมใช้งาน',
     rolled_back: 'Rollback กลับเวอร์ชันเดิมอัตโนมัติ',
     failed: 'อัปเดตล้มเหลว',
   };
   boothRel.post('/releases/status', (req, res) => {
-    const status = String(req.body?.status || '')
+    const rawStatus = String(req.body?.status || '')
       .trim()
       .toLowerCase();
-    if (!VALID_OTA_PROGRESS.has(status)) {
+    if (!VALID_OTA_PROGRESS.has(rawStatus)) {
       return res.status(400).json({ error: 'invalid_ota_status' });
     }
+    const status = rawStatus === 'completed' ? 'succeeded' : rawStatus;
     const errText = typeof req.body?.error === 'string' ? req.body.error.trim().slice(0, 400) : '';
     const releaseId = typeof req.body?.releaseId === 'string' ? req.body.releaseId.trim().slice(0, 80) : null;
     const version = typeof req.body?.version === 'string' ? req.body.version.trim().slice(0, 48) : null;
@@ -592,6 +597,12 @@ export function mountReleaseRoutes(
           occurredAt: updatedAt,
         });
       }
+    } else if (status === 'succeeded') {
+      db.prepare(
+        `UPDATE booths
+         SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'succeeded', ota_progress = 100, ota_message = ?, ota_error = '', ota_updated_at = ?
+         WHERE id = ?`,
+      ).run(message, updatedAt, req.booth.id);
     } else {
       db.prepare(
         `UPDATE booths SET ota_status = ?, ota_progress = ?, ota_message = ?, ota_error = '', ota_updated_at = ? WHERE id = ?`,

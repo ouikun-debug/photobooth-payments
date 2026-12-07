@@ -3,6 +3,7 @@ import { Camera, SwitchCamera } from 'lucide-react';
 import { bridgeApi } from '../api';
 import { reportKioskEvent } from '../utils/telemetry';
 import { playCountdownBeep, playShutterSound } from '../utils/sound';
+import { notifyKioskActivity } from '../utils/inactivity';
 import { DslrLiveViewCanvas } from './DslrLiveViewCanvas';
 import type { BoothConfig } from '../../../shared/types';
 
@@ -237,8 +238,10 @@ export function CaptureStudio({
         }
         setCountdown(null);
         setFlash(true);
+        notifyKioskActivity();
         playShutterSound(soundEnabled);
         const photoDataUrl = await grabSingleFrame();
+        notifyKioskActivity();
         photosRef.current[slotIdx] = photoDataUrl;
         setCapturedThumbs([...photosRef.current]);
         await new Promise((r) => setTimeout(r, 200));

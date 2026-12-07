@@ -230,12 +230,27 @@ export interface HardwareInventoryReport {
   diagnosis: HardwareDiagnosisItem[];
 }
 
+export interface BridgeOtaProgress {
+  active: boolean;
+  status: BoothOtaStatus;
+  progress: number;
+  message: string;
+  targetVersion: string | null;
+  startedAt: string | null;
+  etaSeconds: number | null;
+}
+
 export interface BridgeReadiness {
   ready: boolean;
   setupRequired?: boolean;
   maintenancePaused?: boolean;
   maintenanceMessage?: string | null;
   kioskIdle?: boolean;
+  kioskScreen?: string;
+  lastKioskActivityAt?: string | null;
+  otaWaitReason?: string | null;
+  otaStaleIdleMs?: number;
+  otaProgress?: BridgeOtaProgress | null;
   centralReachable: boolean;
   dslrReachable: boolean;
   printerConfigured: boolean;

@@ -12,6 +12,13 @@ import { createEnvStore } from './env-store.mjs';
 import { createBoothTelemetry } from './telemetry.mjs';
 import { createHardwareDiagnostics } from './diagnostics.mjs';
 import { createWindowsOtaRunner } from './ota-runner.mjs';
+import {
+  DEFAULT_OTA_ABANDONED_SESSION_MS,
+  DEFAULT_OTA_STALE_IDLE_MS,
+  estimateOtaEtaSeconds,
+  evaluateOtaEligibility,
+  parseDurationMs,
+} from './ota-eligibility.mjs';
 import { createCfTunnelManager } from './cf-tunnel.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -152,8 +159,131 @@ let lastReportedOtaBlock = '';
 let centralMaintenance = { paused: false, pausePaymentsOnly: true, message: '', scope: 'none' };
 let kioskScreen = 'welcome';
 let lastKioskScreenAt = 0;
+let lastKioskActivityAt = Date.now();
+let lastKioskIdleState = true;
 let latestReleaseInfo = null;
 let lastOtaCheckAt = null;
+
+function touchKioskActivity() {
+  lastKioskActivityAt = Date.now();
+}
+
+function getOtaStaleIdleMs() {
+  return parseDurationMs(
+    process.env.OTA_STALE_IDLE_MS || runtimeEnv.OTA_STALE_IDLE_MS,
+    DEFAULT_OTA_STALE_IDLE_MS,
+    1000,
+  );
+}
+
+function getOtaAbandonedSessionMs() {
+  return parseDurationMs(
+    process.env.OTA_ABANDONED_SESSION_MS || runtimeEnv.OTA_ABANDONED_SESSION_MS,
+    DEFAULT_OTA_ABANDONED_SESSION_MS,
+    1000,
+  );
+}
+
+function computeKioskIdle(now = Date.now()) {
+  return (
+    !activeOrderId && (kioskScreen === 'welcome' || !lastKioskScreenAt || now - lastKioskScreenAt > 60_000)
+  );
+}
+
+const VALID_LOCAL_OTA_STATUSES = new Set([
+  'idle',
+  'queued',
+  'downloading',
+  'verifying',
+  'restarting',
+  'succeeded',
+  'rolled_back',
+  'failed',
+]);
+const ACTIVE_LOCAL_OTA_STATUSES = new Set(['downloading', 'verifying', 'restarting']);
+const OTA_PROGRESS_STALE_TTL_MS = 3 * 60 * 1000;
+
+let otaLiveProgress = {
+  active: false,
+  status: 'idle',
+  progress: 0,
+  message: '',
+  targetVersion: null,
+  startedAt: 0,
+  updatedAt: 0,
+};
+
+function updateOtaLiveProgress({ status, progress, message, version } = {}) {
+  const now = Date.now();
+  const safeStatus = VALID_LOCAL_OTA_STATUSES.has(status) ? status : 'downloading';
+  const isActive = ACTIVE_LOCAL_OTA_STATUSES.has(safeStatus);
+  const nextProgress =
+    typeof progress === 'number' && Number.isFinite(progress)
+      ? Math.max(0, Math.min(100, Math.round(progress)))
+      : safeStatus === 'succeeded'
+        ? 100
+        : isActive
+          ? otaLiveProgress.progress || 10
+          : 0;
+  otaLiveProgress = {
+    active: isActive,
+    status: safeStatus,
+    progress: nextProgress,
+    message: typeof message === 'string' ? message.trim().slice(0, 240) : otaLiveProgress.message,
+    targetVersion:
+      typeof version === 'string' && version.trim()
+        ? version.trim().slice(0, 32)
+        : isActive
+          ? otaLiveProgress.targetVersion || latestReleaseInfo?.version || null
+          : null,
+    startedAt: isActive ? otaLiveProgress.startedAt || now : 0,
+    updatedAt: now,
+  };
+}
+
+function getPublicOtaProgress(now = Date.now()) {
+  if (
+    otaLiveProgress.active &&
+    otaLiveProgress.updatedAt > 0 &&
+    now - otaLiveProgress.updatedAt > OTA_PROGRESS_STALE_TTL_MS
+  ) {
+    otaLiveProgress = {
+      active: false,
+      status: 'idle',
+      progress: 0,
+      message: '',
+      targetVersion: null,
+      startedAt: 0,
+      updatedAt: now,
+    };
+  }
+  if (!otaLiveProgress.active) {
+    return {
+      active: false,
+      status: otaLiveProgress.status,
+      progress: otaLiveProgress.progress,
+      message: otaLiveProgress.message,
+      targetVersion: otaLiveProgress.targetVersion,
+      startedAt: null,
+      etaSeconds: null,
+    };
+  }
+  return {
+    active: true,
+    status: otaLiveProgress.status,
+    progress: otaLiveProgress.progress,
+    message: otaLiveProgress.message || 'กำลังอัปเดตระบบตู้ถ่ายรูป...',
+    targetVersion: otaLiveProgress.targetVersion,
+    startedAt: otaLiveProgress.startedAt ? new Date(otaLiveProgress.startedAt).toISOString() : null,
+    etaSeconds: estimateOtaEtaSeconds({
+      progress: otaLiveProgress.progress,
+      status: otaLiveProgress.status,
+      startedAt: otaLiveProgress.startedAt,
+      now,
+    }),
+  };
+}
+
 const otaRunner = createWindowsOtaRunner({
   repoRoot,
   onFailure: ({
@@ -165,6 +295,11 @@ const otaRunner = createWindowsOtaRunner({
     nextRetryAt,
     nonFatal,
   }) => {
+    updateOtaLiveProgress({
+      status: nonFatal ? 'idle' : 'failed',
+      progress: 0,
+      message: '',
+    });
     telemetry.record({
       category: 'ota',
       severity: nonFatal ? 'warn' : 'error',
@@ -478,10 +613,19 @@ async function checkOtaManifest() {
 }
 
 function spawnWindowsOtaUpdater({ manual = false } = {}) {
-  return otaRunner.start({
+  const result = otaRunner.start({
     targetReleaseId,
     manual,
   });
+  if (result.ok) {
+    updateOtaLiveProgress({
+      status: 'downloading',
+      progress: 10,
+      message: 'กำลังเตรียมดาวน์โหลดเวอร์ชันใหม่...',
+      version: latestReleaseInfo?.version || undefined,
+    });
+  }
+  return result;
 }
 
 let listenPort = port;
@@ -680,6 +824,27 @@ app.post('/api/local/ota/apply', requireSetupUnlock, (_req, res) => {
   return res.status(202).json(result);
 });
 
+// Loopback-only OTA live progress feed pushed by scripts/windows-bootstrap.ps1 so Kiosk UI can show
+// a customer-facing loading bar + ETA modal while the update downloads/verifies/installs.
+app.post('/api/local/ota/progress', (req, res) => {
+  if (req.isTunnelRequest) {
+    return res.status(403).json({ error: 'loopback_only' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const rawStatus = typeof body.status === 'string' ? body.status.trim().toLowerCase() : '';
+  const status = rawStatus === 'completed' ? 'succeeded' : rawStatus;
+  if (!VALID_LOCAL_OTA_STATUSES.has(status)) {
+    return res.status(400).json({ error: 'invalid_ota_status' });
+  }
+  updateOtaLiveProgress({
+    status,
+    progress: typeof body.progress === 'number' ? body.progress : undefined,
+    message: typeof body.message === 'string' ? body.message : undefined,
+    version: typeof body.version === 'string' ? body.version : undefined,
+  });
+  return res.json({ ok: true, otaProgress: getPublicOtaProgress() });
+});
+
 // Kiosk SPA telemetry & crash reporting (loopback only)
 app.post('/api/local/events', (req, res) => {
   const rawList = Array.isArray(req.body?.events) ? req.body.events : req.body ? [req.body] : [];
@@ -700,6 +865,9 @@ app.post('/api/local/events', (req, res) => {
     });
     if (cat === 'camera' && ['camera_lost', 'camera_error', 'dslr_capture_failed'].includes(code)) {
       shouldScanHardware = true;
+    }
+    if (!['system', 'ota'].includes(cat) && code !== 'idle_reset') {
+      touchKioskActivity();
     }
     recorded += 1;
   }
@@ -785,14 +953,19 @@ const VALID_KIOSK_SCREENS = new Set([
   'capture',
   'review',
   'result',
+  'setup',
 ]);
 
 app.get('/api/readiness', async (req, res) => {
   clearStaleActiveOrder();
+  const now = Date.now();
   const reportedScreen = typeof req.query?.screen === 'string' ? req.query.screen.trim().toLowerCase() : '';
   if (VALID_KIOSK_SCREENS.has(reportedScreen)) {
-    kioskScreen = reportedScreen;
-    lastKioskScreenAt = Date.now();
+    if (reportedScreen !== kioskScreen) {
+      kioskScreen = reportedScreen;
+      touchKioskActivity();
+    }
+    lastKioskScreenAt = now;
   }
   const configured = isConfiguredEnv(runtimeEnv);
   const cameraMode = latestBootstrap?.config?.studio?.cameraMode || 'webrtc';
@@ -820,9 +993,11 @@ app.get('/api/readiness', async (req, res) => {
   }
 
   const maintenancePaused = Boolean(centralMaintenance?.paused);
+  const otaProgress = getPublicOtaProgress(now);
   let reason = null;
   if (!configured) reason = 'ยังไม่ได้ตั้งค่าการเชื่อมต่อเครื่องตู้ (BOOTH_ID / BOOTH_TOKEN)';
   else if (!centralReachable) reason = 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์กลางได้ กรุณาตรวจสอบอินเทอร์เน็ต';
+  else if (otaProgress.active) reason = otaProgress.message || 'กำลังอัปเดตระบบตู้ถ่ายรูป กรุณารอสักครู่';
   else if (maintenancePaused) reason = centralMaintenance.message || 'ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่';
   else if (cameraMode === 'dslr' && !dslrStatus.ready) {
     reason = dslrStatus.webserverReachable
@@ -830,17 +1005,42 @@ app.get('/api/readiness', async (req, res) => {
       : 'กล้อง DSLR ไม่พร้อมใช้งาน (ไม่พบ digiCamControl Webserver พอร์ต 5513)';
   }
 
-  const kioskIdle =
-    !activeOrderId &&
-    (kioskScreen === 'welcome' || !lastKioskScreenAt || Date.now() - lastKioskScreenAt > 60_000);
+  const kioskIdle = computeKioskIdle(now);
+  if (kioskIdle !== lastKioskIdleState) {
+    lastKioskIdleState = kioskIdle;
+    touchKioskActivity();
+  }
+  const staleIdleMs = getOtaStaleIdleMs();
+  const otaEligibility = evaluateOtaEligibility({
+    pendingUpdate,
+    emergencyUpdate,
+    autoOtaUpdate: runtimeEnv.AUTO_OTA_UPDATE !== 'false',
+    platform: process.platform,
+    kioskIdle,
+    kioskScreen,
+    activeOrderId,
+    lastKioskActivityAt,
+    now,
+    staleIdleMs,
+    abandonedSessionMs: getOtaAbandonedSessionMs(),
+  });
 
   return res.json({
     ready:
-      configured && centralReachable && !maintenancePaused && (cameraMode !== 'dslr' || dslrStatus.ready),
+      configured &&
+      centralReachable &&
+      !otaProgress.active &&
+      !maintenancePaused &&
+      (cameraMode !== 'dslr' || dslrStatus.ready),
     setupRequired: !configured,
     maintenancePaused,
     maintenanceMessage: maintenancePaused ? centralMaintenance.message || '' : null,
     kioskIdle,
+    kioskScreen,
+    lastKioskActivityAt: new Date(lastKioskActivityAt).toISOString(),
+    otaWaitReason: otaEligibility.otaWaitReason,
+    otaStaleIdleMs: staleIdleMs,
+    otaProgress,
     centralReachable,
     dslrReachable: dslrStatus.ready,
     dslrWebserverReachable: Boolean(dslrStatus.webserverReachable),
@@ -886,6 +1086,7 @@ app.get('/api/bootstrap', async (_req, res) => {
 // Proxy Voucher Preview
 app.post('/api/vouchers/preview', async (req, res) => {
   if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
+  touchKioskActivity();
   try {
     const data = await centralClient.request(centralClient.boothPath('/vouchers/preview'), {
       method: 'POST',
@@ -941,6 +1142,7 @@ app.post('/api/orders', async (req, res) => {
     });
     activeOrderId = data.orderId;
     activeOrderStartedAt = Date.now();
+    touchKioskActivity();
     return res.status(201).json(data);
   } catch (err) {
     return res.status(err.status || 502).json({ error: err.message });
@@ -950,6 +1152,7 @@ app.post('/api/orders', async (req, res) => {
 // Explicitly clear any stuck local session lock (cancels pending Stripe QR on Central safely first)
 app.post('/api/session/clear', async (_req, res) => {
   const result = await reconcileOrClearActiveOrder({ cancelIfPending: true, forceClear: true });
+  touchKioskActivity();
   return res.json({
     ok: true,
     cleared: result.cleared,
@@ -985,6 +1188,7 @@ app.post('/api/orders/:orderId/start', async (req, res) => {
     );
     activeOrderId = req.params.orderId;
     activeOrderStartedAt = Date.now();
+    touchKioskActivity();
     return res.json(data);
   } catch (err) {
     return res.status(err.status || 502).json({ error: err.message });
@@ -993,6 +1197,7 @@ app.post('/api/orders/:orderId/start', async (req, res) => {
 
 app.delete('/api/orders/:orderId', async (req, res) => {
   if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
+  touchKioskActivity();
   try {
     const data = await centralClient.request(
       centralClient.boothPath(`/orders/${encodeURIComponent(req.params.orderId)}`),
@@ -1020,6 +1225,7 @@ app.delete('/api/orders/:orderId', async (req, res) => {
 
 app.post('/api/orders/:orderId/status', async (req, res) => {
   if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
+  touchKioskActivity();
   const apiPath = centralClient.boothPath(`/orders/${encodeURIComponent(req.params.orderId)}/status`);
   if (['completed', 'failed'].includes(req.body?.status) && activeOrderId === req.params.orderId) {
     activeOrderId = null;
@@ -1095,6 +1301,7 @@ app.post('/api/camera/liveview/stop', async (_req, res) => {
 
 // Hybrid DSLR capture endpoint
 app.post('/api/camera/capture', async (_req, res) => {
+  touchKioskActivity();
   try {
     const result = await dslrAdapter.capturePhoto();
     return res.json(result);
@@ -1112,6 +1319,7 @@ app.post('/api/camera/capture', async (_req, res) => {
 
 // Silent Windows print endpoint
 app.post('/api/print', async (req, res) => {
+  touchKioskActivity();
   const printerCfg = latestBootstrap?.config?.printer || {};
   if (printerCfg.enabled === false) {
     return res.json({ status: 'skipped', reason: 'printer_disabled' });
@@ -1167,6 +1375,7 @@ app.post('/api/print', async (req, res) => {
 // Upload final composite/GIF/photos to Central Server (with local disk retry fallback)
 app.post('/api/sessions', async (req, res) => {
   if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
+  touchKioskActivity();
   const apiPath = centralClient.boothPath('/sessions');
   if (req.body?.orderId && activeOrderId === req.body.orderId) {
     activeOrderId = null;
@@ -1298,9 +1507,23 @@ async function syncHeartbeat() {
     }
 
     clearStaleActiveOrder();
-    const isKioskIdleBeforeHb =
-      !activeOrderId &&
-      (kioskScreen === 'welcome' || !lastKioskScreenAt || Date.now() - lastKioskScreenAt > 60_000);
+    const hbNow = Date.now();
+    const isKioskIdleBeforeHb = computeKioskIdle(hbNow);
+    const staleIdleMs = getOtaStaleIdleMs();
+    const abandonedSessionMs = getOtaAbandonedSessionMs();
+    const preHbEligibility = evaluateOtaEligibility({
+      pendingUpdate,
+      emergencyUpdate,
+      autoOtaUpdate: runtimeEnv.AUTO_OTA_UPDATE !== 'false',
+      platform: process.platform,
+      kioskIdle: isKioskIdleBeforeHb,
+      kioskScreen,
+      activeOrderId,
+      lastKioskActivityAt,
+      now: hbNow,
+      staleIdleMs,
+      abandonedSessionMs,
+    });
     const hb = await centralClient.request(centralClient.boothPath('/heartbeat'), {
       method: 'POST',
       body: {
@@ -1309,6 +1532,9 @@ async function syncHeartbeat() {
         activeOrderId,
         kioskIdle: isKioskIdleBeforeHb,
         kioskScreen,
+        lastKioskActivityAt: new Date(lastKioskActivityAt).toISOString(),
+        otaWaitReason: preHbEligibility.otaWaitReason,
+        otaStaleIdleMs: staleIdleMs,
         autoOtaUpdate: runtimeEnv.AUTO_OTA_UPDATE !== 'false',
         platform: process.platform,
         bridgeVersion: buildInfo.commit ? `${buildInfo.version}+${buildInfo.commit}` : buildInfo.version,
@@ -1353,24 +1579,50 @@ async function syncHeartbeat() {
           forceClear: false,
         }).catch(() => {});
       }
-      const isKioskIdle =
-        !activeOrderId &&
-        (kioskScreen === 'welcome' || !lastKioskScreenAt || Date.now() - lastKioskScreenAt > 60_000);
-      const canRunNow = emergencyUpdate ? !activeOrderId : isKioskIdle;
-      const autoOtaAllowed = runtimeEnv.AUTO_OTA_UPDATE !== 'false' || emergencyUpdate;
+      const otaNow = Date.now();
+      const isKioskIdle = computeKioskIdle(otaNow);
+      const eligibility = evaluateOtaEligibility({
+        pendingUpdate,
+        emergencyUpdate,
+        autoOtaUpdate: runtimeEnv.AUTO_OTA_UPDATE !== 'false',
+        platform: process.platform,
+        kioskIdle: isKioskIdle,
+        kioskScreen,
+        activeOrderId,
+        lastKioskActivityAt,
+        now: otaNow,
+        staleIdleMs,
+        abandonedSessionMs,
+      });
 
-      let blockReason = '';
-      if (process.platform !== 'win32') {
-        blockReason = `เครื่องนี้เป็น ${process.platform} (รองรับ OTA อัตโนมัติเฉพาะ Windows)`;
-      } else if (!autoOtaAllowed) {
-        blockReason = 'ตู้ปิด Auto-OTA ไว้ (AUTO_OTA_UPDATE=false) — กด "อัปเดตทันที" เพื่อบังคับเริ่ม';
-      } else if (activeOrderId) {
-        blockReason = `มีลูกค้ากำลังใช้งานอยู่ (Order ${activeOrderId.slice(0, 8)}) · จะอัปเดตทันทีที่ถ่ายเสร็จ`;
-      } else if (!canRunNow) {
-        blockReason = `หน้าจอกำลังเปิดหน้า "${kioskScreen}" · จะอัปเดตทันทีที่กลับหน้าแรก (หรือกด "อัปเดตทันที")`;
-      }
+      let blockReason = eligibility.eligible ? '' : eligibility.blockReason;
 
-      if (!blockReason) {
+      if (eligibility.eligible) {
+        if (eligibility.staleIdleOverride) {
+          const inactiveMins = Math.round(eligibility.inactiveMs / 60_000);
+          telemetry.record({
+            category: 'system',
+            severity: 'warn',
+            code: 'ota_stale_idle_override',
+            message: eligibility.abandonedSessionOverride
+              ? `ไม่มีการใช้งานหน้าตู้ครบ ${inactiveMins} นาที (ค้างเซสชัน Order ${String(activeOrderId).slice(0, 8)}) — ปลดล็อกและเริ่มอัปเดต OTA อัตโนมัติ`
+              : `หน้าตู้ค้างที่ "${kioskScreen}" โดยไม่มีการใช้งานครบ ${inactiveMins} นาที — เริ่มอัปเดต OTA อัตโนมัติ`,
+            metadata: {
+              kioskScreen,
+              inactiveMs: eligibility.inactiveMs,
+              abandonedOrderId: eligibility.abandonedSessionOverride ? activeOrderId : null,
+              targetReleaseId,
+            },
+          });
+        }
+
+        // Clear any stuck/abandoned local order lock before spawning PowerShell so
+        // windows-bootstrap.ps1's readiness safety check does not abort an approved OTA.
+        if ((emergencyUpdate || eligibility.abandonedSessionOverride) && activeOrderId) {
+          activeOrderId = null;
+          activeOrderStartedAt = 0;
+        }
+
         const otaResult = spawnWindowsOtaUpdater({ manual: emergencyUpdate });
         if (otaResult.ok) {
           lastReportedOtaBlock = '';
@@ -1378,9 +1630,16 @@ async function syncHeartbeat() {
             category: 'ota',
             severity: 'info',
             code: 'auto_ota_triggered',
-            message: `เริ่มอัปเดต OTA${emergencyUpdate ? ' (ทันที)' : ''} อัตโนมัติ (target ${targetReleaseId || 'latest'})`,
+            message: `เริ่มอัปเดต OTA${emergencyUpdate ? ' (บังคับทันที)' : eligibility.staleIdleOverride ? ' (ว่างเกินกำหนด)' : ''} อัตโนมัติ (target ${targetReleaseId || 'latest'})`,
           });
-          console.log(JSON.stringify({ event: 'auto_ota_triggered', targetReleaseId, emergencyUpdate }));
+          console.log(
+            JSON.stringify({
+              event: 'auto_ota_triggered',
+              targetReleaseId,
+              emergencyUpdate,
+              staleIdleOverride: eligibility.staleIdleOverride,
+            }),
+          );
           // Immediately notify Central (10%) so Admin UI shows live progress before PowerShell cold-starts
           void centralClient
             .request(centralClient.boothPath('/releases/status'), {

@@ -62,6 +62,9 @@ interface BoothFleetRow {
     activeOrderId?: string | null;
     kioskIdle?: boolean;
     kioskScreen?: string;
+    lastKioskActivityAt?: string | null;
+    otaWaitReason?: string | null;
+    otaStaleIdleMs?: number;
     autoOtaUpdate?: boolean;
     platform?: string;
   };
@@ -123,13 +126,24 @@ function getOtaStuckDiagnosis(b: BoothFleetRow): { severity: 'danger' | 'warn'; 
   if (b.hardwareStatus?.activeOrderId) {
     return {
       severity: 'warn',
-      text: `กำลังมีลูกค้าใช้งานอยู่ (Order ${b.hardwareStatus.activeOrderId.slice(0, 8)}) — จะเริ่มอัปเดตทันทีที่จบ`,
+      text: `กำลังมีลูกค้าใช้งานอยู่ (Order ${b.hardwareStatus.activeOrderId.slice(0, 8)}) — จะเริ่มอัปเดตทันทีที่จบ หรืออัตโนมัติหากไม่มีการใช้งานครบ 15 นาที`,
     };
   }
   if (b.hardwareStatus?.autoOtaUpdate === false && !b.targetReleaseEmergency) {
     return {
       severity: 'warn',
-      text: 'ตู้ปิด Auto-OTA ไว้ — กดปุ่ม "อัปเดตทันที" เพื่อบังคับเริ่มเลย',
+      text: 'ตู้ปิด Auto-OTA ไว้ — กดปุ่ม "บังคับอัปเดตทันที (Force Update)" เพื่อเริ่มเลย',
+    };
+  }
+  if (b.hardwareStatus?.kioskIdle === false && !b.targetReleaseEmergency) {
+    const staleMins = Math.max(1, Math.round((b.hardwareStatus.otaStaleIdleMs || 5 * 60 * 1000) / 60_000));
+    const actAgo = b.hardwareStatus.lastKioskActivityAt
+      ? formatAgoTh(b.hardwareStatus.lastKioskActivityAt).text
+      : '';
+    const screenLabel = b.hardwareStatus.kioskScreen ? `หน้า "${b.hardwareStatus.kioskScreen}"` : 'หน้าจอไม่ว่าง';
+    return {
+      severity: 'warn',
+      text: `รอหน้าตู้ว่าง (${screenLabel}${actAgo ? ` · กิจกรรมล่าสุด ${actAgo}` : ''}) — จะอัปเดตอัตโนมัติเมื่อว่างครบ ${staleMins} นาที หรือกด "บังคับอัปเดตทันที (Force Update)"`,
     };
   }
   const queuedSec = b.otaUpdatedAt
@@ -138,7 +152,7 @@ function getOtaStuckDiagnosis(b: BoothFleetRow): { severity: 'danger' | 'warn'; 
   if (queuedSec > 35 && !b.otaMessage) {
     return {
       severity: 'warn',
-      text: 'ตู้ยังไม่เริ่มอัปเดตเกิน 35 วิ (อาจปิด Auto-OTA หรือหน้าจอยังไม่ว่าง) — ลองกด "อัปเดตทันที"',
+      text: 'ตู้ยังไม่เริ่มอัปเดตเกิน 35 วิ (อาจปิด Auto-OTA หรือหน้าจอยังไม่ว่าง) — ลองกด "บังคับอัปเดตทันที (Force Update)"',
     };
   }
   return null;
@@ -151,13 +165,26 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-function renderOtaStatusBadge(status?: BoothOtaStatus, emergency?: boolean, progress?: number) {
+function renderOtaStatusBadge(b: BoothFleetRow, progress?: number) {
+  const status = b.otaStatus;
+  const emergency = b.targetReleaseEmergency;
   const pctSuffix = typeof progress === 'number' && progress > 0 && progress < 100 ? ` · ${progress}%` : '';
+  const staleMins = Math.max(1, Math.round((b.hardwareStatus?.otaStaleIdleMs || 5 * 60 * 1000) / 60_000));
+  const waitingIdle =
+    Boolean(b.targetReleaseId) &&
+    !emergency &&
+    b.hardwareStatus?.kioskIdle === false &&
+    (!status || status === 'queued' || status === 'idle');
+
+  if (waitingIdle) {
+    return <span className="badge warn">รอหน้าตู้ว่าง (จะอัปเดตอัตโนมัติเมื่อว่างครบ {staleMins} นาที)</span>;
+  }
+
   switch (status) {
     case 'queued':
       return (
         <span className="badge warn">
-          {emergency ? `กำลังส่งคำสั่งอัปเดตทันที${pctSuffix}` : `รอตู้รับคำสั่ง${pctSuffix}`}
+          {emergency ? `กำลังบังคับอัปเดตทันที${pctSuffix}` : `รอตู้รับคำสั่ง${pctSuffix}`}
         </span>
       );
     case 'downloading':
@@ -198,7 +225,7 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
   const [boothTargetPick, setBoothTargetPick] = useState<Record<string, string>>({});
 
   // Upload form state
-  const [version, setVersion] = useState('1.2.7');
+  const [version, setVersion] = useState('1.2.10');
   const [channel, setChannel] = useState<'stable' | 'beta'>('stable');
   const [commitSha, setCommitSha] = useState('');
   const [releaseNotes, setReleaseNotes] = useState('');
@@ -441,7 +468,7 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
       setNotice(
         clear
           ? `ยกเลิกคำสั่งรออัปเดตของ ${boothId} แล้ว`
-          : `ส่งคำสั่งอัปเดตทันที${res.version ? `เป็น v${res.version}` : ''} ให้ ${boothId} แล้ว — ระบบจะแสดง % ความคืบหน้าแบบเรียลไทม์`,
+          : `${emergency && isSuperAdmin ? 'ส่งคำสั่งบังคับอัปเดตทันที (Force Update)' : 'ส่งคำสั่งอัปเดต'}${res.version ? `เป็น v${res.version}` : ''} ให้ ${boothId} แล้ว — ระบบจะแสดง % ความคืบหน้าแบบเรียลไทม์`,
       );
       await loadAll(false);
     } catch (err) {
@@ -449,6 +476,17 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleForceUpdateBooth(b: BoothFleetRow, releaseId?: string) {
+    if (
+      !window.confirm(
+        `ยืนยัน "บังคับอัปเดตทันที (Force Update)" สำหรับตู้ ${b.name} (${b.id})?\n\nกรุณาตรวจสอบว่าไม่มีลูกค้ากำลังถ่ายรูปอยู่ที่หน้าตู้ ระบบจะสั่งเริ่มอัปเดตทันทีโดยไม่รอหน้าจอว่าง`,
+      )
+    ) {
+      return;
+    }
+    await triggerBoothUpdate(b.id, false, releaseId || b.targetReleaseId || undefined, true);
   }
 
   const installCmd = data?.installCommand || `irm ${window.location.origin}/install.ps1 | iex`;
@@ -858,7 +896,7 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                 const activeOta = isBoothOtaActive(b);
                 const progressPct = getEffectiveOtaProgress(b);
                 const showProgressBar = activeOta || b.otaStatus === 'succeeded';
-                const otaBadge = renderOtaStatusBadge(b.otaStatus, b.targetReleaseEmergency, progressPct);
+                const otaBadge = renderOtaStatusBadge(b, progressPct);
                 const stuckDiag = getOtaStuckDiagnosis(b);
                 const lastSeen = formatAgoTh(b.last_seen_at);
                 const isOnline = lastSeen.staleSec <= 45;
@@ -1016,21 +1054,27 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                             </select>
                             <button
                               type="button"
-                              className="sm"
+                              className="sm secondary"
                               disabled={busy}
-                              title="ส่งคำสั่งให้อัปเดตทันทีเมื่อไม่มีลูกค้ากำลังถ่ายรูปอยู่ (ข้ามการปิด Auto-OTA สำหรับ Super Admin)"
+                              title="ส่งคำสั่งให้อัปเดตเมื่อหน้าตู้ว่าง (หรืออัตโนมัติเมื่อไม่มีการใช้งานครบ 5 นาที)"
                               onClick={() =>
-                                void triggerBoothUpdate(
-                                  b.id,
-                                  false,
-                                  pickedForBooth || undefined,
-                                  isSuperAdmin,
-                                )
+                                void triggerBoothUpdate(b.id, false, pickedForBooth || undefined, false)
                               }
                             >
                               {pickedForBooth ? <RotateCcw size={12} /> : <Download size={12} />}{' '}
-                              {pickedForBooth ? 'สลับ/Rollback ทันที' : 'อัปเดตทันที'}
+                              {pickedForBooth ? 'สลับ/Rollback เมื่อว่าง' : 'อัปเดตเมื่อว่าง'}
                             </button>
+                            {isSuperAdmin && (
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={busy}
+                                title="ตั้งค่า emergencyUpdate=true เพื่อบังคับอัปเดตทันทีโดยไม่รอ kioskIdle (ใช้เมื่อยืนยันว่าไม่มีลูกค้าอยู่หน้าตู้)"
+                                onClick={() => void handleForceUpdateBooth(b, pickedForBooth || undefined)}
+                              >
+                                <AlertTriangle size={12} /> บังคับอัปเดตทันที (Force Update)
+                              </button>
+                            )}
                           </>
                         )}
                         {b.targetReleaseId && (
