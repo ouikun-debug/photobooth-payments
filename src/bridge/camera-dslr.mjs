@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { exec } from 'node:child_process';
@@ -9,6 +9,94 @@ import { promisify } from 'node:util';
 const execAsync = promisify(exec);
 
 const ALLOWED_CAPTURE_MODES = new Set(['Capture', 'CaptureNoAf']);
+const MAX_HEADER_BYTES = 64 * 1024;
+const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB safety cap (plenty for full-res DSLR JPEGs)
+const MAX_IDLE_SOCKETS = 4;
+
+/**
+ * Incrementally parse HTTP/1.1 Transfer-Encoding: chunked body from `buf`.
+ * Returns `{ done: false }` if more bytes are needed, `{ done: true, body, consumed }` when complete,
+ * or `{ error: string }` on malformed chunk framing.
+ */
+function tryDecodeChunked(buf) {
+  const parts = [];
+  let totalBytes = 0;
+  let offset = 0;
+
+  while (true) {
+    const lineEnd = buf.indexOf('\r\n', offset);
+    if (lineEnd === -1) return { done: false };
+    const sizeLine = buf.subarray(offset, lineEnd).toString('ascii').split(';')[0].trim();
+    if (!/^[0-9a-fA-F]+$/.test(sizeLine)) {
+      return { error: `invalid_chunk_size:${sizeLine.slice(0, 24)}` };
+    }
+    const chunkSize = parseInt(sizeLine, 16);
+    offset = lineEnd + 2;
+
+    if (chunkSize === 0) {
+      // Terminating chunk: either immediate \r\n (no trailers) or trailer lines ending in \r\n\r\n
+      if (buf.length < offset + 2) return { done: false };
+      if (buf[offset] === 0x0d && buf[offset + 1] === 0x0a) {
+        return { done: true, body: Buffer.concat(parts), consumed: offset + 2 };
+      }
+      const trailerEnd = buf.indexOf('\r\n\r\n', offset);
+      if (trailerEnd === -1) return { done: false };
+      return { done: true, body: Buffer.concat(parts), consumed: trailerEnd + 4 };
+    }
+
+    totalBytes += chunkSize;
+    if (totalBytes > MAX_BODY_BYTES) {
+      return { error: 'dslr_http_body_too_large' };
+    }
+    if (buf.length < offset + chunkSize + 2) return { done: false };
+    parts.push(buf.subarray(offset, offset + chunkSize));
+    offset += chunkSize + 2; // skip trailing \r\n
+  }
+}
+
+/**
+ * Parse raw HTTP/1.x headers tolerantly: accepts duplicate Content-Length headers
+ * emitted by digiCamControl 2.1.6.0 (Griffin.Networking) by taking the first valid value.
+ */
+function parseRawHttpHead(headText) {
+  const lines = headText.split(/\r?\n/);
+  const statusLine = lines[0] || '';
+  const statusMatch = /^HTTP\/(\d+\.\d+)\s+(\d{3})/i.exec(statusLine);
+  if (!statusMatch) {
+    throw new Error(`dslr_invalid_http_status_line:${statusLine.slice(0, 64)}`);
+  }
+  const httpVersion = statusMatch[1];
+  const status = Number(statusMatch[2]);
+  const headers = {};
+  let contentLength = null;
+
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line) continue;
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const val = line.slice(colon + 1).trim();
+    if (key === 'content-length') {
+      if (contentLength === null && /^\d+$/.test(val)) {
+        const parsed = Number(val);
+        if (Number.isSafeInteger(parsed) && parsed >= 0) {
+          contentLength = parsed;
+          headers['content-length'] = String(parsed);
+        }
+      }
+      continue;
+    }
+    headers[key] = headers[key] ? `${headers[key]}, ${val}` : val;
+  }
+
+  const isChunked = /\bchunked\b/i.test(headers['transfer-encoding'] || '');
+  const connectionVal = headers.connection || '';
+  const wantsClose =
+    /\bclose\b/i.test(connectionVal) || (httpVersion === '1.0' && !/\bkeep-alive\b/i.test(connectionVal));
+
+  return { status, headers, contentLength, isChunked, wantsClose };
+}
 
 function assertLoopbackUrl(rawUrl) {
   if (!rawUrl) return null;
@@ -88,68 +176,317 @@ export function createDslrAdapter({
     ? String(dslrCaptureMode).trim()
     : 'Capture';
 
-  // Persistent HTTP Keep-Alive pool with TCP_NODELAY for low-latency loopback streaming
-  const keepAliveAgent = new http.Agent({
-    keepAlive: true,
-    keepAliveMsecs: 30_000,
-    maxSockets: 4,
-    maxFreeSockets: 4,
-  });
+  // Persistent raw loopback TCP Keep-Alive pool with TCP_NODELAY.
+  // Uses node:net instead of node:http because digiCamControl 2.1.6.0 (Griffin.Networking)
+  // emits duplicate Content-Length headers which Node 22+ llhttp strictly rejects.
+  const idleSockets = [];
+  const activeSockets = new Set();
+  const tcpHost = parsedBase ? parsedBase.hostname.replace(/^\[|\]$/g, '') : '127.0.0.1';
+  const tcpPort = parsedBase ? Number(parsedBase.port || 80) : 5513;
+  const hostHeader = parsedBase ? parsedBase.host : '127.0.0.1:5513';
 
-  function requestLocalHttp(pathWithQuery, { timeoutMs = 2500 } = {}) {
-    if (!parsedBase) {
-      return Promise.reject(new Error('dslr_not_configured'));
+  function detachIdleSocket(socket) {
+    const idx = idleSockets.indexOf(socket);
+    if (idx !== -1) idleSockets.splice(idx, 1);
+    if (socket._pbIdleCleanup) {
+      socket.removeListener('error', socket._pbIdleCleanup);
+      socket.removeListener('close', socket._pbIdleCleanup);
+      socket.removeListener('end', socket._pbIdleCleanup);
+      delete socket._pbIdleCleanup;
     }
-    return new Promise((resolve, reject) => {
-      const req = http.request(
-        {
-          protocol: parsedBase.protocol,
-          hostname: parsedBase.hostname,
-          port: parsedBase.port || 80,
-          path: pathWithQuery,
-          method: 'GET',
-          agent: keepAliveAgent,
-          headers: {
-            Connection: 'keep-alive',
-            'Cache-Control': 'no-cache',
-          },
-        },
-        (res) => {
-          const chunks = [];
-          res.on('data', (chunk) => chunks.push(chunk));
-          res.on('end', () => {
-            resolve({
-              status: res.statusCode || 0,
-              ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,
-              headers: res.headers,
-              body: Buffer.concat(chunks),
-            });
-          });
-        },
-      );
+  }
 
-      req.on('socket', (socket) => {
+  function releaseSocketToPool(socket) {
+    activeSockets.delete(socket);
+    if (destroyed || socket.destroyed || !socket.readable || !socket.writable) {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (idleSockets.length >= MAX_IDLE_SOCKETS) {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const onIdleGone = () => {
+      detachIdleSocket(socket);
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    };
+    socket._pbIdleCleanup = onIdleGone;
+    socket.once('error', onIdleGone);
+    socket.once('close', onIdleGone);
+    socket.once('end', onIdleGone);
+    socket.unref();
+    idleSockets.push(socket);
+  }
+
+  function acquireSocket() {
+    while (idleSockets.length > 0) {
+      const s = idleSockets.pop();
+      detachIdleSocket(s);
+      if (!s.destroyed && s.readable && s.writable) {
+        s.ref();
+        activeSockets.add(s);
+        return { socket: s, reused: true };
+      }
+      try {
+        s.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    const fresh = net.createConnection({ host: tcpHost, port: tcpPort });
+    try {
+      fresh.setNoDelay(true);
+    } catch {
+      // ignore
+    }
+    activeSockets.add(fresh);
+    return { socket: fresh, reused: false };
+  }
+
+  function runRawHttpOnce(pathWithQuery, { timeoutMs = 2500, allowPooled = true } = {}) {
+    return new Promise((resolve, reject) => {
+      const { socket, reused } = allowPooled ? acquireSocket() : { socket: null, reused: false };
+      let sock = socket;
+      if (!sock) {
+        sock = net.createConnection({ host: tcpHost, port: tcpPort });
         try {
-          socket.setNoDelay(true);
+          sock.setNoDelay(true);
         } catch {
-          // ignore if socket already closed
+          // ignore
         }
-      });
+        activeSockets.add(sock);
+      }
+
+      let settled = false;
+      let rawChunks = [];
+      let totalReceived = 0;
+      let parsedHead = null;
+      let bodyChunks = [];
+      let bodyBytes = 0;
 
       const timer = setTimeout(() => {
-        req.destroy(new Error(`dslr_http_timeout_${timeoutMs}ms`));
+        fail(new Error(`dslr_http_timeout_${timeoutMs}ms`), true);
       }, timeoutMs);
       timer.unref?.();
 
-      req.on('error', (err) => {
+      function cleanupListeners() {
         clearTimeout(timer);
+        sock.removeListener('data', onData);
+        sock.removeListener('end', onEnd);
+        sock.removeListener('error', onError);
+        sock.removeListener('close', onClose);
+      }
+
+      function succeed(body, keepAliveOk) {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        if (keepAliveOk) {
+          releaseSocketToPool(sock);
+        } else {
+          activeSockets.delete(sock);
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
+        }
+        resolve({
+          status: parsedHead.status,
+          ok: parsedHead.status >= 200 && parsedHead.status < 300,
+          headers: parsedHead.headers,
+          body,
+        });
+      }
+
+      function fail(err, destroySock = true) {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        activeSockets.delete(sock);
+        if (destroySock) {
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
+        }
+        err._pbReusedNoBytes = Boolean(reused && totalReceived === 0);
         reject(err);
-      });
-      req.on('close', () => {
-        clearTimeout(timer);
-      });
-      req.end();
+      }
+
+      function inspectBodyProgress() {
+        if (!parsedHead) return;
+        const { status, contentLength, isChunked, wantsClose } = parsedHead;
+
+        if (status === 204 || status === 304 || (status >= 100 && status < 200)) {
+          succeed(Buffer.alloc(0), !wantsClose && bodyBytes === 0);
+          return;
+        }
+
+        if (isChunked) {
+          const combined = bodyChunks.length === 1 ? bodyChunks[0] : Buffer.concat(bodyChunks);
+          const decoded = tryDecodeChunked(combined);
+          if (decoded.error) {
+            fail(new Error(decoded.error), true);
+            return;
+          }
+          if (decoded.done) {
+            succeed(decoded.body, !wantsClose && decoded.consumed === combined.length);
+          }
+          return;
+        }
+
+        if (contentLength !== null) {
+          if (contentLength > MAX_BODY_BYTES) {
+            fail(new Error('dslr_http_body_too_large'), true);
+            return;
+          }
+          if (bodyBytes >= contentLength) {
+            const combined = bodyChunks.length === 1 ? bodyChunks[0] : Buffer.concat(bodyChunks);
+            const exact =
+              combined.length === contentLength ? combined : Buffer.from(combined.subarray(0, contentLength));
+            succeed(exact, !wantsClose && combined.length === contentLength);
+          }
+          return;
+        }
+
+        // EOF-terminated body: enforce cap while waiting for 'end'
+        if (bodyBytes > MAX_BODY_BYTES) {
+          fail(new Error('dslr_http_body_too_large'), true);
+        }
+      }
+
+      function onData(chunk) {
+        if (settled) return;
+        totalReceived += chunk.length;
+
+        if (!parsedHead) {
+          rawChunks.push(chunk);
+          const combined = rawChunks.length === 1 ? rawChunks[0] : Buffer.concat(rawChunks);
+          let sepIdx = combined.indexOf('\r\n\r\n');
+          let sepLen = 4;
+          if (sepIdx === -1) {
+            sepIdx = combined.indexOf('\n\n');
+            sepLen = 2;
+          }
+          if (sepIdx === -1) {
+            if (combined.length > MAX_HEADER_BYTES) {
+              fail(new Error('dslr_http_headers_too_large'), true);
+            }
+            return;
+          }
+
+          try {
+            const headText = combined.subarray(0, sepIdx).toString('latin1');
+            parsedHead = parseRawHttpHead(headText);
+          } catch (err) {
+            fail(err, true);
+            return;
+          }
+
+          const remainder = combined.subarray(sepIdx + sepLen);
+          rawChunks = [];
+          bodyChunks = remainder.length > 0 ? [Buffer.from(remainder)] : [];
+          bodyBytes = remainder.length;
+          inspectBodyProgress();
+          return;
+        }
+
+        bodyChunks.push(chunk);
+        bodyBytes += chunk.length;
+        inspectBodyProgress();
+      }
+
+      function onEnd() {
+        if (settled) return;
+        if (!parsedHead) {
+          fail(new Error('dslr_http_unexpected_eof'), true);
+          return;
+        }
+        const combined = bodyChunks.length === 1 ? bodyChunks[0] : Buffer.concat(bodyChunks);
+        if (parsedHead.isChunked) {
+          const decoded = tryDecodeChunked(combined);
+          if (decoded.done) {
+            succeed(decoded.body, false);
+          } else {
+            fail(new Error(decoded.error || 'dslr_http_truncated_chunked'), true);
+          }
+          return;
+        }
+        if (parsedHead.contentLength !== null && combined.length < parsedHead.contentLength) {
+          fail(new Error('dslr_http_truncated_body'), true);
+          return;
+        }
+        const finalBody =
+          parsedHead.contentLength !== null && combined.length > parsedHead.contentLength
+            ? Buffer.from(combined.subarray(0, parsedHead.contentLength))
+            : combined;
+        succeed(finalBody, false);
+      }
+
+      function onError(err) {
+        fail(err, true);
+      }
+
+      function onClose() {
+        if (!settled) {
+          if (parsedHead && parsedHead.contentLength === null && !parsedHead.isChunked) {
+            const combined = bodyChunks.length === 1 ? bodyChunks[0] : Buffer.concat(bodyChunks);
+            succeed(combined, false);
+          } else {
+            fail(new Error('dslr_http_socket_closed'), true);
+          }
+        }
+      }
+
+      sock.on('data', onData);
+      sock.on('end', onEnd);
+      sock.on('error', onError);
+      sock.on('close', onClose);
+
+      const safePath = String(pathWithQuery || '/').replace(/[\r\n]/g, '');
+      const reqBytes =
+        `GET ${safePath} HTTP/1.1\r\n` +
+        `Host: ${hostHeader}\r\n` +
+        `Connection: keep-alive\r\n` +
+        `Cache-Control: no-cache\r\n` +
+        `\r\n`;
+
+      try {
+        sock.write(reqBytes, 'ascii');
+      } catch (err) {
+        fail(err, true);
+      }
     });
+  }
+
+  async function requestLocalHttp(pathWithQuery, { timeoutMs = 2500 } = {}) {
+    if (!parsedBase) {
+      throw new Error('dslr_not_configured');
+    }
+    try {
+      return await runRawHttpOnce(pathWithQuery, { timeoutMs, allowPooled: true });
+    } catch (err) {
+      // If an idle Keep-Alive socket was closed by digiCamControl right before our write,
+      // transparently retry once on a fresh TCP connection.
+      if (err && err._pbReusedNoBytes) {
+        return await runRawHttpOnce(pathWithQuery, { timeoutMs, allowPooled: false });
+      }
+      throw err;
+    }
   }
 
   // Live View Single-Producer Real-Time Hub state
@@ -553,7 +890,23 @@ export function createDslrAdapter({
       idleHideTimer = null;
     }
     subscribers.clear();
-    keepAliveAgent.destroy();
+    while (idleSockets.length > 0) {
+      const s = idleSockets.pop();
+      detachIdleSocket(s);
+      try {
+        s.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    for (const s of activeSockets) {
+      try {
+        s.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    activeSockets.clear();
   }
 
   return {

@@ -306,3 +306,159 @@ test('Diagnostics ignores Teams in DSLR USB mode, flags EOSUtility, and surfaces
   });
   assert.ok(noCamReport.diagnosis.some((d) => d.code === 'dslr_no_camera_attached'));
 });
+
+test('Raw TCP DSLR client handles digiCamControl 2.1.6.0 (Griffin.Networking) duplicate Content-Length, chunked encoding, Keep-Alive reuse & stale socket retry', async () => {
+  let connectionCount = 0;
+  let requestCount = 0;
+  let frameSeq = 0;
+  let lastCaptured = 'DSC_0100.JPG';
+  let dropNextReusedOnce = false;
+  let chunkedCameraList = false;
+  const fullImg = makeFakeJpeg(0x77, 4096);
+
+  function writeGriffinResponse(socket, bodyBuf, contentType = 'text/html;charset=utf-8') {
+    // Exact wire signature emitted by digiCamControl 2.1.6.0 (Griffin.Networking):
+    // duplicate Content-Length headers which Node 22 llhttp strictly rejects!
+    const head =
+      `HTTP/1.1 200 Okey dokie\r\n` +
+      `Content-Type: ${contentType}\r\n` +
+      `Content-Length: ${bodyBuf.length}\r\n` +
+      `Connection: Keep-Alive\r\n` +
+      `X-Powered-By: Griffin.Networking (http://github.com/jgauffin/griffin.networking)\r\n` +
+      `Content-Length: ${bodyBuf.length}\r\n` +
+      `\r\n`;
+    socket.write(Buffer.concat([Buffer.from(head, 'ascii'), bodyBuf]));
+  }
+
+  function writeChunkedResponse(socket, bodyBuf) {
+    const half = Math.max(1, Math.floor(bodyBuf.length / 2));
+    const p1 = bodyBuf.subarray(0, half);
+    const p2 = bodyBuf.subarray(half);
+    const head =
+      `HTTP/1.1 200 OK\r\n` +
+      `Content-Type: text/plain;charset=utf-8\r\n` +
+      `Transfer-Encoding: chunked\r\n` +
+      `Connection: keep-alive\r\n` +
+      `\r\n`;
+    socket.write(
+      Buffer.concat([
+        Buffer.from(head, 'ascii'),
+        Buffer.from(`${p1.length.toString(16)}\r\n`, 'ascii'),
+        p1,
+        Buffer.from('\r\n', 'ascii'),
+        Buffer.from(`${p2.length.toString(16)}\r\n`, 'ascii'),
+        p2,
+        Buffer.from('\r\n0\r\n\r\n', 'ascii'),
+      ]),
+    );
+  }
+
+  const rawServer = net.createServer((socket) => {
+    connectionCount += 1;
+    let reqCountOnSocket = 0;
+    let buf = Buffer.alloc(0);
+
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        const endIdx = buf.indexOf('\r\n\r\n');
+        if (endIdx === -1) break;
+        const headText = buf.subarray(0, endIdx).toString('ascii');
+        buf = buf.subarray(endIdx + 4);
+        requestCount += 1;
+        reqCountOnSocket += 1;
+
+        if (dropNextReusedOnce && reqCountOnSocket > 1) {
+          dropNextReusedOnce = false;
+          socket.destroy();
+          return;
+        }
+
+        const firstLine = headText.split('\r\n')[0] || '';
+        const reqPath = firstLine.split(' ')[1] || '/';
+        const u = new URL(reqPath, 'http://127.0.0.1');
+        const slc = u.searchParams.get('slc');
+        const param1 = u.searchParams.get('param1');
+        const cmd = u.searchParams.get('CMD');
+
+        if (slc === 'list' && param1 === 'cameras') {
+          const body = Buffer.from('2192699\n', 'utf8'); // 8 bytes, identical to LobFon Nikon D5000
+          if (chunkedCameraList) {
+            writeChunkedResponse(socket, body);
+          } else {
+            writeGriffinResponse(socket, body);
+          }
+        } else if (slc === 'get' && param1 === 'lastcaptured') {
+          writeGriffinResponse(socket, Buffer.from(lastCaptured, 'utf8'));
+        } else if (cmd === 'Capture' || cmd === 'CaptureNoAf') {
+          setTimeout(() => {
+            lastCaptured = 'DSC_0101.JPG';
+          }, 80);
+          writeGriffinResponse(socket, Buffer.from('OK', 'utf8'));
+        } else if (cmd === 'LiveViewWnd_Show' || cmd === 'LiveViewWnd_Hide') {
+          writeGriffinResponse(socket, Buffer.from('OK', 'utf8'));
+        } else if (u.pathname === '/liveview.jpg') {
+          frameSeq += 1;
+          writeGriffinResponse(socket, makeFakeJpeg((frameSeq % 200) + 1, 750), 'image/jpeg');
+        } else if (u.pathname === '/image/DSC_0101.JPG') {
+          writeGriffinResponse(socket, fullImg, 'image/jpeg');
+        } else {
+          writeGriffinResponse(socket, Buffer.from('not found', 'utf8'));
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => rawServer.listen(0, '127.0.0.1', resolve));
+  const { port } = rawServer.address();
+  const adapter = createDslrAdapter({
+    dslrApiUrl: `http://127.0.0.1:${port}`,
+    dslrCaptureMode: 'CaptureNoAf',
+    minFrameIntervalMs: 15,
+    idleHideMs: 500,
+  });
+
+  try {
+    // 1. Duplicate Content-Length on /?slc=list&param1=cameras works cleanly (would throw HPE_UNEXPECTED_CONTENT_LENGTH in node:http)
+    const ready = await adapter.checkReady();
+    assert.equal(ready.ready, true);
+    assert.equal(ready.webserverReachable, true);
+    assert.equal(ready.cameraConnected, true);
+    assert.deepEqual(ready.cameras, ['2192699']);
+
+    // 2. Transfer-Encoding: chunked works cleanly too
+    chunkedCameraList = true;
+    const readyChunked = await adapter.checkReady();
+    assert.equal(readyChunked.ready, true);
+    assert.deepEqual(readyChunked.cameras, ['2192699']);
+    chunkedCameraList = false;
+
+    // 3. Stale idle Keep-Alive socket drop transparently retries once on a fresh TCP socket
+    dropNextReusedOnce = true;
+    const readyAfterReset = await adapter.checkReady();
+    assert.equal(readyAfterReset.ready, true);
+    assert.deepEqual(readyAfterReset.cameras, ['2192699']);
+
+    // 4. Live View streams multiple frames reusing Keep-Alive sockets (far more requests than TCP connections)
+    const frames = [];
+    const unsub = adapter.subscribeLiveView((f) => frames.push(f));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(frames.length >= 2, `expected >= 2 live frames over raw TCP, got ${frames.length}`);
+    assert.ok(
+      requestCount > connectionCount,
+      `expected Keep-Alive reuse (requests=${requestCount}, connections=${connectionCount})`,
+    );
+
+    // 5. Full-res JPEG capture with duplicate Content-Length downloads cleanly
+    const shot = await adapter.capturePhoto();
+    assert.equal(shot.source, 'digicamcontrol-full');
+    assert.equal(shot.filename, 'DSC_0101.JPG');
+    const decoded = Buffer.from(shot.dataUrl.split(',')[1], 'base64');
+    assert.equal(decoded.length, fullImg.length);
+
+    unsub();
+  } finally {
+    adapter.destroy();
+    await new Promise((r) => rawServer.close(() => r()));
+  }
+});

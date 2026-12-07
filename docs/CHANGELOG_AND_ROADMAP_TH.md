@@ -16,16 +16,26 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.7`** | Instant OTA with Live `%` Progress, Stuck-Session Auto-Heal & 1-Tap Reset + Real-Time Nikon & Canon DSLR Live View |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.8`** | Raw Loopback TCP Client (`node:net`) Fix for digiCamControl 2.1.6.0 Duplicate `Content-Length` + Instant OTA `%` Progress + Stuck-Session Auto-Heal |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **35 / 35 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (35 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **36 / 36 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (36 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.7` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.8` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-07 — `v1.2.8` Fix digiCamControl 2.1.6.0 Duplicate `Content-Length` via Raw Loopback TCP Keep-Alive (`node:net`)
+**หัวข้อ:** แก้บั๊ก `HPE_UNEXPECTED_CONTENT_LENGTH: Duplicate Content-Length` ระหว่าง `digiCamControl 2.1.6.0` (`Griffin.Networking`) กับ `llhttp` ของ Node.js 22+ ทำให้กล้อง Nikon D5000 และ Canon ใช้งาน Live View + ถ่ายภาพเต็มความละเอียดได้ 100%
+- **Zero-Dependency Raw TCP Loopback Client (`src/bridge/camera-dslr.mjs`)**:
+  - เปลี่ยน `requestLocalHttp()` จาก `node:http` เป็น `node:net` พร้อม Keep-Alive socket pool (สูงสุด 4 sockets, `TCP_NODELAY`, `unref()` ตอน idle และ cleanup ครบใน `destroy()`)
+  - อ่าน HTTP/1.1 header แยก `\r\n\r\n` (fallback `\n\n`) และหยิบค่า `Content-Length` ตัวแรกที่ถูกต้องเมื่อ `Griffin.Networking` ส่งซ้ำ 2 บรรทัด
+  - รองรับครบทั้ง `Content-Length`, `Transfer-Encoding: chunked`, และ EOF-terminated responses (จำกัดสูงสุด 32 MB) พร้อม retry อัตโนมัติ 1 ครั้งบน TCP ใหม่หาก idle Keep-Alive socket ถูกฝั่งเซิร์ฟเวอร์ปิดก่อน
+- **Regression Tests (`tests/dslr-liveview.test.mjs`)**:
+  - เพิ่ม `node:net` raw TCP mock server จำลอง header ซ้ำของ `digiCamControl 2.1.6.0` (`Content-Length: 8` ซ้ำ 2 บรรทัด, `2192699`), `Transfer-Encoding: chunked`, Keep-Alive reuse และ stale-socket retry
+- **Verified**: `npm run check` ผ่าน 100% บน Node `v22.23.1` (`eslint`, `prettier`, `tsc`, **36/36** tests, Admin + Kiosk Vite builds)
 
 ### 2026-12-07 — `v1.2.7` Instant OTA with Live `%` Progress + Stuck-Session Auto-Heal (`booth_session_already_active` Fix)
 **หัวข้อ:** แก้ปัญหาเซสชั่นค้างยกเลิกไม่ได้บน Kiosk + ยกเครื่อง OTA ให้เริ่มอัปเดตทันทีพร้อมแถบ `%` ความคืบหน้าและรายงานสาเหตุแบบเรียลไทม์
