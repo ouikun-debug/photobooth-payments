@@ -251,10 +251,10 @@ export function mountReleaseRoutes(
     if (req.body?.clear) {
       db.prepare(
         `UPDATE booths
-         SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'idle', ota_error = '', ota_updated_at = ?
+         SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'idle', ota_progress = 0, ota_message = '', ota_error = '', ota_updated_at = ?
          WHERE id = ?`,
       ).run(updatedAt, booth.id);
-      return res.json({ ok: true, targetReleaseId: null, emergency: false });
+      return res.json({ ok: true, targetReleaseId: null, emergency: false, otaProgress: 0 });
     }
 
     const emergency = Boolean(req.body?.emergency);
@@ -275,17 +275,22 @@ export function mountReleaseRoutes(
       return res.status(404).json({ error: 'no_release_available_for_channel' });
     }
 
+    const queuedMsg = emergency
+      ? 'ส่งคำสั่งอัปเดตทันทีแล้ว · รอตู้รับคำสั่ง (ไม่เกิน 10 วินาที)'
+      : 'ส่งคำสั่งอัปเดตแล้ว · รอตู้รับคำสั่งเมื่อหน้าจอว่าง';
     db.prepare(
       `UPDATE booths
-       SET target_release_id = ?, target_release_emergency = ?, ota_status = 'queued', ota_error = '', ota_updated_at = ?
+       SET target_release_id = ?, target_release_emergency = ?, ota_status = 'queued', ota_progress = 5, ota_message = ?, ota_error = '', ota_updated_at = ?
        WHERE id = ?`,
-    ).run(target.id, emergency ? 1 : 0, updatedAt, booth.id);
+    ).run(target.id, emergency ? 1 : 0, queuedMsg, updatedAt, booth.id);
     return res.json({
       ok: true,
       targetReleaseId: target.id,
       version: target.version,
       emergency,
       otaStatus: 'queued',
+      otaProgress: 5,
+      otaMessage: queuedMsg,
     });
   });
 
@@ -347,7 +352,7 @@ export function mountReleaseRoutes(
       db.transaction(() => {
         const stmt = db.prepare(
           `UPDATE booths
-           SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'idle', ota_error = '', ota_updated_at = ?
+           SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'idle', ota_progress = 0, ota_message = '', ota_error = '', ota_updated_at = ?
            WHERE id = ?`,
         );
         for (const b of booths) stmt.run(updatedAt, b.id);
@@ -377,12 +382,15 @@ export function mountReleaseRoutes(
       )
       .get();
 
+    const queuedMsg = emergency
+      ? 'ส่งคำสั่งอัปเดตทันทีแล้ว · รอตู้รับคำสั่ง (ไม่เกิน 10 วินาที)'
+      : 'ส่งคำสั่งอัปเดตแล้ว · รอตู้รับคำสั่งเมื่อหน้าจอว่าง';
     const updatedBoothIds = [];
     const skippedBoothIds = [];
     db.transaction(() => {
       const stmt = db.prepare(
         `UPDATE booths
-         SET target_release_id = ?, target_release_emergency = ?, ota_status = 'queued', ota_error = '', ota_updated_at = ?
+         SET target_release_id = ?, target_release_emergency = ?, ota_status = 'queued', ota_progress = 5, ota_message = ?, ota_error = '', ota_updated_at = ?
          WHERE id = ?`,
       );
       for (const b of booths) {
@@ -392,7 +400,7 @@ export function mountReleaseRoutes(
           skippedBoothIds.push(b.id);
           continue;
         }
-        stmt.run(target.id, emergency ? 1 : 0, updatedAt, b.id);
+        stmt.run(target.id, emergency ? 1 : 0, queuedMsg, updatedAt, b.id);
         updatedBoothIds.push(b.id);
       }
     })();
@@ -510,7 +518,30 @@ export function mountReleaseRoutes(
     return res.sendFile(fullPath);
   });
 
-  const VALID_OTA_PROGRESS = new Set(['downloading', 'verifying', 'restarting', 'rolled_back', 'failed']);
+  const VALID_OTA_PROGRESS = new Set([
+    'queued',
+    'downloading',
+    'verifying',
+    'restarting',
+    'rolled_back',
+    'failed',
+  ]);
+  const DEFAULT_OTA_PCT = {
+    queued: 5,
+    downloading: 25,
+    verifying: 65,
+    restarting: 90,
+    rolled_back: 0,
+    failed: 0,
+  };
+  const DEFAULT_OTA_MSG = {
+    queued: 'รอตู้รับคำสั่งอัปเดต',
+    downloading: 'กำลังดาวน์โหลดไฟล์อัปเดต...',
+    verifying: 'กำลังตรวจสอบ SHA-256 และติดตั้งไฟล์...',
+    restarting: 'กำลังรีสตาร์ตโปรแกรม & ทดสอบสุขภาพ...',
+    rolled_back: 'Rollback กลับเวอร์ชันเดิมอัตโนมัติ',
+    failed: 'อัปเดตล้มเหลว',
+  };
   boothRel.post('/releases/status', (req, res) => {
     const status = String(req.body?.status || '')
       .trim()
@@ -521,15 +552,26 @@ export function mountReleaseRoutes(
     const errText = typeof req.body?.error === 'string' ? req.body.error.trim().slice(0, 400) : '';
     const releaseId = typeof req.body?.releaseId === 'string' ? req.body.releaseId.trim().slice(0, 80) : null;
     const version = typeof req.body?.version === 'string' ? req.body.version.trim().slice(0, 48) : null;
+    const rawPct = req.body?.progress;
+    const progress =
+      typeof rawPct === 'number' && Number.isFinite(rawPct)
+        ? Math.max(0, Math.min(100, Math.round(rawPct)))
+        : (DEFAULT_OTA_PCT[status] ?? 0);
+    const rawMsg = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 280) : '';
+    const message =
+      rawMsg ||
+      (status === 'failed' || status === 'rolled_back' ? errText : '') ||
+      DEFAULT_OTA_MSG[status] ||
+      '';
     const updatedAt = nowIso();
 
     if (status === 'rolled_back' || status === 'failed') {
       // Clear target_release_id on failure/rollback so booth does not enter an infinite crash-update loop
       db.prepare(
         `UPDATE booths
-         SET target_release_id = NULL, target_release_emergency = 0, ota_status = ?, ota_error = ?, ota_updated_at = ?
+         SET target_release_id = NULL, target_release_emergency = 0, ota_status = ?, ota_progress = 0, ota_message = ?, ota_error = ?, ota_updated_at = ?
          WHERE id = ?`,
-      ).run(status, errText, updatedAt, req.booth.id);
+      ).run(status, message, errText, updatedAt, req.booth.id);
 
       if (alertEngine) {
         alertEngine.recordBoothEvent({
@@ -549,30 +591,29 @@ export function mountReleaseRoutes(
         });
       }
     } else {
-      db.prepare(`UPDATE booths SET ota_status = ?, ota_error = '', ota_updated_at = ? WHERE id = ?`).run(
-        status,
-        updatedAt,
-        req.booth.id,
-      );
+      db.prepare(
+        `UPDATE booths SET ota_status = ?, ota_progress = ?, ota_message = ?, ota_error = '', ota_updated_at = ? WHERE id = ?`,
+      ).run(status, progress, message, updatedAt, req.booth.id);
     }
 
-    return res.json({ ok: true, otaStatus: status, updatedAt });
+    return res.json({ ok: true, otaStatus: status, otaProgress: progress, otaMessage: message, updatedAt });
   });
 
   boothRel.post('/releases/ack', (req, res) => {
     const installedReleaseId = typeof req.body?.releaseId === 'string' ? req.body.releaseId : null;
     const version = typeof req.body?.version === 'string' ? req.body.version.trim().slice(0, 48) : null;
     const updatedAt = nowIso();
+    const okMsg = version ? `อัปเดตเป็น v${version} สำเร็จพร้อมใช้งาน` : 'อัปเดตสำเร็จพร้อมใช้งาน';
     if (!installedReleaseId || req.booth.target_release_id === installedReleaseId) {
       db.prepare(
         `UPDATE booths
-         SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'succeeded', ota_error = '', ota_updated_at = ?
+         SET target_release_id = NULL, target_release_emergency = 0, ota_status = 'succeeded', ota_progress = 100, ota_message = ?, ota_error = '', ota_updated_at = ?
          WHERE id = ?`,
-      ).run(updatedAt, req.booth.id);
+      ).run(okMsg, updatedAt, req.booth.id);
     } else {
       db.prepare(
-        `UPDATE booths SET ota_status = 'succeeded', ota_error = '', ota_updated_at = ? WHERE id = ?`,
-      ).run(updatedAt, req.booth.id);
+        `UPDATE booths SET ota_status = 'succeeded', ota_progress = 100, ota_message = ?, ota_error = '', ota_updated_at = ? WHERE id = ?`,
+      ).run(okMsg, updatedAt, req.booth.id);
     }
     if (alertEngine) {
       alertEngine.recordBoothEvent({
@@ -587,7 +628,7 @@ export function mountReleaseRoutes(
         occurredAt: updatedAt,
       });
     }
-    return res.json({ ok: true, otaStatus: 'succeeded' });
+    return res.json({ ok: true, otaStatus: 'succeeded', otaProgress: 100, otaMessage: okMsg });
   });
 
   app.use('/api/booths/:boothId', boothRel);

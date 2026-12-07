@@ -167,10 +167,24 @@ export function createBoothRouter({
       printerReady: Boolean(status.printerReady),
       activeOrderId: typeof status.activeOrderId === 'string' ? status.activeOrderId : null,
       bridgeVersion: typeof status.bridgeVersion === 'string' ? status.bridgeVersion.slice(0, 48) : '1.0.0',
+      ...(typeof status.kioskIdle === 'boolean' ? { kioskIdle: status.kioskIdle } : {}),
+      ...(typeof status.kioskScreen === 'string' ? { kioskScreen: status.kioskScreen.slice(0, 32) } : {}),
+      ...(typeof status.autoOtaUpdate === 'boolean' ? { autoOtaUpdate: status.autoOtaUpdate } : {}),
+      ...(typeof status.platform === 'string' ? { platform: status.platform.slice(0, 24) } : {}),
       ...(hardwareHealth ? { hardwareHealth } : {}),
       ...(hardwareInventory ? { hardwareInventory } : {}),
       updatedAt: nowIso(),
     });
+
+    const otaBlockReason =
+      typeof status.otaBlockReason === 'string' ? status.otaBlockReason.trim().slice(0, 280) : '';
+    if (req.booth.target_release_id && otaBlockReason && req.booth.ota_status === 'queued') {
+      db.prepare(`UPDATE booths SET ota_message = ?, ota_updated_at = ? WHERE id = ?`).run(
+        otaBlockReason,
+        nowIso(),
+        req.booth.id,
+      );
+    }
 
     // Auto-resolve any open booth_offline incident when heartbeat arrives
     if (alertEngine) {

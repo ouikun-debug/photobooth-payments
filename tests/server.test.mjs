@@ -2610,7 +2610,7 @@ test('central fleet OTA push, rollback, status/ack incident recovery, RBAC isola
   t.after(() => env.close());
 
   // 1. Verify Migration v6 schema
-  assert.equal(env.db.pragma('user_version', { simple: true }), 6);
+  assert.equal(env.db.pragma('user_version', { simple: true }), 7);
 
   const adminHeaders = {
     Authorization: `Bearer ${ADMIN_TOKEN}`,
@@ -2778,13 +2778,34 @@ test('central fleet OTA push, rollback, status/ack incident recovery, RBAC isola
   const dlStatusRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/releases/status`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${boothAToken}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ status: 'downloading', releaseId: rel1.release.id, version: '1.2.4' }),
+    body: JSON.stringify({
+      status: 'downloading',
+      progress: 48,
+      message: 'กำลังดาวน์โหลด v1.2.4 (48% · 0.55 / 1.14 MB)',
+      releaseId: rel1.release.id,
+      version: '1.2.4',
+    }),
   });
   assert.equal(dlStatusRes.status, 200);
-  assert.equal(
-    env.db.prepare(`SELECT ota_status FROM booths WHERE id = 'booth-ota-a'`).get().ota_status,
-    'downloading',
-  );
+  const dlRow = env.db
+    .prepare(`SELECT ota_status, ota_progress, ota_message FROM booths WHERE id = 'booth-ota-a'`)
+    .get();
+  assert.equal(dlRow.ota_status, 'downloading');
+  assert.equal(dlRow.ota_progress, 48);
+  assert.match(dlRow.ota_message, /48%/);
+
+  // Booth can also report a queued block reason so Admin immediately sees why it has not started
+  const blockStatusRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-b/releases/status`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boothBToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      status: 'queued',
+      progress: 5,
+      message: 'ตู้ปิด Auto-OTA ไว้ (AUTO_OTA_UPDATE=false)',
+      releaseId: rel1.release.id,
+    }),
+  });
+  assert.equal(blockStatusRes.status, 200);
 
   const rbStatusRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/releases/status`, {
     method: 'POST',
@@ -2821,21 +2842,26 @@ test('central fleet OTA push, rollback, status/ack incident recovery, RBAC isola
   const boothAView = adminBoothsAfterRb.find((b) => b.id === 'booth-ota-a');
   const boothBView = adminBoothsAfterRb.find((b) => b.id === 'booth-ota-b');
   assert.equal(boothAView.otaStatus, 'rolled_back');
+  assert.equal(boothAView.otaProgress, 0);
   assert.equal(boothAView.otaError, 'Health verification 15s failed');
   assert.equal(boothBView.otaStatus, 'queued');
+  assert.equal(boothBView.otaProgress, 5);
+  assert.match(boothBView.otaMessage, /AUTO_OTA_UPDATE=false/);
   assert.equal(boothBView.targetReleaseEmergency, true);
 
-  // Subsequent successful OTA ack resolves the incident and sets ota_status = 'succeeded'
+  // Subsequent successful OTA ack resolves the incident and sets ota_status = 'succeeded' + ota_progress = 100
   const ackRes = await fetch(`${env.baseUrl}/api/booths/booth-ota-a/releases/ack`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${boothAToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ releaseId: rel2.release.id, version: '1.2.5' }),
   });
   assert.equal(ackRes.status, 200);
-  assert.equal(
-    env.db.prepare(`SELECT ota_status FROM booths WHERE id = 'booth-ota-a'`).get().ota_status,
-    'succeeded',
-  );
+  const ackRow = env.db
+    .prepare(`SELECT ota_status, ota_progress, ota_message FROM booths WHERE id = 'booth-ota-a'`)
+    .get();
+  assert.equal(ackRow.ota_status, 'succeeded');
+  assert.equal(ackRow.ota_progress, 100);
+  assert.match(ackRow.ota_message, /v1\.2\.5/);
   const resolvedRbInc = env.db
     .prepare(
       `SELECT status, resolved_by FROM booth_incidents WHERE booth_id = 'booth-ota-a' AND code = 'ota_rolled_back'`,

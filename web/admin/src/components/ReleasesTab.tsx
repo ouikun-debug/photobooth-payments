@@ -49,6 +49,8 @@ interface BoothFleetRow {
   targetReleaseId: string | null;
   targetReleaseEmergency?: boolean;
   otaStatus?: BoothOtaStatus;
+  otaProgress?: number;
+  otaMessage?: string;
   otaError?: string;
   otaUpdatedAt?: string | null;
   maintenance?: { paused?: boolean; message?: string; pausePaymentsOnly?: boolean } | null;
@@ -57,7 +59,89 @@ interface BoothFleetRow {
     bridgeVersion?: string;
     cameraReady?: boolean;
     printerReady?: boolean;
+    activeOrderId?: string | null;
+    kioskIdle?: boolean;
+    kioskScreen?: string;
+    autoOtaUpdate?: boolean;
+    platform?: string;
   };
+}
+
+const ACTIVE_OTA_STATUSES = new Set<BoothOtaStatus>(['queued', 'downloading', 'verifying', 'restarting']);
+
+function isBoothOtaActive(b: BoothFleetRow): boolean {
+  return Boolean(b.targetReleaseId || (b.otaStatus && ACTIVE_OTA_STATUSES.has(b.otaStatus)));
+}
+
+function getEffectiveOtaProgress(b: BoothFleetRow): number {
+  if (typeof b.otaProgress === 'number' && Number.isFinite(b.otaProgress) && b.otaProgress > 0) {
+    return Math.max(0, Math.min(100, Math.round(b.otaProgress)));
+  }
+  switch (b.otaStatus) {
+    case 'queued':
+      return 5;
+    case 'downloading':
+      return 25;
+    case 'verifying':
+      return 65;
+    case 'restarting':
+      return 90;
+    case 'succeeded':
+      return 100;
+    default:
+      return 0;
+  }
+}
+
+function formatAgoTh(iso: string | null): { text: string; staleSec: number } {
+  if (!iso) return { text: 'ยังไม่เคยเชื่อมต่อ', staleSec: Infinity };
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return { text: 'ไม่ทราบเวลา', staleSec: Infinity };
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (diffSec < 60) return { text: `${diffSec} วิก่อน`, staleSec: diffSec };
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return { text: `${mins} นาทีที่แล้ว`, staleSec: diffSec };
+  const hrs = Math.floor(mins / 60);
+  return { text: `${hrs} ชม. ที่แล้ว`, staleSec: diffSec };
+}
+
+function getOtaStuckDiagnosis(b: BoothFleetRow): { severity: 'danger' | 'warn'; text: string } | null {
+  if (b.otaStatus !== 'queued') return null;
+  const { text: agoText, staleSec } = formatAgoTh(b.last_seen_at);
+  if (staleSec > 45) {
+    return {
+      severity: 'danger',
+      text: `ตู้ออฟไลน์ (${agoText}) — เปิดเครื่องตู้หรือตรวจอินเทอร์เน็ตก่อน`,
+    };
+  }
+  if (b.hardwareStatus?.platform && b.hardwareStatus.platform !== 'win32') {
+    return {
+      severity: 'warn',
+      text: `เครื่องนี้เป็น ${b.hardwareStatus.platform} (OTA อัตโนมัติรองรับเฉพาะ Windows)`,
+    };
+  }
+  if (b.hardwareStatus?.activeOrderId) {
+    return {
+      severity: 'warn',
+      text: `กำลังมีลูกค้าใช้งานอยู่ (Order ${b.hardwareStatus.activeOrderId.slice(0, 8)}) — จะเริ่มอัปเดตทันทีที่จบ`,
+    };
+  }
+  if (b.hardwareStatus?.autoOtaUpdate === false && !b.targetReleaseEmergency) {
+    return {
+      severity: 'warn',
+      text: 'ตู้ปิด Auto-OTA ไว้ — กดปุ่ม "อัปเดตทันที" เพื่อบังคับเริ่มเลย',
+    };
+  }
+  const queuedSec = b.otaUpdatedAt
+    ? Math.max(0, Math.round((Date.now() - Date.parse(b.otaUpdatedAt)) / 1000))
+    : 0;
+  if (queuedSec > 35 && !b.otaMessage) {
+    return {
+      severity: 'warn',
+      text: 'ตู้ยังไม่เริ่มอัปเดตเกิน 35 วิ (อาจปิด Auto-OTA หรือหน้าจอยังไม่ว่าง) — ลองกด "อัปเดตทันที"',
+    };
+  }
+  return null;
 }
 
 function formatBytes(bytes: number): string {
@@ -67,18 +151,23 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-function renderOtaStatusBadge(status?: BoothOtaStatus, emergency?: boolean) {
+function renderOtaStatusBadge(status?: BoothOtaStatus, emergency?: boolean, progress?: number) {
+  const pctSuffix = typeof progress === 'number' && progress > 0 && progress < 100 ? ` · ${progress}%` : '';
   switch (status) {
     case 'queued':
-      return <span className="badge warn">{emergency ? 'รอคิวฉุกเฉิน' : 'รอตู้ว่างเพื่ออัปเดต'}</span>;
+      return (
+        <span className="badge warn">
+          {emergency ? `กำลังส่งคำสั่งอัปเดตทันที${pctSuffix}` : `รอตู้รับคำสั่ง${pctSuffix}`}
+        </span>
+      );
     case 'downloading':
-      return <span className="badge warn">กำลังดาวน์โหลด ZIP</span>;
+      return <span className="badge warn">กำลังดาวน์โหลด{pctSuffix}</span>;
     case 'verifying':
-      return <span className="badge warn">กำลังตรวจ SHA-256</span>;
+      return <span className="badge warn">กำลังตรวจสอบ &amp; ติดตั้ง{pctSuffix}</span>;
     case 'restarting':
-      return <span className="badge warn">กำลังรีสตาร์ต &amp; ทดสอบ</span>;
+      return <span className="badge warn">กำลังรีสตาร์ต &amp; ทดสอบ{pctSuffix}</span>;
     case 'succeeded':
-      return <span className="badge ok">อัปเดตสำเร็จ</span>;
+      return <span className="badge ok">อัปเดตสำเร็จ · 100%</span>;
     case 'rolled_back':
       return <span className="badge danger">Rollback อัตโนมัติ</span>;
     case 'failed':
@@ -109,15 +198,17 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
   const [boothTargetPick, setBoothTargetPick] = useState<Record<string, string>>({});
 
   // Upload form state
-  const [version, setVersion] = useState('1.2.5');
+  const [version, setVersion] = useState('1.2.7');
   const [channel, setChannel] = useState<'stable' | 'beta'>('stable');
   const [commitSha, setCommitSha] = useState('');
   const [releaseNotes, setReleaseNotes] = useState('');
   const [zipFile, setZipFile] = useState<File | null>(null);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const loadAll = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const [relRes, boothList, maintRes] = await Promise.all([
         adminApi<ReleasesResponse>('/api/admin/releases'),
@@ -127,18 +218,32 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
       setData(relRes);
       setBooths(boothList);
       setMaintenance(maintRes);
-      if (maintRes?.message) setMaintMessage(maintRes.message);
-      setPausePaymentsOnly(maintRes?.pausePaymentsOnly !== false);
+      if (!silent) {
+        if (maintRes?.message) setMaintMessage(maintRes.message);
+        setPausePaymentsOnly(maintRes?.pausePaymentsOnly !== false);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'โหลดข้อมูล Release ไม่สำเร็จ');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'โหลดข้อมูล Release ไม่สำเร็จ');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadAll();
+    void loadAll(false);
   }, [loadAll]);
+
+  // Live auto-refresh every 2.5 seconds whenever any booth has an active OTA update in progress
+  const hasActiveOta = booths.some(isBoothOtaActive);
+  useEffect(() => {
+    if (!hasActiveOta) return;
+    const timer = window.setInterval(() => {
+      void loadAll(true);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasActiveOta, loadAll]);
 
   async function handleToggleGlobalMaintenance(nextPaused: boolean) {
     if (
@@ -336,9 +441,9 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
       setNotice(
         clear
           ? `ยกเลิกคำสั่งรออัปเดตของ ${boothId} แล้ว`
-          : `ส่งคำสั่งอัปเดต${res.version ? `เป็น v${res.version}` : ''} ให้ ${boothId} แล้ว — ตู้จะอัปเดตอัตโนมัติเมื่อหน้าจอว่าง`,
+          : `ส่งคำสั่งอัปเดตทันที${res.version ? `เป็น v${res.version}` : ''} ให้ ${boothId} แล้ว — ระบบจะแสดง % ความคืบหน้าแบบเรียลไทม์`,
       );
-      await loadAll();
+      await loadAll(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ส่งคำสั่งอัปเดตไม่สำเร็จ');
     } finally {
@@ -458,7 +563,12 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
               ตู้จะรอจนหน้าจอว่าง (ไม่มีลูกค้ากำลังใช้งาน) ก่อนรีสตาร์ตเสมอ
             </p>
           </div>
-          <button type="button" className="secondary sm" onClick={loadAll} disabled={loading}>
+          <button
+            type="button"
+            className="secondary sm"
+            onClick={() => void loadAll(false)}
+            disabled={loading}
+          >
             <RefreshCw size={14} /> รีเฟรชสถานะ
           </button>
         </div>
@@ -547,7 +657,12 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
               รันใน PowerShell บนเครื่อง Windows 10/11 เปล่าได้ทันที — ไม่ต้องติดตั้ง Git และไม่ใช้บัญชี Cloudflare ของเรา
             </p>
           </div>
-          <button type="button" className="secondary sm" onClick={loadAll} disabled={loading}>
+          <button
+            type="button"
+            className="secondary sm"
+            onClick={() => void loadAll(false)}
+            disabled={loading}
+          >
             <RefreshCw size={14} /> รีเฟรช
           </button>
         </div>
@@ -704,7 +819,14 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
       </div>
 
       <div className="card">
-        <h2>สถานะเวอร์ชันเครื่องบูธทั้งหมด ({booths.length} เครื่อง)</h2>
+        <div className="between" style={{ flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+          <h2 style={{ margin: 0 }}>สถานะเวอร์ชันเครื่องบูธทั้งหมด ({booths.length} เครื่อง)</h2>
+          {hasActiveOta && (
+            <span className="badge warn" style={{ fontSize: 12 }}>
+              กำลังอัปเดต · รีเฟรชความคืบหน้าอัตโนมัติทุก 2.5 วิ
+            </span>
+          )}
+        </div>
         <div className="table-wrap">
           <table>
             <thead>
@@ -733,12 +855,42 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                     installed === latest.version ||
                     installed.startsWith(`${latest.version}+${latest.commitSha || ''}`)),
                 );
-                const otaBadge = renderOtaStatusBadge(b.otaStatus, b.targetReleaseEmergency);
+                const activeOta = isBoothOtaActive(b);
+                const progressPct = getEffectiveOtaProgress(b);
+                const showProgressBar = activeOta || b.otaStatus === 'succeeded';
+                const otaBadge = renderOtaStatusBadge(b.otaStatus, b.targetReleaseEmergency, progressPct);
+                const stuckDiag = getOtaStuckDiagnosis(b);
+                const lastSeen = formatAgoTh(b.last_seen_at);
+                const isOnline = lastSeen.staleSec <= 45;
                 const pickedForBooth = boothTargetPick[b.id] || '';
+                const barColor =
+                  b.otaStatus === 'succeeded'
+                    ? '#16a34a'
+                    : b.otaStatus === 'queued'
+                      ? stuckDiag?.severity === 'danger'
+                        ? '#dc2626'
+                        : '#d97706'
+                      : '#0d9488';
                 return (
                   <tr key={b.id}>
                     <td>
-                      <strong>{b.name}</strong> <span className="muted">({b.id})</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span
+                          title={isOnline ? `ออนไลน์ (${lastSeen.text})` : `ออฟไลน์ (${lastSeen.text})`}
+                          style={{
+                            width: 8,
+                            height: 8,
+                            borderRadius: '50%',
+                            background: isOnline ? '#16a34a' : '#dc2626',
+                            display: 'inline-block',
+                            flexShrink: 0,
+                          }}
+                        />
+                        <strong>{b.name}</strong> <span className="muted">({b.id})</span>
+                      </div>
+                      <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                        {isOnline ? `ออนไลน์ · ${lastSeen.text}` : `ออฟไลน์ · ${lastSeen.text}`}
+                      </div>
                       {b.maintenance?.paused && (
                         <div style={{ marginTop: 3 }}>
                           <span className="badge danger">พักรับชำระเงินเฉพาะตู้</span>
@@ -774,12 +926,12 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                         <span className="muted">—</span>
                       )}
                     </td>
-                    <td>
-                      <div className="stack" style={{ gap: 4 }}>
+                    <td style={{ minWidth: 230 }}>
+                      <div className="stack" style={{ gap: 5 }}>
                         <div>
                           {otaBadge ||
                             (b.targetReleaseId ? (
-                              <span className="badge warn">รอเครื่องดึงอัปเดต</span>
+                              <span className="badge warn">รอเครื่องดึงอัปเดต · 5%</span>
                             ) : !latest ? (
                               <span className="badge">ยังไม่มี Release</span>
                             ) : isCurrent ? (
@@ -788,8 +940,51 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                               <span className="badge warn">มีเวอร์ชันใหม่</span>
                             ))}
                         </div>
+                        {showProgressBar && (
+                          <div style={{ width: '100%', maxWidth: 240 }}>
+                            <div
+                              style={{
+                                height: 8,
+                                borderRadius: 999,
+                                background: '#e5e7eb',
+                                overflow: 'hidden',
+                              }}
+                              role="progressbar"
+                              aria-valuenow={progressPct}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                            >
+                              <div
+                                style={{
+                                  width: `${progressPct}%`,
+                                  height: '100%',
+                                  background: barColor,
+                                  borderRadius: 999,
+                                  transition: 'width 0.35s ease',
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                        {b.otaMessage && !b.otaError && (
+                          <div style={{ fontSize: 11.5, color: '#374151', maxWidth: 240 }}>
+                            {b.otaMessage}
+                          </div>
+                        )}
+                        {stuckDiag && (
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              color: stuckDiag.severity === 'danger' ? '#b91c1c' : '#b45309',
+                              maxWidth: 240,
+                            }}
+                          >
+                            {stuckDiag.text}
+                          </div>
+                        )}
                         {b.otaError && (
-                          <div style={{ fontSize: 11.5, color: '#b91c1c', maxWidth: 220 }} title={b.otaError}>
+                          <div style={{ fontSize: 11.5, color: '#b91c1c', maxWidth: 240 }} title={b.otaError}>
                             {b.otaError}
                           </div>
                         )}
@@ -823,17 +1018,18 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                               type="button"
                               className="sm"
                               disabled={busy}
+                              title="ส่งคำสั่งให้อัปเดตทันทีเมื่อไม่มีลูกค้ากำลังถ่ายรูปอยู่ (ข้ามการปิด Auto-OTA สำหรับ Super Admin)"
                               onClick={() =>
                                 void triggerBoothUpdate(
                                   b.id,
                                   false,
                                   pickedForBooth || undefined,
-                                  isSuperAdmin && fleetEmergency,
+                                  isSuperAdmin,
                                 )
                               }
                             >
                               {pickedForBooth ? <RotateCcw size={12} /> : <Download size={12} />}{' '}
-                              {pickedForBooth ? 'สลับ/Rollback' : 'สั่งอัปเดต'}
+                              {pickedForBooth ? 'สลับ/Rollback ทันที' : 'อัปเดตทันที'}
                             </button>
                           </>
                         )}

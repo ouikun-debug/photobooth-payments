@@ -16,16 +16,28 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.6`** | Real-Time Nikon & Canon DSLR Live View (Keep-Alive + Binary WebSocket + GPU Canvas + Nikon D5000 support) + Central Fleet OTA |
-| **SQLite Schema Version** | **`PRAGMA user_version = 6`** | WAL mode, Foreign Keys ON, Migration v6 (เพิ่ม `booths.target_release_emergency`, `ota_status`, `ota_error`, `ota_updated_at` + `emergency_maintenance` ใน `global_settings`) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.7`** | Instant OTA with Live `%` Progress, Stuck-Session Auto-Heal & 1-Tap Reset + Real-Time Nikon & Canon DSLR Live View |
+| **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
 | **Automated Test Suite** | 🟢 **35 / 35 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (35 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.6` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.7` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-07 — `v1.2.7` Instant OTA with Live `%` Progress + Stuck-Session Auto-Heal (`booth_session_already_active` Fix)
+**หัวข้อ:** แก้ปัญหาเซสชั่นค้างยกเลิกไม่ได้บน Kiosk + ยกเครื่อง OTA ให้เริ่มอัปเดตทันทีพร้อมแถบ `%` ความคืบหน้าและรายงานสาเหตุแบบเรียลไทม์
+- **Stuck-Session Auto-Heal & 1-Tap Reset (`src/bridge/index.mjs`, `web/kiosk/src/App.tsx`)**:
+  - เพิ่ม `reconcileOrClearActiveOrder()` และ `POST /api/session/clear` บน Bridge — เมื่อสร้าง PromptPay QR ใหม่ (`POST /api/orders`) หากมีออเดอร์ `pending` เก่าค้างอยู่ Bridge จะตรวจและยกเลิกกับเซิร์ฟเวอร์กลางให้อย่างปลอดภัยอัตโนมัติ (ยังคงปกป้องออเดอร์ `paid`) ไม่ติด `409 booth_session_already_active` ค้าง 15 นาทีอีกต่อไป
+  - ปุ่ม **เปลี่ยนกรอบรูป / ยกเลิก** และ **← หน้าหลัก** จะเรียก `POST /api/session/clear` ปลดล็อก Bridge เสมอ และแปลงข้อความ error เป็นภาษาไทยทั้งหมดพร้อมปุ่ม **เคลียร์เซสชั่นค้างและสร้าง QR ใหม่**
+- **Instant OTA + Real-Time `%` Progress & Diagnostics (`src/server/db.mjs`, `routes/releases.mjs`, `routes/booth.mjs`, `routes/admin.mjs`, `scripts/windows-bootstrap.ps1`, `web/admin/src/components/ReleasesTab.tsx`)**:
+  - **SQLite Migration v7 (`PRAGMA user_version = 7`)**: เพิ่ม `booths.ota_progress` (`0–100`) และ `booths.ota_message`
+  - ลดรอบ Heartbeat บน Bridge จาก `25 วิ` → **`8 วิ`**, เคลียร์ ghost `activeOrderId` ก่อนเช็ก OTA, รายงาน `10%` ทันทีเมื่อเริ่ม PowerShell และรายงานสาเหตุภาษาไทยทันทีหากติดเงื่อนไขใด
+  - อัปเกรด `scripts/windows-bootstrap.ps1` ให้ดาวน์โหลด ZIP แบบ `.NET HttpWebRequest` streaming พร้อมยิง `%` ละเอียด (`14%–58%` ดาวน์โหลด → `62%` SHA-256 → `70%` แตกไฟล์ → `78%` สำรอง → `84%` ติดตั้ง → `90%` รีสตาร์ต 15 วิ → `100%` สำเร็จ)
+  - หน้า Admin (`ReleasesTab.tsx`) เพิ่ม **Progress Bar + `%`**, **Auto-refresh ทุก 2.5 วินาที** ขณะมีตู้กำลังอัปเดต, จุดสถานะออนไลน์/ออฟไลน์, แจ้งเตือนสาเหตุทันทีถ้าตู้ค้าง และปุ่ม **`อัปเดตทันที`** คลิกเดียว
+- **Verified**: `npm run check` ผ่าน 100% บน Node `v22.23.1` (`eslint`, `prettier`, `tsc`, **35/35** tests รวม regression test `POST /api/session/clear` และ `otaProgress`/`otaMessage`, Admin + Kiosk Vite builds)
 
 ### 2026-12-07 — `v1.2.6` Real-Time Nikon & Canon DSLR Live View + Full-Resolution Capture Pipeline (Windows OTA Published)
 **หัวข้อ:** พัฒนาภาพสด Real-Time ไร้กระตุกผ่านสาย USB เส้นเดียวสำหรับกล้อง Nikon (รวม D5000) และ Canon โดยไม่ต้องแปลงเป็น Virtual Webcam

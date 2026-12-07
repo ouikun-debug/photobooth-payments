@@ -206,6 +206,9 @@ export default function App() {
       await bridgeApi(`/api/orders/${encodeURIComponent(activeOrder.orderId)}`, { method: 'DELETE' }).catch(
         () => {},
       );
+    } else if (screen !== 'welcome') {
+      // Clear any orphaned/abandoned local session lock on Bridge so the booth never deadlocks
+      await bridgeApi('/api/session/clear', { method: 'POST' }).catch(() => {});
     }
     setActiveOrder(null);
     setFallbackQrDataUrl('');
@@ -230,7 +233,7 @@ export default function App() {
     if (bootstrap?.config.promoPopup.enabled) {
       setShowPromo(true);
     }
-  }, [activeOrder, bootstrap, selectedFrame, stopPolling]);
+  }, [activeOrder, bootstrap, screen, selectedFrame, stopPolling]);
 
   // Enter Capture Studio safely once order is paid
   const startCaptureForOrder = useCallback(
@@ -304,7 +307,7 @@ export default function App() {
 
   // Create PromptPay QR order
   const createPromptPayOrder = useCallback(
-    async (voucherCodeOverride?: string) => {
+    async (voucherCodeOverride?: string, forceReplaceSession = false) => {
       if (!selectedFrame) return;
       setPayBusy(true);
       setPayError(null);
@@ -321,6 +324,7 @@ export default function App() {
             frameId: selectedFrame.id,
             extraPrints,
             voucherCode: voucherCodeOverride ?? appliedVoucher?.code ?? undefined,
+            ...(forceReplaceSession ? { forceReplaceSession: true } : {}),
           }),
         });
         setActiveOrder(order);
@@ -349,7 +353,18 @@ export default function App() {
         }
         startOrderPolling(order.orderId);
       } catch (err) {
-        setPayError(err instanceof Error ? err.message : 'สร้างรายการชำระเงินไม่สำเร็จ');
+        const rawMsg = err instanceof Error ? err.message : '';
+        if (rawMsg === 'booth_session_already_active') {
+          setPayError(
+            'ตรวจพบเซสชั่นเก่าค้างอยู่ในเครื่องตู้ — กดปุ่ม "เคลียร์เซสชั่นค้างและสร้าง QR ใหม่" ด้านล่างเพื่อเริ่มใหม่ได้ทันที',
+          );
+        } else if (rawMsg === 'booth_not_configured') {
+          setPayError('เครื่องตู้ยังไม่ได้ตั้งค่าเชื่อมต่อเซิร์ฟเวอร์ กรุณาติดต่อเจ้าหน้าที่');
+        } else if (rawMsg === 'payments_temporarily_paused' || rawMsg === 'booth_in_maintenance') {
+          setPayError('ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่');
+        } else {
+          setPayError(rawMsg || 'สร้างรายการชำระเงินไม่สำเร็จ กรุณาลองใหม่');
+        }
       } finally {
         setPayBusy(false);
       }
@@ -1323,14 +1338,23 @@ export default function App() {
                           </button>
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => createPromptPayOrder()}
-                          disabled={payBusy}
-                        >
-                          สร้าง PromptPay QR ใหม่
-                        </button>
+                        <div style={{ display: 'grid', gap: 10, justifyItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              void createPromptPayOrder(
+                                undefined,
+                                Boolean(payError && payError.includes('เซสชั่นเก่าค้าง')),
+                              )
+                            }
+                            disabled={payBusy}
+                          >
+                            {payError && payError.includes('เซสชั่นเก่าค้าง')
+                              ? 'เคลียร์เซสชั่นค้างและสร้าง QR ใหม่'
+                              : 'สร้าง PromptPay QR ใหม่'}
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}
@@ -1439,8 +1463,11 @@ export default function App() {
                           await bridgeApi(`/api/orders/${encodeURIComponent(activeOrder.orderId)}`, {
                             method: 'DELETE',
                           }).catch(() => {});
+                        } else {
+                          await bridgeApi('/api/session/clear', { method: 'POST' }).catch(() => {});
                         }
                         setActiveOrder(null);
+                        setPayError(null);
                         setScreen('select-frame');
                       }}
                     >

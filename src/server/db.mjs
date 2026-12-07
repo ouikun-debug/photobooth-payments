@@ -453,6 +453,21 @@ export function migrateDatabase(db) {
 
     runMigrationV6();
   }
+
+  if (currentVersion < 7) {
+    const runMigrationV7 = db.transaction(() => {
+      if (!hasColumn(db, 'booths', 'ota_progress')) {
+        db.exec(`ALTER TABLE booths ADD COLUMN ota_progress INTEGER NOT NULL DEFAULT 0`);
+      }
+      if (!hasColumn(db, 'booths', 'ota_message')) {
+        db.exec(`ALTER TABLE booths ADD COLUMN ota_message TEXT NOT NULL DEFAULT ''`);
+      }
+
+      db.pragma('user_version = 7');
+    });
+
+    runMigrationV7();
+  }
 }
 
 export const DEFAULT_EMERGENCY_MAINTENANCE = {

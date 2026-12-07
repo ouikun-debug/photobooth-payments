@@ -305,6 +305,35 @@ test('live Booth Bridge process enforces DNS-rebinding Host guard, caches assets
   assert.ok(sess.downloadToken);
   assert.match(sess.qrDataUrl, /^data:image\/png;base64,/);
 
+  // 4b. Stuck-session protection & 1-tap recovery via POST /api/session/clear
+  const ordStuckRes = await fetch(`${bridgeUrl}/api/orders`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: 'frm-int', voucherCode: 'INTFREE' }),
+  });
+  assert.equal(ordStuckRes.status, 201);
+  const ordStuck = await ordStuckRes.json();
+  // Active paid order is protected against accidental overwrite
+  const blockedRes = await fetch(`${bridgeUrl}/api/orders`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frameId: 'frm-int', voucherCode: 'INTFREE' }),
+  });
+  assert.equal(blockedRes.status, 409);
+  const blockedBody = await blockedRes.json();
+  assert.equal(blockedBody.error, 'booth_session_already_active');
+  assert.equal(blockedBody.canResume, true);
+  // Explicit session clear releases the stuck lock cleanly
+  const clearRes = await fetch(`${bridgeUrl}/api/session/clear`, { method: 'POST' });
+  assert.equal(clearRes.status, 200);
+  const clearBody = await clearRes.json();
+  assert.equal(clearBody.ok, true);
+  assert.equal(clearBody.clearedOrderId, ordStuck.orderId);
+  assert.equal(clearBody.activeOrderId, null);
+  const afterClearReady = await (await fetch(`${bridgeUrl}/api/readiness?screen=welcome`)).json();
+  assert.equal(afterClearReady.activeOrderId, null);
+  assert.equal(afterClearReady.kioskIdle, true);
+
   // 5. Local Setup UI (.env.agent) endpoints enforce PIN, mask BOOTH_TOKEN, and save cleanly
   const unauthCfg = await fetch(`${bridgeUrl}/api/local/config`);
   assert.equal(unauthCfg.status, 401);

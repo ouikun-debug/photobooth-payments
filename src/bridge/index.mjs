@@ -111,6 +111,7 @@ let activeOrderStartedAt = 0;
 let pendingUpdate = false;
 let targetReleaseId = null;
 let emergencyUpdate = false;
+let lastReportedOtaBlock = '';
 let centralMaintenance = { paused: false, pausePaymentsOnly: true, message: '', scope: 'none' };
 let kioskScreen = 'welcome';
 let lastKioskScreenAt = 0;
@@ -285,6 +286,116 @@ function clearStaleActiveOrder() {
     activeOrderId = null;
     activeOrderStartedAt = 0;
   }
+}
+
+/**
+ * Inspect the current local activeOrderId against Central and safely clear it if:
+ * - it is already terminal (expired/failed/refunded/completed/404), OR
+ * - it is still pending and cancelIfPending/forceClear is requested (safely cancels Stripe PI on Central), OR
+ * - forceClear is explicitly requested (operator/kiosk session reset).
+ * Preserves paid orders unless forceClear=true so we never silently discard a paid customer session.
+ */
+async function reconcileOrClearActiveOrder({ cancelIfPending = false, forceClear = false } = {}) {
+  clearStaleActiveOrder();
+  const orderId = activeOrderId;
+  if (!orderId) return { cleared: true, previousOrderId: null, paidOrderId: null };
+
+  if (!centralClient) {
+    if (forceClear) {
+      activeOrderId = null;
+      activeOrderStartedAt = 0;
+      return { cleared: true, previousOrderId: orderId, paidOrderId: null };
+    }
+    return { cleared: false, previousOrderId: orderId, paidOrderId: null };
+  }
+
+  let statusData = null;
+  try {
+    statusData = await centralClient.request(
+      centralClient.boothPath(`/orders/${encodeURIComponent(orderId)}`),
+      { timeoutMs: 5000 },
+    );
+  } catch (err) {
+    if (err.status === 404) {
+      if (activeOrderId === orderId) {
+        activeOrderId = null;
+        activeOrderStartedAt = 0;
+      }
+      return { cleared: true, previousOrderId: orderId, paidOrderId: null };
+    }
+    if (forceClear) {
+      if (activeOrderId === orderId) {
+        activeOrderId = null;
+        activeOrderStartedAt = 0;
+      }
+      return { cleared: true, previousOrderId: orderId, paidOrderId: null };
+    }
+    return { cleared: false, previousOrderId: orderId, paidOrderId: null };
+  }
+
+  const paySt = statusData?.payment_status;
+  const fulSt = statusData?.fulfillment_status;
+  if (['failed', 'expired', 'refunded'].includes(paySt) || ['completed', 'failed'].includes(fulSt)) {
+    if (activeOrderId === orderId) {
+      activeOrderId = null;
+      activeOrderStartedAt = 0;
+    }
+    return { cleared: true, previousOrderId: orderId, paidOrderId: null };
+  }
+
+  if (paySt === 'pending' && (cancelIfPending || forceClear)) {
+    try {
+      await centralClient.request(centralClient.boothPath(`/orders/${encodeURIComponent(orderId)}`), {
+        method: 'DELETE',
+        timeoutMs: 8000,
+      });
+      if (activeOrderId === orderId) {
+        activeOrderId = null;
+        activeOrderStartedAt = 0;
+      }
+      return { cleared: true, previousOrderId: orderId, paidOrderId: null };
+    } catch (err) {
+      if (err.status === 409 && !forceClear && String(err.message || '').includes('paid')) {
+        return { cleared: false, previousOrderId: orderId, paidOrderId: orderId };
+      }
+      if (err.status === 404 || err.status === 409 || forceClear) {
+        if (activeOrderId === orderId) {
+          activeOrderId = null;
+          activeOrderStartedAt = 0;
+        }
+        return { cleared: true, previousOrderId: orderId, paidOrderId: null };
+      }
+      return { cleared: false, previousOrderId: orderId, paidOrderId: null };
+    }
+  }
+
+  if (paySt === 'paid') {
+    if (!forceClear) {
+      return { cleared: false, previousOrderId: orderId, paidOrderId: orderId };
+    }
+    // Explicit operator/kiosk reset of a stuck session
+    await centralClient
+      .request(centralClient.boothPath(`/orders/${encodeURIComponent(orderId)}/status`), {
+        method: 'POST',
+        body: { status: 'failed', error: 'cleared_at_kiosk' },
+        timeoutMs: 5000,
+      })
+      .catch(() => {});
+    if (activeOrderId === orderId) {
+      activeOrderId = null;
+      activeOrderStartedAt = 0;
+    }
+    return { cleared: true, previousOrderId: orderId, paidOrderId: null };
+  }
+
+  if (forceClear) {
+    if (activeOrderId === orderId) {
+      activeOrderId = null;
+      activeOrderStartedAt = 0;
+    }
+    return { cleared: true, previousOrderId: orderId, paidOrderId: null };
+  }
+  return { cleared: false, previousOrderId: orderId, paidOrderId: null };
 }
 
 function computeUpdateAvailable(rel) {
@@ -724,12 +835,25 @@ app.post('/api/orders', async (req, res) => {
   if (!centralClient) return res.status(503).json({ error: 'booth_not_configured' });
   clearStaleActiveOrder();
   if (activeOrderId) {
-    return res.status(409).json({ error: 'booth_session_already_active', activeOrderId });
+    const check = await reconcileOrClearActiveOrder({
+      cancelIfPending: true,
+      forceClear: Boolean(req.body?.forceReplaceSession),
+    });
+    if (!check.cleared && activeOrderId) {
+      return res.status(409).json({
+        error: 'booth_session_already_active',
+        activeOrderId,
+        paymentStatus: check.paidOrderId ? 'paid' : 'pending',
+        canResume: Boolean(check.paidOrderId),
+      });
+    }
   }
   try {
+    const body = { ...(req.body || {}) };
+    delete body.forceReplaceSession;
     const data = await centralClient.request(centralClient.boothPath('/orders'), {
       method: 'POST',
-      body: req.body,
+      body,
       timeoutMs: 15_000,
     });
     activeOrderId = data.orderId;
@@ -738,6 +862,17 @@ app.post('/api/orders', async (req, res) => {
   } catch (err) {
     return res.status(err.status || 502).json({ error: err.message });
   }
+});
+
+// Explicitly clear any stuck local session lock (cancels pending Stripe QR on Central safely first)
+app.post('/api/session/clear', async (_req, res) => {
+  const result = await reconcileOrClearActiveOrder({ cancelIfPending: true, forceClear: true });
+  return res.json({
+    ok: true,
+    cleared: result.cleared,
+    clearedOrderId: result.previousOrderId,
+    activeOrderId,
+  });
 });
 
 app.get('/api/orders/:orderId', async (req, res) => {
@@ -787,9 +922,14 @@ app.delete('/api/orders/:orderId', async (req, res) => {
     return res.json(data);
   } catch (err) {
     // Release local booth lock if Central confirms the order is no longer pending (404/409)
-    if ((err.status === 404 || err.status === 409) && activeOrderId === req.params.orderId) {
-      activeOrderId = null;
-      activeOrderStartedAt = 0;
+    // or if reconciling confirms it is not an actively paid order (prevents 15-min deadlocks on 502)
+    if (activeOrderId === req.params.orderId) {
+      if (err.status === 404 || err.status === 409) {
+        activeOrderId = null;
+        activeOrderStartedAt = 0;
+      } else {
+        await reconcileOrClearActiveOrder({ cancelIfPending: false, forceClear: false }).catch(() => {});
+      }
     }
     return res.status(err.status || 502).json({ error: err.message });
   }
@@ -1074,12 +1214,20 @@ async function syncHeartbeat() {
       diskFreeMb = null;
     }
 
+    clearStaleActiveOrder();
+    const isKioskIdleBeforeHb =
+      !activeOrderId &&
+      (kioskScreen === 'welcome' || !lastKioskScreenAt || Date.now() - lastKioskScreenAt > 60_000);
     const hb = await centralClient.request(centralClient.boothPath('/heartbeat'), {
       method: 'POST',
       body: {
         cameraReady: cameraMode === 'webrtc' ? true : dslrStatus.ready,
         printerReady: printer.isConfigured() && printerHealth.ok,
         activeOrderId,
+        kioskIdle: isKioskIdleBeforeHb,
+        kioskScreen,
+        autoOtaUpdate: runtimeEnv.AUTO_OTA_UPDATE !== 'false',
+        platform: process.platform,
         bridgeVersion: buildInfo.commit ? `${buildInfo.version}+${buildInfo.commit}` : buildInfo.version,
         hardwareHealth: {
           printerCode: printerHealth.code,
@@ -1109,22 +1257,80 @@ async function syncHeartbeat() {
     await telemetry.flush();
     await centralClient.flushQueue();
 
-    // Auto-apply OTA cleanly when pushed from central (or emergency override) and booth is completely idle
-    clearStaleActiveOrder();
-    const isKioskIdle =
-      !activeOrderId &&
-      (kioskScreen === 'welcome' || !lastKioskScreenAt || Date.now() - lastKioskScreenAt > 60_000);
-    const autoOtaAllowed = runtimeEnv.AUTO_OTA_UPDATE !== 'false' || emergencyUpdate;
-    if (autoOtaAllowed && pendingUpdate && isKioskIdle && process.platform === 'win32') {
-      const otaResult = spawnWindowsOtaUpdater({ manual: false });
-      if (otaResult.ok) {
-        telemetry.record({
-          category: 'ota',
-          severity: 'info',
-          code: 'auto_ota_triggered',
-          message: `เริ่มอัปเดต OTA${emergencyUpdate ? ' (ฉุกเฉิน)' : ''} อัตโนมัติตอนตู้ว่าง (target ${targetReleaseId || 'latest'})`,
-        });
-        console.log(JSON.stringify({ event: 'auto_ota_triggered', targetReleaseId, emergencyUpdate }));
+    // Auto-apply OTA cleanly when pushed from central (or immediate/emergency override)
+    if (!pendingUpdate) {
+      lastReportedOtaBlock = '';
+    } else {
+      clearStaleActiveOrder();
+      // Never let a ghost/already-completed order block OTA
+      if (activeOrderId) {
+        await reconcileOrClearActiveOrder({
+          cancelIfPending: kioskScreen === 'welcome',
+          forceClear: false,
+        }).catch(() => {});
+      }
+      const isKioskIdle =
+        !activeOrderId &&
+        (kioskScreen === 'welcome' || !lastKioskScreenAt || Date.now() - lastKioskScreenAt > 60_000);
+      const canRunNow = emergencyUpdate ? !activeOrderId : isKioskIdle;
+      const autoOtaAllowed = runtimeEnv.AUTO_OTA_UPDATE !== 'false' || emergencyUpdate;
+
+      let blockReason = '';
+      if (process.platform !== 'win32') {
+        blockReason = `เครื่องนี้เป็น ${process.platform} (รองรับ OTA อัตโนมัติเฉพาะ Windows)`;
+      } else if (!autoOtaAllowed) {
+        blockReason = 'ตู้ปิด Auto-OTA ไว้ (AUTO_OTA_UPDATE=false) — กด "อัปเดตทันที" เพื่อบังคับเริ่ม';
+      } else if (activeOrderId) {
+        blockReason = `มีลูกค้ากำลังใช้งานอยู่ (Order ${activeOrderId.slice(0, 8)}) · จะอัปเดตทันทีที่ถ่ายเสร็จ`;
+      } else if (!canRunNow) {
+        blockReason = `หน้าจอกำลังเปิดหน้า "${kioskScreen}" · จะอัปเดตทันทีที่กลับหน้าแรก (หรือกด "อัปเดตทันที")`;
+      }
+
+      if (!blockReason) {
+        const otaResult = spawnWindowsOtaUpdater({ manual: emergencyUpdate });
+        if (otaResult.ok) {
+          lastReportedOtaBlock = '';
+          telemetry.record({
+            category: 'ota',
+            severity: 'info',
+            code: 'auto_ota_triggered',
+            message: `เริ่มอัปเดต OTA${emergencyUpdate ? ' (ทันที)' : ''} อัตโนมัติ (target ${targetReleaseId || 'latest'})`,
+          });
+          console.log(JSON.stringify({ event: 'auto_ota_triggered', targetReleaseId, emergencyUpdate }));
+          // Immediately notify Central (10%) so Admin UI shows live progress before PowerShell cold-starts
+          void centralClient
+            .request(centralClient.boothPath('/releases/status'), {
+              method: 'POST',
+              body: {
+                status: 'downloading',
+                progress: 10,
+                message: 'ตู้รับคำสั่งแล้ว · กำลังเปิดระบบอัปเดต (PowerShell)...',
+                releaseId: targetReleaseId || undefined,
+              },
+              timeoutMs: 6000,
+            })
+            .catch(() => {});
+        } else if (otaResult.error === 'ota_retry_backoff') {
+          blockReason = `รอ Retry อัตโนมัติหลังรอบก่อนขัดข้อง${otaResult.lastError ? `: ${otaResult.lastError.slice(0, 140)}` : ''}`;
+        } else if (otaResult.error && otaResult.error !== 'ota_already_in_progress') {
+          blockReason = `ไม่สามารถเริ่มตัวอัปเดตได้ (${otaResult.error})`;
+        }
+      }
+
+      if (blockReason && blockReason !== lastReportedOtaBlock) {
+        lastReportedOtaBlock = blockReason;
+        void centralClient
+          .request(centralClient.boothPath('/releases/status'), {
+            method: 'POST',
+            body: {
+              status: 'queued',
+              progress: 5,
+              message: blockReason,
+              releaseId: targetReleaseId || undefined,
+            },
+            timeoutMs: 6000,
+          })
+          .catch(() => {});
       }
     }
   } catch (err) {
@@ -1135,7 +1341,7 @@ async function syncHeartbeat() {
 
 const heartbeatTimer = setInterval(() => {
   if (!stopped) syncHeartbeat();
-}, 25_000);
+}, 8_000);
 heartbeatTimer.unref();
 
 // Periodic OTA manifest check every 30 minutes

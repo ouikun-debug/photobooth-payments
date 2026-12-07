@@ -700,11 +700,61 @@ function Invoke-Update {
     $statusUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/status"
     $manifestUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/latest"
 
-    function Send-OtaProgress([string]$Status, [string]$ReleaseId, [string]$Version, [string]$ErrMsg = "") {
+    function Send-OtaProgress([string]$Status, [string]$ReleaseId, [string]$Version, [string]$ErrMsg = "", [int]$Progress = -1, [string]$Message = "") {
       try {
-        $payload = @{ status = $Status; releaseId = $ReleaseId; version = $Version; error = $ErrMsg } | ConvertTo-Json -Compress
-        Invoke-RestMethod -Method Post -Uri $statusUrl -Headers $headers -ContentType "application/json" -Body $payload -TimeoutSec 8 | Out-Null
+        $obj = @{ status = $Status; releaseId = $ReleaseId; version = $Version; error = $ErrMsg }
+        if ($Progress -ge 0) { $obj["progress"] = $Progress }
+        if ($Message) { $obj["message"] = $Message }
+        $payload = $obj | ConvertTo-Json -Compress
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+        Invoke-RestMethod -Method Post -Uri $statusUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 8 | Out-Null
       } catch {}
+    }
+
+    function Download-OtaZipWithProgress([string]$Url, [string]$OutFile, [string]$ReleaseId, [string]$Version, [long]$ExpectedBytes) {
+      $req = $null
+      $resp = $null
+      $inStream = $null
+      $outStream = $null
+      try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = "GET"
+        $req.Timeout = 240000
+        $req.ReadWriteTimeout = 240000
+        $req.Headers.Add("Authorization", "Bearer $boothToken")
+        $resp = $req.GetResponse()
+        $totalBytes = if ($resp.ContentLength -gt 0) { [long]$resp.ContentLength } elseif ($ExpectedBytes -gt 0) { [long]$ExpectedBytes } else { 0 }
+        $inStream = $resp.GetResponseStream()
+        $outStream = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buffer = New-Object byte[] 32768
+        [long]$received = 0
+        $lastSentPct = 14
+        $lastSentAt = [DateTime]::UtcNow
+        while ($true) {
+          $read = $inStream.Read($buffer, 0, $buffer.Length)
+          if ($read -le 0) { break }
+          $outStream.Write($buffer, 0, $read)
+          $received += $read
+          if ($totalBytes -gt 0) {
+            $dlRatio = [Math]::Min(1.0, ([double]$received / [double]$totalBytes))
+            $mappedPct = 15 + [int][Math]::Round($dlRatio * 43) # 15% .. 58%
+            $nowUtc = [DateTime]::UtcNow
+            if (($mappedPct -ge ($lastSentPct + 7)) -or (($nowUtc - $lastSentAt).TotalMilliseconds -ge 900 -and $mappedPct -gt $lastSentPct)) {
+              $lastSentPct = $mappedPct
+              $lastSentAt = $nowUtc
+              $recMb = [Math]::Round($received / 1MB, 2)
+              $totMb = [Math]::Round($totalBytes / 1MB, 2)
+              $dlPct = [int][Math]::Round($dlRatio * 100)
+              Send-OtaProgress -Status "downloading" -ReleaseId $ReleaseId -Version $Version -Progress $mappedPct -Message "กำลังดาวน์โหลด v$Version ($dlPct% · $recMb / $totMb MB)"
+            }
+          }
+        }
+        $outStream.Flush()
+      } finally {
+        if ($outStream) { $outStream.Dispose() }
+        if ($inStream) { $inStream.Dispose() }
+        if ($resp) { $resp.Close() }
+      }
     }
 
     $manifest = $null
@@ -715,7 +765,7 @@ function Invoke-Update {
       $manifestErr = $_.Exception.Message
       Write-Warn "ดึงข้อมูล OTA จากเซิร์ฟเวอร์ไม่สำเร็จ: $manifestErr"
       if ($NonInteractive) {
-        Send-OtaProgress -Status "failed" -ReleaseId "" -Version "" -ErrMsg "Manifest fetch failed: $manifestErr"
+        Send-OtaProgress -Status "failed" -ReleaseId "" -Version "" -ErrMsg "Manifest fetch failed: $manifestErr" -Progress 0 -Message "ดึงข้อมูลเวอร์ชันจากเซิร์ฟเวอร์ไม่สำเร็จ: $manifestErr"
       }
     }
 
@@ -737,12 +787,24 @@ function Invoke-Update {
       $backedUp = $false
 
       try {
-        Send-OtaProgress -Status "downloading" -ReleaseId $rel.id -Version $rel.version
+        $sizeMb = [Math]::Round($rel.sizeBytes / 1MB, 2)
+        Send-OtaProgress -Status "downloading" -ReleaseId $rel.id -Version $rel.version -Progress 14 -Message "กำลังเริ่มดาวน์โหลด v$($rel.version) ($sizeMb MB)..."
         $dlUrl = "$centralUrl$($rel.downloadPath)"
         Write-Info "กำลังดาวน์โหลดจาก $dlUrl ..."
-        Invoke-WebRequest -Uri $dlUrl -Headers $headers -OutFile $tmpZip -UseBasicParsing -TimeoutSec 240
+        try {
+          Download-OtaZipWithProgress -Url $dlUrl -OutFile $tmpZip -ReleaseId $rel.id -Version $rel.version -ExpectedBytes ([long]$rel.sizeBytes)
+        } catch {
+          Write-Warn "Streaming download fallback: $($_.Exception.Message)"
+          $prevProgress = $ProgressPreference
+          $ProgressPreference = 'SilentlyContinue'
+          try {
+            Invoke-WebRequest -Uri $dlUrl -Headers $headers -OutFile $tmpZip -UseBasicParsing -TimeoutSec 240
+          } finally {
+            $ProgressPreference = $prevProgress
+          }
+        }
 
-        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version
+        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 62 -Message "ดาวน์โหลดเสร็จแล้ว · กำลังตรวจลายเซ็น SHA-256..."
         $actualSha = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLower()
         $expectedSha = $rel.sha256.ToLower()
         if ($actualSha -ne $expectedSha) {
@@ -750,6 +812,7 @@ function Invoke-Update {
         }
         Write-Ok "ตรวจ SHA-256 ผ่านแล้ว ($actualSha)"
 
+        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 70 -Message "ตรวจ SHA-256 ผ่าน · กำลังแตกไฟล์อัปเดต..."
         Unblock-File -Path $tmpZip -ErrorAction SilentlyContinue
         Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
 
@@ -763,11 +826,13 @@ function Invoke-Update {
           }
         }
 
+        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 78 -Message "กำลังสำรองเวอร์ชันเดิม & ปิดโปรแกรมชั่วคราว..."
         Invoke-StopAll
         $stoppedRuntime = $true
         Backup-CurrentRuntime $backupDir
         $backedUp = $true
 
+        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 84 -Message "กำลังติดตั้งไฟล์เวอร์ชันใหม่ v$($rel.version)..."
         Write-Info "กำลังสลับไฟล์เป็นเวอร์ชัน v$($rel.version) (คง .env.agent และ data/ ไว้ครบถ้วน)..."
         $excludeNames = @(".env.agent", "data")
         Get-ChildItem $srcRoot -Force | Where-Object { $excludeNames -notcontains $_.Name } | ForEach-Object {
@@ -781,12 +846,12 @@ function Invoke-Update {
         }
         Get-ChildItem $RepoRoot -Recurse -File -Include *.bat,*.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
-        Send-OtaProgress -Status "restarting" -ReleaseId $rel.id -Version $rel.version
+        Send-OtaProgress -Status "restarting" -ReleaseId $rel.id -Version $rel.version -Progress 90 -Message "กำลังรีสตาร์ตโปรแกรม & ทดสอบสุขภาพ (15 วินาที)..."
         Write-Info "กำลังทดสอบสตาร์ตเวอร์ชันใหม่ (Health Verification 15 วินาที)..."
         if (-not (Test-BridgeStartupHealth -Port $port)) {
           Write-Err "เวอร์ชันใหม่ไม่สามารถสตาร์ตได้อย่างสมบูรณ์!"
           Restore-RuntimeBackup $backupDir
-          Send-OtaProgress -Status "rolled_back" -ReleaseId $rel.id -Version $rel.version -ErrMsg "Health verification 15s failed; restored previous runtime"
+          Send-OtaProgress -Status "rolled_back" -ReleaseId $rel.id -Version $rel.version -ErrMsg "Health verification 15s failed; restored previous runtime" -Progress 0 -Message "เวอร์ชันใหม่สตาร์ตไม่ผ่าน · ระบบ Rollback กลับเวอร์ชันเดิมแล้ว"
           if ($NonInteractive) {
             Write-Warn "กำลังเปิด Kiosk เวอร์ชันเดิมกลับขึ้นมาอัตโนมัติหลัง Rollback..."
             Invoke-StartKiosk
@@ -795,6 +860,7 @@ function Invoke-Update {
           throw "อัปเดตไม่สำเร็จ ระบบได้ Rollback กลับเป็นเวอร์ชันเดิมให้เรียบร้อยแล้ว"
         }
 
+        Send-OtaProgress -Status "restarting" -ReleaseId $rel.id -Version $rel.version -Progress 96 -Message "ทดสอบผ่านแล้ว · กำลังเปิดหน้าจอ Kiosk กลับมา..."
         try {
           $ackUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/ack"
           $ackBody = @{ releaseId = $rel.id; version = $rel.version } | ConvertTo-Json -Compress
@@ -810,9 +876,9 @@ function Invoke-Update {
         Write-Err "อัปเดต OTA ขัดข้อง: $errDetail"
         if ($backedUp) {
           Restore-RuntimeBackup $backupDir
-          Send-OtaProgress -Status "rolled_back" -ReleaseId $rel.id -Version $rel.version -ErrMsg $errDetail
+          Send-OtaProgress -Status "rolled_back" -ReleaseId $rel.id -Version $rel.version -ErrMsg $errDetail -Progress 0 -Message "ขัดข้องและ Rollback กลับแล้ว: $errDetail"
         } else {
-          Send-OtaProgress -Status "failed" -ReleaseId $rel.id -Version $rel.version -ErrMsg $errDetail
+          Send-OtaProgress -Status "failed" -ReleaseId $rel.id -Version $rel.version -ErrMsg $errDetail -Progress 0 -Message "อัปเดตล้มเหลว: $errDetail"
         }
         if ($NonInteractive) {
           if ($stoppedRuntime) {
