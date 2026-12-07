@@ -162,6 +162,39 @@ export function createBoothRouter({
         }
       : undefined;
 
+    const rawCf =
+      status.cloudflareTunnel && typeof status.cloudflareTunnel === 'object' ? status.cloudflareTunnel : null;
+    const VALID_CF_MODES = new Set(['service', 'named', 'quick', 'stopped', 'not_installed']);
+    const VALID_CF_PROTOS = new Set(['ssh', 'rdp', 'tcp']);
+    const sanitizeCfHttpsUrl = (val) => {
+      const s = typeof val === 'string' ? val.trim().slice(0, 220) : '';
+      if (!s) return null;
+      try {
+        const u = new URL(s);
+        if (u.protocol !== 'https:') return null;
+        return u.toString().replace(/\/+$/, '');
+      } catch {
+        return null;
+      }
+    };
+    const cloudflareTunnel = rawCf
+      ? {
+          installed: Boolean(rawCf.installed),
+          running: Boolean(rawCf.running),
+          mode: VALID_CF_MODES.has(String(rawCf.mode || '')) ? String(rawCf.mode) : 'not_installed',
+          publicUrl: sanitizeCfHttpsUrl(rawCf.publicUrl),
+          remoteUrl: sanitizeCfHttpsUrl(rawCf.remoteUrl),
+          remoteProtocol: VALID_CF_PROTOS.has(String(rawCf.remoteProtocol || ''))
+            ? String(rawCf.remoteProtocol)
+            : null,
+          serviceStatus:
+            typeof rawCf.serviceStatus === 'string' ? rawCf.serviceStatus.trim().slice(0, 32) : null,
+          error:
+            typeof rawCf.error === 'string' && rawCf.error.trim() ? rawCf.error.trim().slice(0, 200) : null,
+          updatedAt: typeof rawCf.updatedAt === 'string' ? rawCf.updatedAt.slice(0, 40) : nowIso(),
+        }
+      : undefined;
+
     boothAuth.touchLastSeen(req.booth.id, {
       cameraReady: Boolean(status.cameraReady),
       printerReady: Boolean(status.printerReady),
@@ -173,6 +206,7 @@ export function createBoothRouter({
       ...(typeof status.platform === 'string' ? { platform: status.platform.slice(0, 24) } : {}),
       ...(hardwareHealth ? { hardwareHealth } : {}),
       ...(hardwareInventory ? { hardwareInventory } : {}),
+      ...(cloudflareTunnel ? { cloudflareTunnel } : {}),
       updatedAt: nowIso(),
     });
 

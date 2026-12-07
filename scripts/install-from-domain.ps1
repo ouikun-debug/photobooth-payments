@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Photo Booth Studio — One-Line Windows Domain Installer
+  Photo Booth Studio - One-Line Windows Domain Installer
 .DESCRIPTION
   Run on a fresh Windows 10 (Home/Pro/LTSC) or Windows 11 (x64/ARM64) PC:
     irm __PUBLIC_BASE_URL__/install.ps1 | iex
@@ -12,7 +12,7 @@
 
   Security:
   - Contains ZERO server or Cloudflare secrets.
-  - Downloads the authenticated Windows bundle using only this booth's BOOTH_TOKEN.
+  - Downloads the authenticated Windows bundle using only this booth BOOTH_TOKEN.
   - Verifies SHA-256 checksum before extracting.
 #>
 
@@ -33,53 +33,53 @@ $InstallDir = if ($env:PB_INSTALL_DIR) { $env:PB_INSTALL_DIR.Trim() } else { "C:
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Photo Booth Studio — Windows One-Line Installer" -ForegroundColor Cyan
+Write-Host "  Photo Booth Studio - Windows One-Line Installer" -ForegroundColor Cyan
 Write-Host "  Server: $CentralUrl" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
 $BoothId = if ($env:PB_BOOTH_ID) { $env:PB_BOOTH_ID.Trim() } else { "" }
 while (-not $BoothId) {
-  $BoothId = (Read-Host "  1. กรอก BOOTH_ID (เช่น booth-01)").Trim()
+  $BoothId = (Read-Host "  1. Enter BOOTH_ID (e.g. booth-01)").Trim()
 }
 
 $BoothToken = if ($env:PB_BOOTH_TOKEN) { $env:PB_BOOTH_TOKEN.Trim() } else { "" }
 while (-not $BoothToken) {
-  $BoothToken = (Read-Host "  2. วาง BOOTH_TOKEN (จากหน้า Admin Dashboard)").Trim()
+  $BoothToken = (Read-Host "  2. Paste BOOTH_TOKEN (from Admin Dashboard)").Trim()
 }
 
-$DirInput = (Read-Host "  3. โฟลเดอร์ติดตั้ง [$InstallDir]").Trim()
+$DirInput = (Read-Host "  3. Install directory [$InstallDir]").Trim()
 if ($DirInput) { $InstallDir = $DirInput }
 
 # 1. Authenticate & fetch latest release manifest for this booth
 $ManifestUrl = "$CentralUrl/api/booths/$([uri]::EscapeDataString($BoothId))/releases/latest"
-Write-Host "  [INFO] กำลังตรวจสอบสิทธิ์และดึงเวอร์ชันล่าสุดจาก $CentralUrl ..." -ForegroundColor Gray
+Write-Host "  [INFO] Checking credentials and latest release from $CentralUrl ..." -ForegroundColor Gray
 $Headers = @{ Authorization = "Bearer $BoothToken" }
 $Manifest = Invoke-RestMethod -Uri $ManifestUrl -Headers $Headers -TimeoutSec 20
 
 if (-not $Manifest.hasRelease -or -not $Manifest.release) {
-  throw "ยังไม่มีไฟล์ Release สำหรับ Windows บนเซิร์ฟเวอร์ กรุณาอัปโหลด Release ใน Admin Dashboard หรือรัน npm run release:publish ก่อน"
+  throw "No Windows release found on server yet. Upload a release in Admin Dashboard or run npm run release:publish first."
 }
 
 $Rel = $Manifest.release
 $DownloadUrl = "$CentralUrl$($Rel.downloadPath)"
 $ExpectedSha = $Rel.sha256.ToLower()
 
-Write-Host "  [OK]   พบเวอร์ชัน v$($Rel.version) (channel: $($Rel.channel), $([Math]::Round($Rel.sizeBytes / 1MB, 2)) MB)" -ForegroundColor Green
+Write-Host "  [OK]   Found v$($Rel.version) (channel: $($Rel.channel), $([Math]::Round($Rel.sizeBytes / 1MB, 2)) MB)" -ForegroundColor Green
 
 # 2. Download bundle ZIP and verify SHA-256
 $TmpZip = Join-Path $env:TEMP ("photobooth-install-" + [Guid]::NewGuid().ToString("N") + ".zip")
 $TmpExtract = Join-Path $env:TEMP ("photobooth-extract-" + [Guid]::NewGuid().ToString("N"))
 
 try {
-  Write-Host "  [INFO] กำลังดาวน์โหลดชุดติดตั้ง..." -ForegroundColor Gray
+  Write-Host "  [INFO] Downloading Windows booth bundle..." -ForegroundColor Gray
   Invoke-WebRequest -Uri $DownloadUrl -Headers $Headers -OutFile $TmpZip -UseBasicParsing -TimeoutSec 240
 
   $ActualSha = (Get-FileHash -Path $TmpZip -Algorithm SHA256).Hash.ToLower()
   if ($ActualSha -ne $ExpectedSha) {
-    throw "SHA-256 checksum ไม่ตรงกัน! (expected $ExpectedSha, got $ActualSha) ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+    throw "SHA-256 checksum mismatch! (expected $ExpectedSha, got $ActualSha) Aborting install for safety."
   }
-  Write-Host "  [OK]   ยืนยันความถูกต้องไฟล์ (SHA-256) ผ่านแล้ว" -ForegroundColor Green
+  Write-Host "  [OK]   SHA-256 integrity verified" -ForegroundColor Green
 
   Unblock-File -Path $TmpZip -ErrorAction SilentlyContinue
   Expand-Archive -Path $TmpZip -DestinationPath $TmpExtract -Force
@@ -90,7 +90,7 @@ try {
     if ($Nested -and (Test-Path (Join-Path $Nested.FullName "src\bridge\index.mjs"))) {
       $SrcRoot = $Nested.FullName
     } else {
-      throw "โครงสร้างไฟล์ ZIP ไม่ถูกต้อง"
+      throw "Invalid release ZIP structure"
     }
   }
 
@@ -110,7 +110,7 @@ try {
   }
 
   Get-ChildItem $InstallDir -Recurse -File -Include *.bat,*.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
-  Write-Host "  [OK]   ติดตั้งไฟล์ลง $InstallDir เรียบร้อยแล้ว" -ForegroundColor Green
+  Write-Host "  [OK]   Installed files to $InstallDir" -ForegroundColor Green
 
   # 3. Write .env.agent (UTF-8 without BOM) if not already present
   $EnvPath = Join-Path $InstallDir ".env.agent"
@@ -131,6 +131,8 @@ PRINT_DRY_RUN=false
 DSLR_API_URL=http://127.0.0.1:5513
 DSLR_CAPTURE_DIR=
 DSLR_CAPTURE_CMD=
+# Capture | CaptureNoAf (recommended: CaptureNoAf for fixed-focus Nikon/Canon booths)
+DSLR_CAPTURE_MODE=Capture
 
 # Optional Windows Kiosk Browser overrides
 BROWSER_PATH=
@@ -138,12 +140,19 @@ KIOSK_SCALE_FACTOR=
 
 # Central OTA auto-apply when booth is idle (set false to opt out of non-emergency pushes)
 AUTO_OTA_UPDATE=true
+
+# Optional Cloudflare Tunnel (auto-starts when cloudflared is installed)
+CF_TUNNEL_AUTO=true
+CF_TUNNEL_TOKEN=
+CF_TUNNEL_PUBLIC_URL=
+CF_REMOTE_TARGET=auto
+CF_REMOTE_HOST=
 "@
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($EnvPath, $EnvContent, $Utf8NoBom)
-    Write-Host "  [OK]   สร้างไฟล์ .env.agent เรียบร้อยแล้ว" -ForegroundColor Green
+    Write-Host "  [OK]   Created .env.agent" -ForegroundColor Green
   } else {
-    Write-Host "  [INFO] พบ .env.agent เดิมอยู่แล้ว — คงค่าเดิมไว้ไม่ทับ" -ForegroundColor Gray
+    Write-Host "  [INFO] Existing .env.agent preserved" -ForegroundColor Gray
   }
 
   # 4. Acknowledge release installation to Central Server
@@ -156,14 +165,14 @@ AUTO_OTA_UPDATE=true
   Remove-Item Env:\PB_BOOTH_TOKEN -ErrorAction SilentlyContinue
 
   Write-Host ""
-  Write-Host "  ติดตั้งเสร็จสมบูรณ์!" -ForegroundColor Green
-  Write-Host "  โฟลเดอร์ติดตั้ง: $InstallDir" -ForegroundColor White
-  Write-Host "  - ดับเบิลคลิก Start-PhotoBooth.bat เพื่อเริ่มระบบ (จะติดตั้ง Node.js 22 ให้อัตโนมัติถ้ายังไม่มี)" -ForegroundColor Gray
-  Write-Host "  - ดับเบิลคลิก Doctor-PhotoBooth.bat เพื่อตรวจกล้อง/ปริ้นเตอร์/สิทธิ์" -ForegroundColor Gray
-  Write-Host "  - ดับเบิลคลิก Setup-CustomerCloudflare.bat หากต้องการผูก Cloudflare Tunnel ของลูกค้าเอง" -ForegroundColor Gray
+  Write-Host "  Installation complete!" -ForegroundColor Green
+  Write-Host "  Install folder: $InstallDir" -ForegroundColor White
+  Write-Host "  - Double-click Start-PhotoBooth.bat to launch (auto-installs Node.js 22 if missing)" -ForegroundColor Gray
+  Write-Host "  - Double-click Doctor-PhotoBooth.bat to check camera, printer, and permissions" -ForegroundColor Gray
+  Write-Host "  - Double-click Setup-CustomerCloudflare.bat to bind a custom Cloudflare Tunnel" -ForegroundColor Gray
   Write-Host ""
 
-  $LaunchNow = (Read-Host "  ต้องการเปิด Start-PhotoBooth.bat เลยตอนนี้ไหม? [Y/n]").Trim().ToLower()
+  $LaunchNow = (Read-Host "  Launch Start-PhotoBooth.bat now? [Y/n]").Trim().ToLower()
   if ($LaunchNow -ne "n") {
     Set-Location $InstallDir
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir "scripts\windows-bootstrap.ps1") -Action Start

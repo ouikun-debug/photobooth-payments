@@ -1,0 +1,187 @@
+import { useState } from 'react';
+import { Check, Copy, ExternalLink, Globe, Terminal } from 'lucide-react';
+import type { CloudflareTunnelStatus } from '../../../shared/types';
+
+function extractHostname(rawUrl: string | null): string {
+  if (!rawUrl) return '';
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return rawUrl.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  }
+}
+
+export function buildCfRemoteCommand(cf: CloudflareTunnelStatus): { label: string; command: string } | null {
+  if (!cf.remoteUrl) return null;
+  const host = extractHostname(cf.remoteUrl);
+  if (!host) return null;
+  if (cf.remoteProtocol === 'rdp') {
+    return {
+      label: 'คำสั่ง RDP',
+      command: `cloudflared access rdp --hostname ${host} --url rdp://127.0.0.1:13389`,
+    };
+  }
+  return {
+    label: cf.remoteProtocol === 'tcp' ? 'คำสั่ง TCP' : 'คำสั่ง SSH',
+    command: `ssh -o ProxyCommand="cloudflared access tcp --hostname ${host}" ${host}`,
+  };
+}
+
+function cfModeLabel(mode: CloudflareTunnelStatus['mode']): string {
+  switch (mode) {
+    case 'service':
+      return 'Windows Service';
+    case 'named':
+      return 'Named Tunnel';
+    case 'quick':
+      return 'Quick Tunnel';
+    case 'stopped':
+      return 'หยุดทำงาน';
+    default:
+      return 'ไม่ได้ติดตั้ง';
+  }
+}
+
+export function CfTunnelBadge({
+  cf,
+  compact = false,
+}: {
+  cf?: CloudflareTunnelStatus | null;
+  compact?: boolean;
+}) {
+  const [copiedKey, setCopiedKey] = useState<'web' | 'remote' | null>(null);
+
+  if (!cf || (!cf.installed && !cf.publicUrl && !cf.remoteUrl)) {
+    return null;
+  }
+
+  const remoteCmd = buildCfRemoteCommand(cf);
+
+  async function copyText(key: 'web' | 'remote', text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 2200);
+    } catch {
+      // ignore clipboard errors
+    }
+  }
+
+  if (compact) {
+    return (
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4, alignItems: 'center' }}>
+        <span className={`badge ${cf.running ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
+          <Globe size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+          CF {cf.running ? cfModeLabel(cf.mode) : 'หยุดอยู่'}
+        </span>
+        {cf.publicUrl && (
+          <a
+            href={cf.publicUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="badge"
+            style={{ fontSize: 11, textDecoration: 'none', color: '#0f766e', background: '#f0fdfa' }}
+            title={`เปิดดูหน้าตู้ออนไลน์ (${cf.publicUrl})`}
+          >
+            <ExternalLink size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+            ดูหน้าตู้
+          </a>
+        )}
+        {remoteCmd && (
+          <button
+            type="button"
+            className="sm secondary"
+            style={{ fontSize: 11, padding: '2px 7px', minHeight: 'auto' }}
+            title={remoteCmd.command}
+            onClick={() => void copyText('remote', remoteCmd.command)}
+          >
+            {copiedKey === 'remote' ? <Check size={10} /> : <Terminal size={10} />}{' '}
+            {copiedKey === 'remote' ? 'คัดลอกแล้ว' : remoteCmd.label}
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        background: cf.running ? '#f0fdfa' : '#fffbeb',
+        border: `1px solid ${cf.running ? '#99f6e4' : '#fde68a'}`,
+        borderRadius: 10,
+        padding: '10px 12px',
+        display: 'grid',
+        gap: 6,
+        fontSize: 12.5,
+      }}
+    >
+      <div className="between" style={{ gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+          <Globe size={14} color={cf.running ? '#0f766e' : '#b45309'} />
+          <span>Cloudflare Tunnel</span>
+          <span className={`badge ${cf.running ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
+            {cf.running ? `ออนไลน์ (${cfModeLabel(cf.mode)})` : cfModeLabel(cf.mode)}
+          </span>
+        </div>
+        {cf.serviceStatus && (
+          <span className="muted" style={{ fontSize: 11 }}>
+            Service: {cf.serviceStatus}
+          </span>
+        )}
+      </div>
+
+      {cf.publicUrl && (
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <a
+            href={cf.publicUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{
+              color: '#0f766e',
+              fontWeight: 600,
+              fontSize: 12,
+              textDecoration: 'underline',
+              wordBreak: 'break-all',
+            }}
+          >
+            <ExternalLink size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+            {cf.publicUrl}
+          </a>
+          <button
+            type="button"
+            className="sm secondary"
+            style={{ fontSize: 11, padding: '3px 8px', minHeight: 'auto' }}
+            onClick={() => void copyText('web', cf.publicUrl!)}
+          >
+            {copiedKey === 'web' ? <Check size={11} /> : <Copy size={11} />}{' '}
+            {copiedKey === 'web' ? 'คัดลอกแล้ว' : 'คัดลอกลิงก์'}
+          </button>
+        </div>
+      )}
+
+      {remoteCmd && (
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <code style={{ fontSize: 11, color: '#334155', wordBreak: 'break-all' }}>
+            {extractHostname(cf.remoteUrl)} ({(cf.remoteProtocol || 'ssh').toUpperCase()})
+          </code>
+          <button
+            type="button"
+            className="sm secondary"
+            style={{ fontSize: 11, padding: '3px 8px', minHeight: 'auto' }}
+            title={remoteCmd.command}
+            onClick={() => void copyText('remote', remoteCmd.command)}
+          >
+            {copiedKey === 'remote' ? <Check size={11} /> : <Terminal size={11} />}{' '}
+            {copiedKey === 'remote' ? 'คัดลอกคำสั่งแล้ว' : `คัดลอก${remoteCmd.label}`}
+          </button>
+        </div>
+      )}
+
+      {cf.error && (
+        <div style={{ fontSize: 11.5, color: '#b91c1c' }} title={cf.error}>
+          {cf.error}
+        </div>
+      )}
+    </div>
+  );
+}

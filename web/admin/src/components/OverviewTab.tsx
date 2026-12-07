@@ -18,7 +18,9 @@ import {
   Users,
 } from 'lucide-react';
 import { adminApi } from '../api';
+import { CfTunnelBadge } from './CfTunnelBadge';
 import { formatBaht, formatDateTimeTh, localDateInputValue, localRangeToIso } from '../../../shared/format';
+import type { CloudflareTunnelStatus } from '../../../shared/types';
 
 interface OverviewResponse {
   totals: {
@@ -96,7 +98,11 @@ interface OverviewResponse {
     conversion_rate_pct?: number;
     total_downloads?: number;
     total_portal_views?: number;
-    hardwareStatus?: { cameraReady?: boolean; printerReady?: boolean };
+    hardwareStatus?: {
+      cameraReady?: boolean;
+      printerReady?: boolean;
+      cloudflareTunnel?: CloudflareTunnelStatus;
+    };
   }>;
   recent: Array<{
     id: string;
@@ -950,8 +956,11 @@ export function OverviewTab() {
                         </span>
                       </td>
                       <td className="muted">
-                        กล้อง: {b.hardwareStatus?.cameraReady ? 'พร้อม' : '—'} · ปริ้น:{' '}
-                        {b.hardwareStatus?.printerReady ? 'พร้อม' : '—'}
+                        <div>
+                          กล้อง: {b.hardwareStatus?.cameraReady ? 'พร้อม' : '—'} · ปริ้น:{' '}
+                          {b.hardwareStatus?.printerReady ? 'พร้อม' : '—'}
+                        </div>
+                        <CfTunnelBadge cf={b.hardwareStatus?.cloudflareTunnel} compact />
                       </td>
                       <td className="num">{b.walkin_sessions || 0}</td>
                       <td className="num">{b.walkin_sessions ? `${b.conversion_rate_pct || 0}%` : '—'}</td>

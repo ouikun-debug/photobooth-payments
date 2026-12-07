@@ -16,16 +16,31 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.8`** | Raw Loopback TCP Client (`node:net`) Fix for digiCamControl 2.1.6.0 Duplicate `Content-Length` + Instant OTA `%` Progress + Stuck-Session Auto-Heal |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.9`** | Hybrid Mode Auto-Fallback to Real-Time DSLR Live View + Windows PS 5.1 UTF-8 BOM & `/install.ps1` ASCII Fix + Cloudflare Tunnel Auto-Run & Dashboard Share |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **36 / 36 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (36 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **41 / 41 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (41 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.8` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.9` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม SHA-256 Checksum และ UTF-8 BOM ทุกสคริปต์ PowerShell |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-07 — `v1.2.9` Hybrid Mode Real-Time DSLR Live View Auto-Fallback, Windows PS 5.1 UTF-8 BOM Fix & Cloudflare Tunnel Auto-Run
+**หัวข้อ:** ทำให้กล้อง Nikon D5000 + `digiCamControl 2.1.6.0` แสดงภาพสด Real-Time Live View ทันทีแม้ตั้งค่า `cameraMode: "hybrid"` โดยไม่มี Webcam เสียบอยู่, แก้ `ParserError` บน Windows PowerShell 5.1 ทั้งไฟล์ `.ps1` และ `/install.ps1`, พร้อม Cloudflare Tunnel Auto-Run + แชร์ลิงก์/รีโมทขึ้นหน้า Admin Dashboard
+- **Hybrid Mode Auto-Fallback to Real-Time DSLR Live View (`web/kiosk/src/components/CaptureStudio.tsx`)**:
+  - เพิ่มสถานะ `useDslrLiveView` + helper `shouldUseDslrLiveView()` ที่สลับไปใช้ `<DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount />` อัตโนมัติทันทีเมื่ออยู่ในโหมด `hybrid` แล้ว `enumerateDevices()` ไม่พบ Webcam (`0 videoinput`) หรือ `getUserMedia()` ล้มเหลว (`NotFoundError`)
+  - หยุดแสดงข้อความบล็อก `"ไม่พบกล้อง WebRTC"` และไม่ยิง `critical` `camera_lost` telemetry เมื่อ fallback สู่ DSLR Live View สำเร็จ (เปลี่ยนเป็น `info` `hybrid_fallback_dslr_liveview` แทน) พร้อมปิดกระจกกล้อง Nikon ทันทีตอน unmount/จบการถ่าย
+- **Windows PowerShell 5.1 UTF-8 BOM & `/install.ps1` `irm | iex` Fix (`scripts/*.ps1`, `src/server/routes/releases.mjs`)**:
+  - ยืนยัน UTF-8 BOM (`0xEF 0xBB 0xBF`) ทุกไฟล์ใน `scripts/*.ps1` และคง BOM ไว้ใน `scripts/pack-windows-booth.mjs`
+  - ปรับ `scripts/install-from-domain.ps1` ให้เป็น pure ASCII หลัง UTF-8 BOM และให้ endpoint `GET /install.ps1` ส่ง UTF-8 BOM นำหน้าเสมอ เพื่อป้องกันบั๊ก Windows PowerShell 5.1 ที่แปลไบต์ `0x94` (เช่น `ด` / `—`) เป็นเครื่องหมายคำพูด `”` แล้วพัง `ParserError` ตอนรัน `irm https://.../install.ps1 | iex`
+  - เพิ่มคู่มือ `DSLR_CAPTURE_MODE=Capture|CaptureNoAf` ใน `.env.agent.example` และ template ของ installer (แนะนำ `CaptureNoAf` สำหรับเลนส์ Fixed-Focus)
+- **Cloudflare Tunnel Auto-Run & Dashboard Share (`src/bridge/cf-tunnel.mjs`, `src/bridge/index.mjs`, `src/bridge/env-store.mjs`, `src/server/routes/booth.mjs`, `scripts/windows-bootstrap.ps1`, `web/admin/`, `web/kiosk/`)**:
+  - สร้าง Zero-dependency Cloudflare Tunnel manager รันอัตโนมัติพร้อมตู้ (รองรับ Windows Service, Named Tunnel ผ่าน `CF_TUNNEL_TOKEN`, และ Quick Tunnel `trycloudflare.com` สำหรับทั้ง Kiosk Web และ Remote SSH/RDP)
+  - บังคับ Host allowlist + โหมดอ่านอย่างเดียวผ่าน Tunnel (Local Setup ต้องปลดล็อก `SETUP_PIN`) และส่งสถานะ `cloudflareTunnel` (sanitize เฉพาะ `https://` ที่ Central) ขึ้น Admin Dashboard (`CfTunnelBadge`) พร้อมปุ่มเปิดดูหน้าตู้ 1 คลิก และคัดลอกคำสั่ง SSH/RDP
+- **Automated Tests (`tests/pricing-and-bridge.test.mjs`, `tests/cf-tunnel.test.mjs`)**:
+  - เพิ่ม test ครอบคลุม Cloudflare Tunnel manager + security boundary, `GET /install.ps1` UTF-8 BOM + pure ASCII, การสแกน BOM ทุกไฟล์ `scripts/*.ps1`, และ `CaptureStudio` hybrid auto-fallback (รวมทั้งหมด 41 suites)
 
 ### 2026-12-07 — `v1.2.8` Fix digiCamControl 2.1.6.0 Duplicate `Content-Length` via Raw Loopback TCP Keep-Alive (`node:net`)
 **หัวข้อ:** แก้บั๊ก `HPE_UNEXPECTED_CONTENT_LENGTH: Duplicate Content-Length` ระหว่าง `digiCamControl 2.1.6.0` (`Griffin.Networking`) กับ `llhttp` ของ Node.js 22+ ทำให้กล้อง Nikon D5000 และ Canon ใช้งาน Live View + ถ่ายภาพเต็มความละเอียดได้ 100%

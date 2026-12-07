@@ -12,7 +12,7 @@ import {
   Settings,
   X,
 } from 'lucide-react';
-import type { HardwareInventoryReport } from '../../../shared/types';
+import type { CloudflareTunnelStatus, HardwareInventoryReport } from '../../../shared/types';
 import { DslrLiveViewCanvas } from './DslrLiveViewCanvas';
 
 interface LocalStatus {
@@ -47,6 +47,12 @@ interface LocalConfigResponse {
     boothBundleUrl: string;
     hasCustomPin: boolean;
     autoOtaUpdate: boolean;
+    cfTunnelAuto?: boolean;
+    hasCfTunnelToken?: boolean;
+    cfTunnelTokenMasked?: string;
+    cfTunnelPublicUrl?: string;
+    cfRemoteTarget?: string;
+    cfRemoteHost?: string;
     envFilePath: string;
   };
   printers: string[];
@@ -54,6 +60,7 @@ interface LocalConfigResponse {
   bridgeVersion: string;
   commit: string | null;
   centralReachable: boolean;
+  cloudflareTunnel?: CloudflareTunnelStatus | null;
   ota: {
     currentVersion: string;
     currentCommit: string | null;
@@ -114,6 +121,11 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
   const [kioskScaleFactor, setKioskScaleFactor] = useState('');
   const [setupPin, setSetupPin] = useState('');
   const [autoOtaUpdate, setAutoOtaUpdate] = useState(false);
+  const [cfTunnelAuto, setCfTunnelAuto] = useState(true);
+  const [cfTunnelToken, setCfTunnelToken] = useState('');
+  const [cfTunnelPublicUrl, setCfTunnelPublicUrl] = useState('');
+  const [cfRemoteTarget, setCfRemoteTarget] = useState('auto');
+  const [cfRemoteHost, setCfRemoteHost] = useState('');
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -227,6 +239,11 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
     setKioskScaleFactor(res.config.kioskScaleFactor || '');
     setSetupPin('');
     setAutoOtaUpdate(res.config.autoOtaUpdate);
+    setCfTunnelAuto(res.config.cfTunnelAuto !== false);
+    setCfTunnelToken('');
+    setCfTunnelPublicUrl(res.config.cfTunnelPublicUrl || '');
+    setCfRemoteTarget(res.config.cfRemoteTarget || 'auto');
+    setCfRemoteHost(res.config.cfRemoteHost || '');
   }, []);
 
   const loadConfig = useCallback(
@@ -358,6 +375,11 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
           kioskScaleFactor: kioskScaleFactor.trim(),
           setupPin: setupPin.trim() || undefined,
           autoOtaUpdate,
+          cfTunnelAuto,
+          cfTunnelToken: cfTunnelToken.trim() || undefined,
+          cfTunnelPublicUrl: cfTunnelPublicUrl.trim(),
+          cfRemoteTarget: cfRemoteTarget.trim() || 'auto',
+          cfRemoteHost: cfRemoteHost.trim(),
         }),
       });
       await loadConfig(setupToken);
@@ -371,6 +393,21 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'บันทึกการตั้งค่าไม่สำเร็จ');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRestartCfTunnel() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await localApi('/api/local/cf-tunnel/restart', setupToken, { method: 'POST' });
+      await loadConfig(setupToken);
+      setNotice('รีสตาร์ต Cloudflare Tunnel แล้ว — ระบบจะแชร์ลิงก์ขึ้น Dashboard อัตโนมัติภายใน ~5 วินาที');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'รีสตาร์ต Cloudflare Tunnel ไม่สำเร็จ');
     } finally {
       setBusy(false);
     }
@@ -897,6 +934,146 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
                   >
                     <Download size={14} /> อัปเดตเดี๋ยวนี้
                   </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 3b: Cloudflare Tunnel Auto-Run & Dashboard Share */}
+            <div style={{ border: '1px solid rgba(148,163,184,0.2)', borderRadius: 12, padding: 14 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 8,
+                  marginBottom: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: 15 }}>
+                  Cloudflare Tunnel (รันอัตโนมัติ &amp; แชร์เข้า Dashboard)
+                </div>
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => void handleRestartCfTunnel()}
+                  disabled={busy}
+                  style={{ padding: '6px 10px', minHeight: 'auto', fontSize: 12 }}
+                >
+                  <RefreshCw size={13} /> รีสตาร์ต Tunnel
+                </button>
+              </div>
+
+              <div
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  background: 'rgba(30,41,59,0.75)',
+                  marginBottom: 10,
+                  fontSize: 12.5,
+                  display: 'grid',
+                  gap: 4,
+                }}
+              >
+                <div>
+                  สถานะ:{' '}
+                  <strong
+                    style={{
+                      color: cfgData?.cloudflareTunnel?.running
+                        ? '#34d399'
+                        : cfgData?.cloudflareTunnel?.installed
+                          ? '#fbbf24'
+                          : '#94a3b8',
+                    }}
+                  >
+                    {cfgData?.cloudflareTunnel?.running
+                      ? `ออนไลน์ (${cfgData.cloudflareTunnel.mode})`
+                      : cfgData?.cloudflareTunnel?.installed
+                        ? 'พบ cloudflared (หยุดอยู่)'
+                        : 'ยังไม่ได้ติดตั้ง cloudflared บนเครื่องนี้'}
+                  </strong>
+                </div>
+                {cfgData?.cloudflareTunnel?.publicUrl && (
+                  <div>
+                    ลิงก์หน้าตู้ออนไลน์: <code>{cfgData.cloudflareTunnel.publicUrl}</code>
+                  </div>
+                )}
+                {cfgData?.cloudflareTunnel?.remoteUrl && (
+                  <div>
+                    รีโมต ({(cfgData.cloudflareTunnel.remoteProtocol || 'ssh').toUpperCase()}):{' '}
+                    <code>{cfgData.cloudflareTunnel.remoteUrl}</code>
+                  </div>
+                )}
+                {cfgData?.cloudflareTunnel?.error && (
+                  <div style={{ color: '#fca5a5' }}>{cfgData.cloudflareTunnel.error}</div>
+                )}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      cursor: 'pointer',
+                      fontSize: 13.5,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={cfTunnelAuto}
+                      onChange={(e) => setCfTunnelAuto(e.target.checked)}
+                    />
+                    <span>
+                      รัน Cloudflare Tunnel อัตโนมัติถ้าเครื่องนี้มี <code>cloudflared</code> (CF_TUNNEL_AUTO)
+                    </span>
+                  </label>
+                </div>
+                <div>
+                  <label style={labelStyle}>ปลายทางรีโมต (CF_REMOTE_TARGET)</label>
+                  <select
+                    value={cfRemoteTarget}
+                    onChange={(e) => setCfRemoteTarget(e.target.value)}
+                    style={inputStyle}
+                  >
+                    <option value="auto">อัตโนมัติ (ตรวจพอร์ต SSH 22 / RDP 3389)</option>
+                    <option value="ssh://127.0.0.1:22">SSH (127.0.0.1:22)</option>
+                    <option value="rdp://127.0.0.1:3389">Remote Desktop RDP (127.0.0.1:3389)</option>
+                    <option value="off">ปิดรีโมต (เปิดเฉพาะหน้าตู้ออนไลน์)</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={labelStyle}>ลิงก์ Named Tunnel (ถ้ามี, ไม่บังคับ)</label>
+                  <input
+                    value={cfTunnelPublicUrl}
+                    onChange={(e) => setCfTunnelPublicUrl(e.target.value)}
+                    placeholder="https://booth-a.yourdomain.com"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>โดเมนรีโมต SSH/RDP (ถ้ามี Named Tunnel)</label>
+                  <input
+                    value={cfRemoteHost}
+                    onChange={(e) => setCfRemoteHost(e.target.value)}
+                    placeholder="ssh-booth-a.yourdomain.com"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>CF_TUNNEL_TOKEN (เว้นว่าง = ใช้ Service หรือ Quick Tunnel)</label>
+                  <input
+                    type="password"
+                    value={cfTunnelToken}
+                    onChange={(e) => setCfTunnelToken(e.target.value)}
+                    placeholder={
+                      cfgData?.config.hasCfTunnelToken
+                        ? `บันทึกแล้ว (${cfgData.config.cfTunnelTokenMasked})`
+                        : 'วาง Token หากใช้ Named Tunnel'
+                    }
+                    style={inputStyle}
+                  />
                 </div>
               </div>
             </div>

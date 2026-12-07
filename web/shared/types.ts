@@ -256,6 +256,18 @@ export interface BridgeReadiness {
 export type BoothOtaStatus =
   'idle' | 'queued' | 'downloading' | 'verifying' | 'restarting' | 'succeeded' | 'rolled_back' | 'failed';
 
+export interface CloudflareTunnelStatus {
+  installed: boolean;
+  running: boolean;
+  mode: 'service' | 'named' | 'quick' | 'stopped' | 'not_installed';
+  publicUrl: string | null;
+  remoteUrl: string | null;
+  remoteProtocol: 'ssh' | 'rdp' | 'tcp' | null;
+  serviceStatus: string | null;
+  error: string | null;
+  updatedAt?: string;
+}
+
 export interface EmergencyMaintenanceState {
   paused: boolean;
   pausePaymentsOnly: boolean;

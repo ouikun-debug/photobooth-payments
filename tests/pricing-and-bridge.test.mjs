@@ -204,6 +204,7 @@ test('live Booth Bridge process enforces DNS-rebinding Host guard, caches assets
       BRIDGE_DATA_DIR: tmpBridgeDir,
       ENV_AGENT_PATH: path.join(tmpBridgeDir, '.env.agent'),
       SETUP_PIN: '2468',
+      CF_TUNNEL_AUTO: 'false',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -461,19 +462,31 @@ test('bridge env-store validates URLs, rejects non-loopback DSLR, and preserves 
   }
 });
 
-test('all Windows PowerShell scripts include UTF-8 BOM and safe non-interactive OTA invariants', () => {
+test('all Windows PowerShell scripts include UTF-8 BOM, PS 5.1 irm|iex safety, and OTA invariants', () => {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-  const psFiles = [
-    'scripts/windows-bootstrap.ps1',
-    'scripts/install-from-domain.ps1',
-    'scripts/start-kiosk.ps1',
-  ];
+  const scriptsDir = path.join(repoRoot, 'scripts');
+  const psFiles = fs
+    .readdirSync(scriptsDir)
+    .filter((f) => f.toLowerCase().endsWith('.ps1'))
+    .map((f) => `scripts/${f}`);
+  assert.ok(psFiles.length >= 3, 'expected at least 3 PowerShell scripts in scripts/');
+
   for (const rel of psFiles) {
     const raw = fs.readFileSync(path.join(repoRoot, rel));
     assert.equal(raw[0], 0xef, `${rel} must start with UTF-8 BOM (0xEF) for Windows PowerShell 5.1`);
     assert.equal(raw[1], 0xbb, `${rel} must start with UTF-8 BOM (0xBB) for Windows PowerShell 5.1`);
     assert.equal(raw[2], 0xbf, `${rel} must start with UTF-8 BOM (0xBF) for Windows PowerShell 5.1`);
   }
+
+  // install-from-domain.ps1 is piped via `irm https://.../install.ps1 | iex` in Windows PS 5.1,
+  // where non-ASCII UTF-8 bytes (e.g. 0x94 in em-dash or Thai ด) get misdecoded as smart-quotes under CP1252.
+  const installRaw = fs.readFileSync(path.join(repoRoot, 'scripts/install-from-domain.ps1')).subarray(3);
+  const nonAsciiIdx = installRaw.findIndex((b) => b >= 0x80);
+  assert.equal(
+    nonAsciiIdx,
+    -1,
+    `scripts/install-from-domain.ps1 must be pure ASCII after UTF-8 BOM for PS 5.1 irm|iex (found non-ASCII at byte ${nonAsciiIdx})`,
+  );
 
   const bootstrap = fs.readFileSync(path.join(repoRoot, 'scripts/windows-bootstrap.ps1'), 'utf8');
   // Never call non-existent Invoke-Start (must call Invoke-StartKiosk)
@@ -604,4 +617,83 @@ test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('GET /install.ps1 serves UTF-8 BOM and pure ASCII script for Windows PowerShell 5.1 irm | iex', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-install-ps1-'));
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(tmpDir);
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://booth-test.example.com',
+      webhookSecret: 'whsec_test',
+      adminToken: 'install-ps1-admin-secret-token-32chars-xyz',
+      enableRateLimit: false,
+      secureCookie: false,
+    },
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const res = await fetch(`http://127.0.0.1:${port}/install.ps1`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') || '', /text\/plain;\s*charset=utf-8/i);
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.equal(buf[0], 0xef);
+    assert.equal(buf[1], 0xbb);
+    assert.equal(buf[2], 0xbf);
+    const body = buf.subarray(3);
+    assert.equal(
+      body.findIndex((b) => b >= 0x80),
+      -1,
+      '/install.ps1 body after BOM must be pure ASCII',
+    );
+    const text = body.toString('utf8');
+    assert.match(text, /https:\/\/booth-test\.example\.com/);
+    assert.ok(!text.includes('__PUBLIC_BASE_URL__'), 'placeholder must be substituted');
+  } finally {
+    app.closeRateLimiters();
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CaptureStudio hybrid mode auto-falls back to real-time DSLR Live View without critical camera_lost', () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const src = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/components/CaptureStudio.tsx'), 'utf8');
+
+  // Must expose hybrid fallback decision helper & state
+  assert.match(src, /export function shouldUseDslrLiveView/);
+  assert.match(
+    src,
+    /const \[useDslrLiveView, setUseDslrLiveView\] = useState\(studioConfig\.cameraMode === 'dslr'\)/,
+  );
+  // Must render DslrLiveViewCanvas with stopOnUnmount when useDslrLiveView is active
+  assert.match(
+    src,
+    /useDslrLiveView \?[\s\S]*?<DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount \/>/,
+  );
+  // Must auto-fallback on 0 webcams in enumerateDevices AND on getUserMedia failure in hybrid mode
+  assert.match(src, /cameraMode:\s*studioConfig\.cameraMode,[\s\S]*?webcamCount:\s*cams\.length/);
+  assert.match(src, /code:\s*'hybrid_fallback_dslr_liveview'/);
+  // Hybrid fallback must return BEFORE firing critical camera_lost
+  const fallbackIdx = src.indexOf("code: 'hybrid_fallback_dslr_liveview'");
+  const criticalIdx = src.indexOf("code: 'camera_lost'");
+  assert.ok(
+    fallbackIdx > 0 && criticalIdx > fallbackIdx,
+    'hybrid fallback must short-circuit before critical camera_lost',
+  );
+  const between = src.slice(fallbackIdx, criticalIdx);
+  assert.match(
+    between,
+    /\breturn;/,
+    'hybrid fallback branch must return early so critical camera_lost is not reported',
+  );
 });

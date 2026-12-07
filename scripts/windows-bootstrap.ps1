@@ -1140,6 +1140,34 @@ function Ensure-DigiCamControlRunning($envMap) {
   }
 }
 
+function Ensure-CloudflareTunnelService($envMap) {
+  if ($envMap["CF_TUNNEL_AUTO"] -eq "false") { return }
+  $svc = Get-Service -Name "cloudflared" -ErrorAction SilentlyContinue
+  if ($svc) {
+    if ($svc.Status -ne "Running") {
+      try {
+        Write-Info "พบ Windows Service 'cloudflared' หยุดอยู่ — กำลังสตาร์ตอัตโนมัติ..."
+        Start-Service -Name "cloudflared" -ErrorAction Stop
+        Write-Ok "สตาร์ต Cloudflare Tunnel Service สำเร็จแล้ว"
+      } catch {
+        Write-Warn "ไม่สามารถสตาร์ต service 'cloudflared' ได้ (อาจต้องใช้สิทธิ์ Administrator หรือให้ Bridge รัน Tunnel แทน)"
+      }
+    } else {
+      Write-Ok "Cloudflare Tunnel Service กำลังทำงานอยู่แล้ว"
+    }
+    return
+  }
+  $cfCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
+  if (-not $cfCmd) {
+    foreach ($p in @("$env:ProgramFiles\cloudflared\cloudflared.exe", "${env:ProgramFiles(x86)}\cloudflared\cloudflared.exe")) {
+      if (Test-Path $p) { $cfCmd = Get-Command $p -ErrorAction SilentlyContinue; break }
+    }
+  }
+  if ($cfCmd) {
+    Write-Info "พบ cloudflared บนเครื่อง ($($cfCmd.Source)) — Booth Bridge จะเปิด Cloudflare Tunnel และแชร์ลิงก์ขึ้น Dashboard อัตโนมัติ"
+  }
+}
+
 function Invoke-StartKiosk {
   Write-Section "เริ่มระบบ Photo Booth Studio (Windows Kiosk)"
 
@@ -1157,6 +1185,7 @@ function Invoke-StartKiosk {
 
   $envMap = Parse-EnvFile $EnvFile
   Ensure-DigiCamControlRunning $envMap
+  Ensure-CloudflareTunnelService $envMap
   $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
   $centralUrl = $envMap["CENTRAL_API_URL"]
   $localInfo = Get-LocalBuildInfo

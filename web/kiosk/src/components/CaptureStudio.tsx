@@ -15,6 +15,20 @@ interface CaptureStudioProps {
   onComplete: (photos: string[]) => void;
 }
 
+export function shouldUseDslrLiveView({
+  cameraMode,
+  webcamCount,
+  webrtcFailed,
+}: {
+  cameraMode: BoothConfig['studio']['cameraMode'];
+  webcamCount: number;
+  webrtcFailed: boolean;
+}): boolean {
+  if (cameraMode === 'dslr') return true;
+  if (cameraMode === 'hybrid') return webcamCount === 0 || webrtcFailed;
+  return false;
+}
+
 export function CaptureStudio({
   totalShots,
   retakeIndex,
@@ -25,6 +39,8 @@ export function CaptureStudio({
 }: CaptureStudioProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [devicesChecked, setDevicesChecked] = useState(studioConfig.cameraMode !== 'hybrid');
+  const [useDslrLiveView, setUseDslrLiveView] = useState(studioConfig.cameraMode === 'dslr');
   const [cameraIdx, setCameraIdx] = useState(0);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [flash, setFlash] = useState(false);
@@ -37,27 +53,77 @@ export function CaptureStudio({
   const photosRef = useRef<string[]>([...existingPhotos]);
   const runningRef = useRef(false);
 
-  // Enumerate cameras for WebRTC / Hybrid live view
+  // Keep DSLR live-view mode synchronized if studioConfig.cameraMode changes
+  useEffect(() => {
+    if (studioConfig.cameraMode === 'dslr') {
+      setUseDslrLiveView(true);
+      setDevicesChecked(true);
+      setError(null);
+    } else if (studioConfig.cameraMode === 'webrtc') {
+      setUseDslrLiveView(false);
+      setDevicesChecked(true);
+    } else {
+      setUseDslrLiveView(false);
+      setDevicesChecked(false);
+    }
+  }, [studioConfig.cameraMode]);
+
+  // Enumerate cameras for WebRTC / Hybrid live view; auto-fallback to DSLR Live View in hybrid mode when 0 webcams
   useEffect(() => {
     if (studioConfig.cameraMode === 'dslr') return;
+    let cancelled = false;
+    if (!navigator.mediaDevices?.enumerateDevices) {
+      if (studioConfig.cameraMode === 'hybrid') {
+        setUseDslrLiveView(true);
+        setError(null);
+      }
+      setDevicesChecked(true);
+      return;
+    }
     navigator.mediaDevices
       .enumerateDevices()
       .then((list) => {
+        if (cancelled) return;
         const cams = list.filter((d) => d.kind === 'videoinput');
         setDevices(cams);
+        if (
+          shouldUseDslrLiveView({
+            cameraMode: studioConfig.cameraMode,
+            webcamCount: cams.length,
+            webrtcFailed: false,
+          })
+        ) {
+          setUseDslrLiveView(true);
+          setError(null);
+        }
+        setDevicesChecked(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (cancelled) return;
+        if (studioConfig.cameraMode === 'hybrid') {
+          setUseDslrLiveView(true);
+          setError(null);
+        }
+        setDevicesChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [studioConfig.cameraMode]);
 
-  // Attach active WebRTC stream
+  // Attach active WebRTC stream (skipped whenever DSLR Live View is active)
   useEffect(() => {
-    if (studioConfig.cameraMode === 'dslr') return;
+    if (studioConfig.cameraMode === 'dslr' || useDslrLiveView) return;
+    if (studioConfig.cameraMode === 'hybrid' && !devicesChecked) return;
     let stream: MediaStream | null = null;
     let cancelled = false;
 
     async function openCamera() {
       setError(null);
       try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error('mediaDevices_unavailable');
+        }
         const activeDevice = devices[cameraIdx];
         stream = await navigator.mediaDevices.getUserMedia({
           video: activeDevice?.deviceId
@@ -74,7 +140,25 @@ export function CaptureStudio({
           await videoRef.current.play();
         }
       } catch (err) {
+        if (cancelled) return;
         const msg = err instanceof Error ? err.message : 'getUserMedia_failed';
+        if (
+          shouldUseDslrLiveView({
+            cameraMode: studioConfig.cameraMode,
+            webcamCount: devices.length,
+            webrtcFailed: true,
+          })
+        ) {
+          setUseDslrLiveView(true);
+          setError(null);
+          reportKioskEvent({
+            category: 'camera',
+            severity: 'info',
+            code: 'hybrid_fallback_dslr_liveview',
+            message: `โหมด Hybrid สลับไปใช้ภาพสด DSLR Live View อัตโนมัติ (${msg})`,
+          });
+          return;
+        }
         setError('ไม่พบกล้อง WebRTC หรือไม่ได้รับอนุญาตเข้าถึงกล้อง');
         reportKioskEvent({
           category: 'camera',
@@ -90,7 +174,7 @@ export function CaptureStudio({
       cancelled = true;
       if (stream) stream.getTracks().forEach((t) => t.stop());
     };
-  }, [cameraIdx, devices, studioConfig.cameraMode]);
+  }, [cameraIdx, devices, devicesChecked, studioConfig.cameraMode, useDslrLiveView]);
 
   const grabSingleFrame = useCallback(async (): Promise<string> => {
     if (studioConfig.cameraMode === 'dslr' || studioConfig.cameraMode === 'hybrid') {
@@ -101,8 +185,8 @@ export function CaptureStudio({
         });
         return res.dataUrl;
       } catch (err) {
-        if (studioConfig.cameraMode === 'dslr') throw err;
-        // Hybrid mode gracefully falls back to WebRTC frame if DSLR trigger unavailable
+        if (studioConfig.cameraMode === 'dslr' || useDslrLiveView) throw err;
+        // Hybrid mode gracefully falls back to WebRTC frame if DSLR trigger unavailable and webcam is active
       }
     }
 
@@ -118,7 +202,7 @@ export function CaptureStudio({
     ctx.scale(-1, 1);
     ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg', 0.92);
-  }, [studioConfig.cameraMode]);
+  }, [studioConfig.cameraMode, useDslrLiveView]);
 
   const runCaptureSequence = useCallback(async () => {
     if (runningRef.current) return;
@@ -186,10 +270,10 @@ export function CaptureStudio({
     <div className="capture-shell">
       <div className="studio-body">
         <div className="studio-stage">
-          {studioConfig.cameraMode !== 'dslr' ? (
-            <video ref={videoRef} playsInline muted className="studio-video" />
-          ) : (
+          {useDslrLiveView ? (
             <DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount />
+          ) : (
+            <video ref={videoRef} playsInline muted className="studio-video" />
           )}
 
           {/* Viewfinder corner brackets */}

@@ -12,6 +12,7 @@ import { createEnvStore } from './env-store.mjs';
 import { createBoothTelemetry } from './telemetry.mjs';
 import { createHardwareDiagnostics } from './diagnostics.mjs';
 import { createWindowsOtaRunner } from './ota-runner.mjs';
+import { createCfTunnelManager } from './cf-tunnel.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
@@ -55,6 +56,42 @@ let centralClient = null;
 let dslrAdapter = null;
 let printer = null;
 let hardwareDiag = null;
+let cfTunnel = null;
+let lastCfConfigKey = '';
+
+function cfConfigKey(envObj) {
+  return JSON.stringify([
+    envObj.CF_TUNNEL_AUTO !== 'false',
+    envObj.CF_TUNNEL_TOKEN || '',
+    envObj.CF_TUNNEL_PUBLIC_URL || '',
+    envObj.CF_REMOTE_TARGET || 'auto',
+    envObj.CF_REMOTE_HOST || '',
+  ]);
+}
+
+function reloadCfTunnel(envObj, targetPort) {
+  const nextKey = cfConfigKey(envObj);
+  if (cfTunnel && nextKey === lastCfConfigKey) return;
+  lastCfConfigKey = nextKey;
+  if (cfTunnel) {
+    cfTunnel.stop();
+    cfTunnel = null;
+  }
+  cfTunnel = createCfTunnelManager({
+    localPort: targetPort,
+    autoStart: envObj.CF_TUNNEL_AUTO !== 'false',
+    tunnelToken: envObj.CF_TUNNEL_TOKEN || '',
+    configuredPublicUrl: envObj.CF_TUNNEL_PUBLIC_URL || '',
+    configuredRemoteTarget: envObj.CF_REMOTE_TARGET || 'auto',
+    configuredRemoteHost: envObj.CF_REMOTE_HOST || '',
+    onStateChange: () => {
+      if (!stopped && centralClient) {
+        void syncHeartbeat().catch(() => {});
+      }
+    },
+  });
+  void cfTunnel.start().catch(() => {});
+}
 
 function isConfiguredEnv(envObj) {
   return Boolean(envObj.CENTRAL_API_URL && envObj.BOOTH_ID && envObj.BOOTH_TOKEN);
@@ -452,16 +489,36 @@ let listenPort = port;
 const app = express();
 app.disable('x-powered-by');
 
-// DNS rebinding guard: allow only loopback Host headers
+// DNS rebinding guard: allow loopback Host headers OR exact active Cloudflare Tunnel hostname.
+// Non-loopback tunnel requests are restricted to read-only Kiosk viewing + PIN-protected Local Setup
+// so nobody on the internet can create orders, trigger shutter, print paper, or change settings without SETUP_PIN.
 app.use((req, res, next) => {
   const host = (req.get('host') || '').toLowerCase();
-  const allowed = new Set([`127.0.0.1:${listenPort}`, `localhost:${listenPort}`, `[::1]:${listenPort}`]);
-  if (!allowed.has(host)) {
+  const hostWithoutPort = host.replace(/:\d+$/, '');
+  const loopbackHosts = new Set([
+    `127.0.0.1:${listenPort}`,
+    `localhost:${listenPort}`,
+    `[::1]:${listenPort}`,
+  ]);
+  const isLoopback = loopbackHosts.has(host);
+  const tunnelHosts = cfTunnel ? cfTunnel.getAllowedHostnames() : new Set();
+  const isTunnelHost = !isLoopback && tunnelHosts.has(hostWithoutPort);
+  if (!isLoopback && !isTunnelHost) {
     return res.status(403).json({ error: 'forbidden_host' });
   }
+  req.isTunnelRequest = isTunnelHost;
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Cache-Control', 'no-store');
+  if (isTunnelHost && req.path.startsWith('/api/')) {
+    const isPublicReadOnly =
+      req.method === 'GET' &&
+      (req.path === '/api/readiness' || req.path === '/api/bootstrap' || req.path === '/api/local/status');
+    const isUnlock = req.method === 'POST' && req.path === '/api/local/unlock';
+    if (!isPublicReadOnly && !isUnlock && !verifySetupAuth(req)) {
+      return res.status(401).json({ error: 'tunnel_setup_pin_required' });
+    }
+  }
   return next();
 });
 
@@ -495,6 +552,7 @@ app.get('/api/local/status', (_req, res) => {
     lastOtaCheckAt,
     autoOtaUpdate: runtimeEnv.AUTO_OTA_UPDATE !== 'false',
     otaState: otaRunner.getState(),
+    cloudflareTunnel: cfTunnel ? cfTunnel.getPublicStatus() : null,
   });
 });
 
@@ -529,6 +587,7 @@ app.get('/api/local/config', requireSetupUnlock, async (_req, res) => {
       forceUpdate: pendingUpdate,
       lastCheckedAt: lastOtaCheckAt,
     },
+    cloudflareTunnel: cfTunnel ? cfTunnel.getPublicStatus() : null,
   });
 });
 
@@ -536,6 +595,7 @@ app.put('/api/local/config', requireSetupUnlock, async (req, res) => {
   try {
     const { env: nextEnv, requiresKioskRestart } = envStore.validateAndSave(req.body || {});
     reloadRuntimeAdapters(nextEnv);
+    reloadCfTunnel(nextEnv, listenPort);
     if (isConfiguredEnv(nextEnv)) {
       await syncHeartbeat();
       await checkOtaManifest();
@@ -547,10 +607,33 @@ app.put('/api/local/config', requireSetupUnlock, async (req, res) => {
       config: envStore.toPublicConfig(nextEnv),
       centralReachable,
       requiresKioskRestart,
+      cloudflareTunnel: cfTunnel ? cfTunnel.getPublicStatus() : null,
     });
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message });
   }
+});
+
+app.get('/api/local/cf-tunnel', requireSetupUnlock, (_req, res) => {
+  return res.json({
+    ok: true,
+    cloudflareTunnel: cfTunnel ? cfTunnel.getPublicStatus() : null,
+  });
+});
+
+app.post('/api/local/cf-tunnel/restart', requireSetupUnlock, async (_req, res) => {
+  if (!cfTunnel) {
+    reloadCfTunnel(runtimeEnv, listenPort);
+  } else {
+    await cfTunnel.restart();
+  }
+  if (centralClient) {
+    void syncHeartbeat().catch(() => {});
+  }
+  return res.json({
+    ok: true,
+    cloudflareTunnel: cfTunnel ? cfTunnel.getPublicStatus() : null,
+  });
 });
 
 app.post('/api/local/test-printer', requireSetupUnlock, async (req, res) => {
@@ -1239,6 +1322,7 @@ async function syncHeartbeat() {
           diskFreeMb,
         },
         ...(latestHardwareReport ? { hardwareInventory: latestHardwareReport } : {}),
+        ...(cfTunnel ? { cloudflareTunnel: cfTunnel.getPublicStatus() } : {}),
       },
       timeoutMs: 8000,
     });
@@ -1378,6 +1462,7 @@ const server = app.listen(port, '127.0.0.1', () => {
       url: `http://127.0.0.1:${listenPort}`,
     }),
   );
+  reloadCfTunnel(runtimeEnv, listenPort);
   syncHeartbeat();
   // Run initial full hardware scan (logs real cameras, printers, and conflicting apps on every start/update)
   setTimeout(() => {
@@ -1405,6 +1490,9 @@ function shutdown(signal) {
   clearInterval(otaCheckTimer);
   clearInterval(hardwareScanTimer);
   liveViewWs.closeAll();
+  if (cfTunnel && typeof cfTunnel.stop === 'function') {
+    cfTunnel.stop();
+  }
   if (dslrAdapter && typeof dslrAdapter.destroy === 'function') {
     dslrAdapter.destroy();
   }

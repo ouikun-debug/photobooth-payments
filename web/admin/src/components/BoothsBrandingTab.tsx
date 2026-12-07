@@ -14,11 +14,13 @@ import {
   X,
 } from 'lucide-react';
 import { adminApi, uploadBrandAsset } from '../api';
+import { CfTunnelBadge } from './CfTunnelBadge';
 import { readFileAsDataUrl } from '../../../shared/format';
 import { getContrastTextColor, KIOSK_THEME_PRESETS, resolveKioskUi } from '../../../shared/kioskThemes';
 import type {
   AuthRole,
   BoothConfig,
+  CloudflareTunnelStatus,
   KioskButtonStyle,
   KioskFontStyle,
   KioskLayoutOrientation,
@@ -37,6 +39,12 @@ interface BoothRecord {
   last_seen_at: string | null;
   configOverride: Partial<BoothConfig>;
   effectiveConfig: BoothConfig;
+  hardwareStatus?: {
+    cameraReady?: boolean;
+    printerReady?: boolean;
+    bridgeVersion?: string;
+    cloudflareTunnel?: CloudflareTunnelStatus;
+  };
 }
 
 export function BoothsBrandingTab({ role }: { role: AuthRole }) {
@@ -331,6 +339,7 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
                     {b.enabled ? 'เปิดใช้งาน' : 'ปิดใช้งาน'}
                   </span>
                 </div>
+                <CfTunnelBadge cf={b.hardwareStatus?.cloudflareTunnel} />
                 <div className="row">
                   <button
                     type="button"

@@ -22,6 +22,11 @@ export const EDITABLE_ENV_KEYS = [
   'BOOTH_BUNDLE_URL',
   'SETUP_PIN',
   'AUTO_OTA_UPDATE',
+  'CF_TUNNEL_AUTO',
+  'CF_TUNNEL_TOKEN',
+  'CF_TUNNEL_PUBLIC_URL',
+  'CF_REMOTE_TARGET',
+  'CF_REMOTE_HOST',
 ];
 
 export function maskSecret(value) {
@@ -107,6 +112,12 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
     }
     if (!merged.AUTO_OTA_UPDATE) {
       merged.AUTO_OTA_UPDATE = 'true';
+    }
+    if (!merged.CF_TUNNEL_AUTO) {
+      merged.CF_TUNNEL_AUTO = 'true';
+    }
+    if (!merged.CF_REMOTE_TARGET) {
+      merged.CF_REMOTE_TARGET = 'auto';
     }
     return merged;
   }
@@ -220,6 +231,58 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       next.AUTO_OTA_UPDATE = patch.autoOtaUpdate ? 'true' : 'false';
     }
 
+    if (patch.cfTunnelAuto !== undefined) {
+      next.CF_TUNNEL_AUTO = patch.cfTunnelAuto ? 'true' : 'false';
+    }
+
+    if (patch.cfTunnelToken !== undefined) {
+      const rawTok = String(patch.cfTunnelToken || '').trim();
+      if (rawTok === '__CLEAR__') {
+        next.CF_TUNNEL_TOKEN = '';
+      } else if (rawTok) {
+        if (rawTok.length < 16 || rawTok.length > 2048 || /[\r\n\s]/.test(rawTok)) {
+          throw Object.assign(new Error('invalid_cf_tunnel_token'), { status: 400 });
+        }
+        next.CF_TUNNEL_TOKEN = rawTok;
+      }
+    }
+
+    if (patch.cfTunnelPublicUrl !== undefined) {
+      const rawUrl = String(patch.cfTunnelPublicUrl || '').trim();
+      if (rawUrl && !/^https:\/\//i.test(rawUrl)) {
+        throw Object.assign(new Error('invalid_cf_tunnel_public_url'), { status: 400 });
+      }
+      next.CF_TUNNEL_PUBLIC_URL = rawUrl.replace(/\/+$/, '').slice(0, 220);
+    }
+
+    if (patch.cfRemoteTarget !== undefined) {
+      const rawTarget = String(patch.cfRemoteTarget || '')
+        .trim()
+        .toLowerCase();
+      if (
+        !rawTarget ||
+        rawTarget === 'auto' ||
+        rawTarget === 'off' ||
+        /^(ssh|rdp|tcp):\/\/(127\.0\.0\.1|localhost):\d{1,5}$/i.test(rawTarget)
+      ) {
+        next.CF_REMOTE_TARGET = rawTarget || 'auto';
+      } else {
+        throw Object.assign(new Error('invalid_cf_remote_target'), { status: 400 });
+      }
+    }
+
+    if (patch.cfRemoteHost !== undefined) {
+      const rawHost = String(patch.cfRemoteHost || '')
+        .replace(/^https?:\/\//i, '')
+        .replace(/\/.*$/, '')
+        .trim()
+        .toLowerCase();
+      if (rawHost && !/^[a-z0-9.-]{3,180}$/.test(rawHost)) {
+        throw Object.assign(new Error('invalid_cf_remote_host'), { status: 400 });
+      }
+      next.CF_REMOTE_HOST = rawHost;
+    }
+
     const requiresKioskRestart =
       next.BROWSER_PATH !== current.BROWSER_PATH || next.KIOSK_SCALE_FACTOR !== current.KIOSK_SCALE_FACTOR;
 
@@ -253,6 +316,13 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       `BOOTH_BUNDLE_URL=${formatEnvValue(next.BOOTH_BUNDLE_URL)}`,
       `SETUP_PIN=${formatEnvValue(next.SETUP_PIN)}`,
       `AUTO_OTA_UPDATE=${next.AUTO_OTA_UPDATE === 'true' ? 'true' : 'false'}`,
+      '',
+      '# Optional Cloudflare Tunnel (Auto-run when cloudflared is installed)',
+      `CF_TUNNEL_AUTO=${next.CF_TUNNEL_AUTO === 'false' ? 'false' : 'true'}`,
+      `CF_TUNNEL_TOKEN=${formatEnvValue(next.CF_TUNNEL_TOKEN)}`,
+      `CF_TUNNEL_PUBLIC_URL=${formatEnvValue(next.CF_TUNNEL_PUBLIC_URL)}`,
+      `CF_REMOTE_TARGET=${formatEnvValue(next.CF_REMOTE_TARGET || 'auto')}`,
+      `CF_REMOTE_HOST=${formatEnvValue(next.CF_REMOTE_HOST)}`,
     ];
 
     if (extraKeys.length > 0) {
@@ -293,6 +363,12 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       boothBundleUrl: env.BOOTH_BUNDLE_URL,
       hasCustomPin: Boolean(env.SETUP_PIN),
       autoOtaUpdate: env.AUTO_OTA_UPDATE !== 'false',
+      cfTunnelAuto: env.CF_TUNNEL_AUTO !== 'false',
+      hasCfTunnelToken: Boolean(env.CF_TUNNEL_TOKEN),
+      cfTunnelTokenMasked: maskSecret(env.CF_TUNNEL_TOKEN),
+      cfTunnelPublicUrl: env.CF_TUNNEL_PUBLIC_URL || '',
+      cfRemoteTarget: env.CF_REMOTE_TARGET || 'auto',
+      cfRemoteHost: env.CF_REMOTE_HOST || '',
       envFilePath: resolvedPath,
     };
   }

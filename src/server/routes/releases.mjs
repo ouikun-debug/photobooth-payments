@@ -71,15 +71,17 @@ export function mountReleaseRoutes(
     if (!fs.existsSync(scriptPath)) {
       return res.status(404).type('text/plain').send('# install-from-domain.ps1 not found on server\n');
     }
-    const raw = fs.readFileSync(scriptPath, 'utf8');
+    const raw = fs.readFileSync(scriptPath, 'utf8').replace(/^\uFEFF/, '');
     const safeOrigin = String(publicBaseUrl || 'https://photobooth.betweensunandmoon.coffee').replace(
       /\/+$/,
       '',
     );
     const rendered = raw.replaceAll('__PUBLIC_BASE_URL__', safeOrigin);
+    // Prefix UTF-8 BOM (EF BB BF) so Windows PowerShell 5.1 always decodes UTF-8 cleanly
+    const payload = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(rendered, 'utf8')]);
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    return res.send(rendered);
+    return res.send(payload);
   });
 
   // --- 2. Admin / Owner Release Management ---
