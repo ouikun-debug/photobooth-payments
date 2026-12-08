@@ -16,19 +16,24 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.34` Live (`22a9838`)** | Production ยังเป็น `v1.2.34` — รอยืนยัน deploy `v1.2.35` (OTA unstick + always-on SSH) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.35` Live (`0efbc35`)** | OTA unstick at 78% + always-on PhotoBooth-RemoteSSH during updates |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.35` |
-| **Automated Test Suite** | 🟡 **Local `v1.2.35`** | รวม OTA TEMP spawn / ota-lock / RemoteSSH survival tests — รัน `npm run format && npm run check` ก่อนปล่อย |
+| **Automated Test Suite** | 🟢 **ผ่าน** | รวม OTA TEMP spawn / ota-lock / RemoteSSH survival tests |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.35` local (pending publish)** | แก้ค้าง 78% + SSH 24/7 ระหว่าง OTA — ตู้ที่ค้างอยู่ต้อง power-cycle/`Update-PhotoBooth.bat` ครั้งแรกก่อนรับแพตช์นี้ |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.35` Published (`cb942506-…`)** | sha256 `c9c678e8…`; ตู้ออนไลน์รับ OTA อัตโนมัติ — ตู้ Bridge-down / ค้าง 78% ต้อง power-cycle/`Update-PhotoBooth.bat` |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` Live** | Chrome/stepper + `.lf-*-v2` screens 01–10 ตาม Figma |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
 
-### 2026-12-08 — `v1.2.35` OTA Unstick + Always-On SSH (local, pending deploy)
+### 2026-12-08 — `v1.2.35` Live on production + OTA published (`0efbc35` / `cb942506-…`)
+**หัวข้อ:** Deploy Central `v1.2.35` และเผยแพร่ Windows Booth OTA stable — OTA unstick + always-on SSH
+- **Health**: `version=1.2.35`, `commit=0efbc35`
+- **OTA**: `id=cb942506-0805-47c1-a3cb-bfb2fa1a3f29`, channel `stable`, sha256 `c9c678e8…`
+
+### 2026-12-08 — `v1.2.35` OTA Unstick + Always-On SSH
 **หัวข้อ:** แก้ OTA ค้างที่ 78% และทำให้ `PhotoBooth-RemoteSSH` อยู่รอดตลอดอัปเดต เพื่อวินิจฉัยกล้อง/ปริ้น/ตู้ต่อเนื่องผ่าน SSH
 - **Root cause:** หลัง progress 78% `Invoke-StopAll` ฆ่า Bridge แต่ `Start-PhotoBooth` watchdog รีสปอน Bridge ระหว่าง `Backup-CurrentRuntime` → file lock hang
 - **OTA:** `ota-runner` spawn จาก `%TEMP%\pb-ota-update-*.ps1` + `PHOTOBOOTH_REPO_ROOT`; เขียน `data/bridge/ota-lock.json` + หยุด `kiosk-launcher.pid` ก่อน stop; progress 79/82/84 ผ่าน Central-first; install `scripts\` ทีละไฟล์
@@ -567,7 +572,7 @@
 - [x] **Lobfon Figma layout rebuild (pixel-closer)**: chrome stepper + `.lf-*-v2` screens ตาม mock 01–10 (`v1.2.34`)
 - [x] **Hide digiCamControl Live View Win32 window during capture**: OS hide after `LiveViewWnd_Show` without stopping `/liveview.jpg` (`v1.2.34`)
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ
-- [x] **OTA Unstick + Always-On SSH (`v1.2.35` local)**: TEMP updater, ota-lock, no mid-OTA RemoteSSH restart, 30s command poll, 10m stale lock recovery
+- [x] **OTA Unstick + Always-On SSH (`v1.2.35`)**: TEMP updater, ota-lock, no mid-OTA RemoteSSH restart, 30s command poll, 10m stale lock recovery — live + OTA published
 - [ ] **Optional: deeper Admin layout parity with Figma `03 — Admin & Prototype`** (เกิน skin 1a)
 
 ### ระยะกลาง (P2 — 1–2 เดือน)
