@@ -1678,7 +1678,8 @@ function Invoke-Doctor {
   }
 
   $localInfo = Get-LocalBuildInfo
-  Write-Info "โหมดติดตั้ง: $($localInfo.Mode) | เวอร์ชันเครื่องตู้: v$($localInfo.Version) $(if ($localInfo.Commit) { "($($localInfo.Commit))" })"
+  $commitTag = if ($localInfo.Commit) { "($($localInfo.Commit))" } else { "" }
+  Write-Info "โหมดติดตั้ง: $($localInfo.Mode) | เวอร์ชันเครื่องตู้: v$($localInfo.Version) $commitTag"
 
   # 2. Network & Central Auth + Version Check
   $cUrl = if ($envMap["CENTRAL_API_URL"]) { $envMap["CENTRAL_API_URL"].Trim().TrimEnd("/") } else { "" }
@@ -1789,7 +1790,8 @@ function Invoke-Doctor {
   if ($physicalPrinters.Count -eq 0) {
     & $addCheck "printers_inventory" "printers" "warn" "ไม่พบเครื่องพิมพ์จริง (ทั้งหมด $($printers.Count), จำลอง $($virtualPrinters.Count))" "Default: $(if ($defPrinter) { $defPrinter.Name } else { 'ไม่มี' })" "เสียบสาย USB เครื่องพิมพ์และติดตั้งไดรเวอร์ (เช่น DNP DS-RX1 / HiTi) ใน Windows Settings -> Printers"
   } elseif ($envMap["PRINTER_NAME"] -and -not ($printers | Where-Object { $_.Name -eq $envMap["PRINTER_NAME"] })) {
-    & $addCheck "printers_inventory" "printers" "fail" "ไม่พบเครื่องพิมพ์ที่ตั้งไว้ใน PRINTER_NAME ('$($envMap["PRINTER_NAME"])')" "พบจริง: $(($physicalPrinters | ForEach-Object { $_.Name }) -join ', ')" "แก้ค่า PRINTER_NAME ใน .env.agent หรือ Admin Dashboard ให้ตรงกับเครื่องพิมพ์ใน Windows"
+    $cfgPrinterName = $envMap['PRINTER_NAME']
+    & $addCheck "printers_inventory" "printers" "fail" "ไม่พบเครื่องพิมพ์ที่ตั้งไว้ใน PRINTER_NAME ('$cfgPrinterName')" "พบจริง: $(($physicalPrinters | ForEach-Object { $_.Name }) -join ', ')" "แก้ค่า PRINTER_NAME ใน .env.agent หรือ Admin Dashboard ให้ตรงกับเครื่องพิมพ์ใน Windows"
   } else {
     & $addCheck "printers_inventory" "printers" "pass" "พบเครื่องพิมพ์จริง $($physicalPrinters.Count) เครื่อง (ทั้งหมด $($printers.Count))" "Default: $(if ($defPrinter) { $defPrinter.Name } else { 'ไม่ได้ตั้งค่า' }) | จริง: $(($physicalPrinters | ForEach-Object { $_.Name }) -join ', ')" ""
   }
@@ -2058,7 +2060,8 @@ function Invoke-Update {
     return
   }
 
-  Write-Info "เวอร์ชันปัจจุบัน: v$($localInfo.Version) $(if ($localInfo.Commit) { "($($localInfo.Commit))" }) [โหมด: $($localInfo.Mode)]"
+  $curCommitTag = if ($localInfo.Commit) { "($($localInfo.Commit))" } else { "" }
+  Write-Info "เวอร์ชันปัจจุบัน: v$($localInfo.Version) $curCommitTag [โหมด: $($localInfo.Mode)]"
 
   # Safety check: never interrupt an active guest photo session
   try {
@@ -2831,10 +2834,11 @@ function Invoke-RepairSsh {
   $finalState = Get-OpenSshInstallationState
   $port22 = Test-LocalSshPort22
   $repaired = [bool]($finalState.ServiceStatus -eq "Running" -and $port22)
+  $errSuffix = if ($errText) { ", $errText" } else { "" }
   $sumText = if ($repaired) {
     "ซ่อม OpenSSH Server สำเร็จ: sshd Running + Port 22 LISTENING ($($finalState.ServiceBinPath))"
   } else {
-    "OpenSSH Server ยังไม่พร้อม (Status=$($finalState.ServiceStatus), Port22=$port22$(if ($errText) { ", $errText" } else { "" }))"
+    "OpenSSH Server ยังไม่พร้อม (Status=$($finalState.ServiceStatus), Port22=$port22$errSuffix)"
   }
   if ($repaired) { Write-Ok $sumText } else { Write-Warn $sumText }
 
@@ -3133,7 +3137,8 @@ function Invoke-StartKiosk {
     "--use-fake-ui-for-media-stream"
   )
   if ($envMap["KIOSK_SCALE_FACTOR"]) {
-    $browserArgs += "--force-device-scale-factor=$($envMap["KIOSK_SCALE_FACTOR"])"
+    $scaleFactorVal = $envMap['KIOSK_SCALE_FACTOR']
+    $browserArgs += "--force-device-scale-factor=$scaleFactorVal"
   }
 
   Write-Ok "เปิดหน้าจอ Kiosk เต็มจอ ($browserPath) — กด Alt+F4 เพื่อออกจาก Kiosk"

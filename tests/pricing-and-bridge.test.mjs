@@ -1581,4 +1581,116 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
       `${path.basename(psFile)} calls undefined custom PowerShell function(s): ${undefinedCalls.join(', ')}`,
     );
   }
+
+  // 7. Windows PowerShell 5.1 Static Syntax & Nested-Quote-in-Subexpression Auditor across ALL scripts/*.ps1:
+  //    Catches PS 5.1 parser traps such as nested double quotes inside $(...) inside "..." (e.g. "$(if ($x) { "" })"),
+  //    unclosed single/double quotes, unclosed here-strings, and unbalanced braces/parentheses.
+  for (const psFile of fs
+    .readdirSync(scriptsDir)
+    .filter((f) => f.endsWith('.ps1'))
+    .map((f) => path.join(scriptsDir, f))) {
+    const src = fs.readFileSync(psFile, 'utf8').replace(/^\uFEFF/, '');
+    const lines = src.split(/\r?\n/);
+    let inHereDouble = false;
+    let inHereSingle = false;
+    let inBlockComment = false;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    const issues = [];
+    for (let li = 0; li < lines.length; li += 1) {
+      const line = lines[li];
+      if (inHereDouble) {
+        if (/^"@\s*$/.test(line)) inHereDouble = false;
+        continue;
+      }
+      if (inHereSingle) {
+        if (/^'@\s*$/.test(line)) inHereSingle = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (line.includes('#>')) inBlockComment = false;
+        continue;
+      }
+      if (/^\s*<#/.test(line)) {
+        if (!line.includes('#>')) inBlockComment = true;
+        continue;
+      }
+      if (/@"\s*$/.test(line)) {
+        inHereDouble = true;
+        continue;
+      }
+      if (/@'\s*$/.test(line)) {
+        inHereSingle = true;
+        continue;
+      }
+
+      let inD = false;
+      let inS = false;
+      let subD = 0;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        const next = line[i + 1];
+        if (!inS && ch === '`') {
+          i += 1;
+          continue;
+        }
+        if (!inD && !inS && ch === '#') break;
+        if (!inD && ch === "'") {
+          if (inS && next === "'") {
+            i += 1;
+            continue;
+          }
+          inS = !inS;
+          continue;
+        }
+        if (inS) continue;
+        if (!inD && ch === '"') {
+          inD = true;
+          continue;
+        }
+        if (inD && subD === 0) {
+          if (ch === '$' && next === '(') {
+            subD = 1;
+            parenDepth += 1;
+            i += 1;
+            continue;
+          }
+          if (ch === '"') {
+            inD = false;
+            continue;
+          }
+          continue;
+        }
+        if (inD && subD > 0) {
+          if (ch === '(') {
+            subD += 1;
+            parenDepth += 1;
+          } else if (ch === ')') {
+            subD -= 1;
+            parenDepth -= 1;
+          } else if (ch === '{') {
+            braceDepth += 1;
+          } else if (ch === '}') {
+            braceDepth -= 1;
+          } else if (ch === '"') {
+            issues.push(`line ${li + 1}: nested double quote inside $(...) breaks PS 5.1 parser`);
+          }
+          continue;
+        }
+        if (ch === '{') braceDepth += 1;
+        else if (ch === '}') braceDepth -= 1;
+        else if (ch === '(') parenDepth += 1;
+        else if (ch === ')') parenDepth -= 1;
+      }
+      if (inD) issues.push(`line ${li + 1}: unclosed double quote`);
+      if (inS) issues.push(`line ${li + 1}: unclosed single quote`);
+      if (subD !== 0) issues.push(`line ${li + 1}: unclosed $(...) subexpression`);
+    }
+    assert.equal(inHereDouble, false, `${path.basename(psFile)} has unclosed @"..."@ here-string`);
+    assert.equal(inHereSingle, false, `${path.basename(psFile)} has unclosed @'...'@ here-string`);
+    assert.equal(inBlockComment, false, `${path.basename(psFile)} has unclosed <#...#> comment`);
+    assert.equal(braceDepth, 0, `${path.basename(psFile)} has unbalanced braces (depth=${braceDepth})`);
+    assert.equal(parenDepth, 0, `${path.basename(psFile)} has unbalanced parens (depth=${parenDepth})`);
+    assert.deepEqual(issues, [], `${path.basename(psFile)} has PS 5.1 syntax issue(s): ${issues.join('; ')}`);
+  }
 });

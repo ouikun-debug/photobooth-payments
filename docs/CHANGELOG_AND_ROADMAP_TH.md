@@ -16,16 +16,23 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.22` Live** | **Safe Conflict Cleanup (`Invoke-CleanupConflicts` + `startup-backup.json`)**, **Smart OpenSSH Conflict Resolution & `StartPending` Auto-Repair (กัน MSI exit `1603`)**, และ **Admin-Confirmed Remote Remediation** ผ่าน Heartbeat (`close_camera_conflicts`, `repair_ssh`, `restart_kiosk`) ทำงานได้แม้ SSH เข้าไม่ได้ |
-| **SQLite Schema Version** | **`PRAGMA user_version = 8`** | WAL mode, Foreign Keys ON, Migration v8 (เพิ่มตาราง `booth_remote_commands` สำหรับคิวคำสั่งซ่อมบำรุงระยะไกลที่อนุญาตเฉพาะรายการพร้อม Audit Trail และ State Machine) |
-| **Automated Test Suite** | 🟢 **59 / 59 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (59 suites), Vite build (Admin + Kiosk) + ตรวจ Browser Desktop & iPhone (`390×844`) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.23` Live** | Hotfix แก้ PowerShell 5.1 ParserError (`TerminatorExpectedAtEndOfString`) ใน `scripts/windows-bootstrap.ps1` (กำจัด nested double quotes ภายใน `$(...)` ทั้ง 5 จุด) + เพิ่ม **PS 5.1 Static Syntax & Nested-Quote Auditor** ใน `npm test` |
+| **SQLite Schema Version** | **`PRAGMA user_version = 8`** | WAL mode, Foreign Keys ON, Migration v8 (ตาราง `booth_remote_commands`) |
+| **Automated Test Suite** | 🟢 **59 / 59 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (59 suites รวม PS 5.1 Static Syntax & Nested-Quote Auditor), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.22` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อม Safe Conflict Cleanup, OpenSSH Auto-Repair และ Remote Remediation |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.23` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อม PS 5.1 parser fix + Safe Conflict Cleanup + OpenSSH Auto-Repair + Remote Remediation |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.23` Hotfix แก้ PowerShell 5.1 ParserError (`TerminatorExpectedAtEndOfString`) ใน `windows-bootstrap.ps1` + เพิ่ม PS 5.1 Static Syntax Auditor
+**หัวข้อ:** แก้บั๊กที่พบจากภาพหน้าจอการรัน `install.ps1` บนเครื่อง `columboo` (`LHOB PHON`): Windows PowerShell 5.1 โยน `ParserError: The string is missing the terminator: "` ที่บรรทัด `2837` (`$(if ($errText) { ", $errText" } else { "" })`) เนื่องจากซ้อนเครื่องหมายฟันหนูคู่ `"`/`""` ภายใน `$(...)` ใต้สตริง `"..."` ทำให้ `ProvisionAll` หยุดก่อนถึงขั้นตอนซ่อม `sshd` `StartPending`
+- **`scripts/windows-bootstrap.ps1`**:
+  - ย้าย subexpression ที่มี double quotes ซ้อนใน `"..."` ออกมาเป็นตัวแปรก่อนประกอบสตริงทั้งหมด **5 จุด** (บรรทัด 1681, 1792, 2061, 2837 ใน `Invoke-RepairSsh`, และ 3136) เพื่อให้ PowerShell 5.1 และ 7 parse ผ่าน 100%
+- **Automated Tests (`tests/pricing-and-bridge.test.mjs`)**:
+  - เพิ่ม **Windows PowerShell 5.1 Static Syntax & Nested-Quote-in-Subexpression Auditor** ตรวจทุกไฟล์ `scripts/*.ps1` อัตโนมัติ (จับ nested `"` ใน `$(...)`, unclosed quotes/here-strings, unbalanced `{}`/`()`) (รวม **59 / 59 ผ่านทั้งหมด**)
 
 ### 2026-12-08 — `v1.2.22` Safe Conflict Cleanup, OpenSSH Auto-Repair (กัน MSI `1603` + กู้ `StartPending`), และ Admin-Confirmed Remote Remediation ผ่าน Heartbeat
 **หัวข้อ:** แก้ปัญหาจริงที่พบหน้างานบนตู้ `columbo` (`LHOB PHON`, v1.2.21): `LumaBooth (PID 1736)` แย่งพอร์ต Canon EOS, `sshd` ค้าง `StartPending` และรัน Win32-OpenSSH MSI ซ้ำชน Windows Inbox OpenSSH ได้ `exit 1603`, รวมถึงซ่อมเครื่องตู้จากหน้า Admin Dashboard ได้ทันทีแม้ SSH เข้าไม่ได้
