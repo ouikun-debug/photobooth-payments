@@ -665,6 +665,20 @@ export function mountReleaseRoutes(
   const boothRel = express.Router({ mergeParams: true });
   boothRel.use(boothAuth.requireBooth);
 
+  // Fresh windows-bootstrap.ps1 for OTA chicken-egg: old booths download new updater before stopping Bridge.
+  boothRel.get('/releases/updater-script', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const scriptPath = path.join(repoRoot, 'scripts', 'windows-bootstrap.ps1');
+    if (!fs.existsSync(scriptPath)) {
+      return res.status(404).type('text/plain').send('# windows-bootstrap.ps1 not found on server\n');
+    }
+    const raw = fs.readFileSync(scriptPath);
+    // Keep UTF-8 BOM if present — this script is executed with powershell -File (Thai comments OK).
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', 'attachment; filename="windows-bootstrap.ps1"');
+    return res.send(raw);
+  });
+
   boothRel.get('/releases/latest', (req, res) => {
     const channel = req.booth.release_channel || 'stable';
     let target = null;

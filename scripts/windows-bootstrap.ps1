@@ -468,6 +468,8 @@ PRINT_DRY_RUN=false
 
 # Optional USB DSLR Adapter (loopback only; for cameraMode = dslr or hybrid)
 DSLR_API_URL=$dslrUrl
+DSLR_HEADLESS_URL=http://127.0.0.1:5514
+DSLR_PROVIDER=auto
 DSLR_CAPTURE_DIR=
 DSLR_CAPTURE_CMD=
 
@@ -569,24 +571,128 @@ function Get-ProtectedRemoteSshPids([string]$DataDir) {
     } catch {}
   }
   # Defense in depth: also protect any live process whose command line is clearly the RemoteSSH watchdog
-  # or its dedicated cloudflared binary / ssh://localhost:22 quick tunnel (state file may be stale).
+  # or its dedicated cloudflared binary / ssh://localhost:22 quick tunnel / named token tunnel (state file may be stale).
   try {
     $filter = "Name = 'powershell.exe' OR Name = 'pwsh.exe' OR Name = 'cloudflared.exe' OR Name = 'cloudflared-remote-ssh.exe'"
     $procs = Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue
     foreach ($p in $procs) {
       $cmd = [string]$p.CommandLine
       if (-not $cmd) { continue }
+      $name = [string]$p.Name
       if (
+        ($name -like "*cloudflared-remote-ssh*") -or
         ($cmd -like "*remote-ssh-tunnel.ps1*") -or
         ($cmd -like "*cloudflared-remote-ssh*") -or
         ($cmd -like "*ssh://127.0.0.1:22*") -or
-        ($cmd -like "*ssh://localhost:22*")
+        ($cmd -like "*ssh://localhost:22*") -or
+        ($cmd -like "*tunnel --no-autoupdate run --token*")
       ) {
         if ($p.ProcessId -and [int]$p.ProcessId -gt 0) { $protected += [int]$p.ProcessId }
       }
     }
   } catch {}
   return ($protected | Select-Object -Unique)
+}
+
+function Test-RemoteSshStandaloneAlive([string]$DataDir) {
+  foreach ($pidVal in (Get-ProtectedRemoteSshPids $DataDir)) {
+    try {
+      if (Get-Process -Id $pidVal -ErrorAction SilentlyContinue) { return $true }
+    } catch {}
+  }
+  $statePath = Join-Path $DataDir "remote-ssh-state.json"
+  if (-not (Test-Path $statePath)) { return $false }
+  try {
+    $st = Get-Content $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $st) { return $false }
+    if ($st.running -and ($st.hostname -or $st.remoteUrl) -and $st.updatedAt) {
+      $ageSec = ((Get-Date).ToUniversalTime() - ([DateTime]::Parse([string]$st.updatedAt).ToUniversalTime())).TotalSeconds
+      if ($ageSec -lt 180) { return $true }
+    }
+  } catch {}
+  return $false
+}
+
+function Test-RemoteSshTaskMachineEmbedded {
+  # True when PhotoBooth-RemoteSSH is registered for boot + auto-restart (machine-level embed).
+  try {
+    $task = Get-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+    if (-not $task) { return $false }
+    if ($task.State -eq "Disabled") { return $false }
+    $settings = $task.Settings
+    if (-not $settings) { return $false }
+    $restartCount = 0
+    try { $restartCount = [int]$settings.RestartCount } catch { $restartCount = 0 }
+    if ($restartCount -lt 999) { return $false }
+    if (Test-IsAdministrator) {
+      $uid = [string]$task.Principal.UserId
+      if ($uid -and ($uid -notmatch '(?i)SYSTEM')) { return $false }
+    }
+    $guard = Get-ScheduledTask -TaskName "PhotoBooth-RemoteSSH-Guard" -ErrorAction SilentlyContinue
+    if (-not $guard -or $guard.State -eq "Disabled") { return $false }
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+function Ensure-RemoteSshAlwaysOnline {
+  param(
+    [hashtable]$EnvMap,
+    [string]$DataDir,
+    [int]$WaitSeconds = 18,
+    [string]$Reason = "keep-alive"
+  )
+  # INVARIANT (Senior): PhotoBooth-RemoteSSH is machine-embedded 24/7 —
+  # AtStartup (SYSTEM) + RestartCount 999 + Guard every 2 minutes. Independent of Bridge/Kiosk/OTA/camera.
+  try {
+    $cf = Find-CloudflaredExe
+    if ($cf) { Sync-CloudflaredRemoteSshBinary $cf }
+  } catch {}
+
+  if (-not (Test-RemoteSshTaskMachineEmbedded)) {
+    Write-Info "กำลังฝัง PhotoBooth-RemoteSSH ระดับเครื่อง (บูตอัตโนมัติ + Guard บังคับรัน) [$Reason]..."
+    try { Invoke-InstallRemoteSsh -Quiet } catch {
+      Write-Warn "ฝัง PhotoBooth-RemoteSSH ไม่สำเร็จ: $($_.Exception.Message)"
+    }
+  }
+
+  if (Test-RemoteSshStandaloneAlive $DataDir) {
+    if ($Reason -eq "ota-pre-stop") {
+      Write-Ok "PhotoBooth-RemoteSSH พร้อมแล้ว — จะคง SSH ไว้ขณะปิด Bridge"
+    } else {
+      Write-Ok "PhotoBooth-RemoteSSH ออนไลน์ 24/7 ฝังเครื่องแล้ว ($Reason)"
+    }
+    return $true
+  }
+
+  Write-Info "กำลังเปิด PhotoBooth-RemoteSSH แยกวงจร ($Reason)..."
+  try {
+    Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+    Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH-Guard" -ErrorAction SilentlyContinue
+  } catch {
+    Write-Warn "Start PhotoBooth-RemoteSSH มีคำเตือน: $($_.Exception.Message)"
+  }
+
+  $deadline = (Get-Date).AddSeconds([Math]::Max(3, $WaitSeconds))
+  while ((Get-Date) -lt $deadline) {
+    if (Test-RemoteSshStandaloneAlive $DataDir) {
+      Write-Ok "PhotoBooth-RemoteSSH ออนไลน์แล้ว ($Reason)"
+      return $true
+    }
+    Start-Sleep -Milliseconds 900
+  }
+  Write-Warn "ยังไม่พบ PhotoBooth-RemoteSSH แยกวงจร ($Reason) — รัน irm <domain>/ssh.ps1 | iex เพื่อซ่อมด่วน"
+  return $false
+}
+
+function Ensure-RemoteSshAliveForOta {
+  param(
+    [hashtable]$EnvMap,
+    [string]$DataDir,
+    [int]$WaitSeconds = 18
+  )
+  return (Ensure-RemoteSshAlwaysOnline -EnvMap $EnvMap -DataDir $DataDir -WaitSeconds $WaitSeconds -Reason "ota-pre-stop")
 }
 
 function Get-OtaLockPath([string]$DataDir) {
@@ -682,8 +788,8 @@ function Invoke-StopAll {
   $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
   $dataDir = Resolve-BridgeDataDir $envMap
 
-  # CRITICAL INVARIANT: Never kill the standalone PhotoBooth-RemoteSSH Scheduled Task
-  # or its watchdog/cloudflared SSH tunnel PIDs so technicians always retain 24/7 SSH access.
+  # CRITICAL INVARIANT: Never kill PhotoBooth-RemoteSSH / PhotoBooth-RemoteSSH-Guard
+  # or their watchdog/cloudflared SSH tunnel PIDs so technicians always retain 24/7 SSH access.
   $protectedSshPids = Get-ProtectedRemoteSshPids $dataDir
 
   # Close Kiosk Chrome/Edge FIRST so any existing Start-PhotoBooth watchdog exits cleanly
@@ -715,9 +821,11 @@ function Invoke-StopAll {
       foreach ($tp in ($bridgePids | Select-Object -Unique)) {
         if ($protectedSshPids -contains $tp) { continue }
         $proc = Get-Process -Id $tp -ErrorAction SilentlyContinue
-        if ($proc -and $proc.ProcessName -eq "cloudflared") {
-          Stop-Process -Id $tp -Force -ErrorAction SilentlyContinue
-        }
+        if (-not $proc) { continue }
+        # Never kill dedicated RemoteSSH binary even if PID was wrongly recorded.
+        if ($proc.ProcessName -like "*cloudflared-remote-ssh*") { continue }
+        if ($proc.ProcessName -ne "cloudflared" -and $proc.ProcessName -ne "cloudflared.exe") { continue }
+        Stop-Process -Id $tp -Force -ErrorAction SilentlyContinue
       }
       Remove-Item $bridgeTunnelPidsPath -Force -ErrorAction SilentlyContinue
     } catch {}
@@ -1253,10 +1361,60 @@ function Ensure-WindowsOpenSsh {
   return (Ensure-OpenSshServerInstalled)
 }
 
+function Register-PhotoBoothRemoteSshGuardTask {
+  param(
+    [string]$PsExe,
+    [bool]$IsAdmin
+  )
+  # Machine-level keeper: every 2 minutes poke Start-ScheduledTask on the main watchdog.
+  # MultipleInstances IgnoreNew on the main task prevents duplicate tunnels while it is healthy.
+  $guardName = "PhotoBooth-RemoteSSH-Guard"
+  $guardCmd = "try { Start-ScheduledTask -TaskName 'PhotoBooth-RemoteSSH' -ErrorAction SilentlyContinue } catch {}"
+  $guardArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command `"$guardCmd`""
+  try {
+    $guardAction = New-ScheduledTaskAction -Execute $PsExe -Argument $guardArgs -WorkingDirectory $RepoRoot
+    $guardTrigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 3650)
+    $guardSettings = New-ScheduledTaskSettingsSet `
+      -AllowStartIfOnBatteries `
+      -DontStopIfGoingOnBatteries `
+      -StartWhenAvailable `
+      -ExecutionTimeLimit (New-TimeSpan -Minutes 2) `
+      -MultipleInstances IgnoreNew
+    if ($IsAdmin) {
+      $guardPrincipal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    } else {
+      $guardPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    }
+    Register-ScheduledTask -TaskName $guardName -Action $guardAction -Trigger $guardTrigger -Settings $guardSettings -Principal $guardPrincipal -Description "Photo Booth force-start Remote SSH watchdog every 2 minutes if stopped" -Force | Out-Null
+    Start-ScheduledTask -TaskName $guardName -ErrorAction SilentlyContinue
+    return $true
+  } catch {
+    # schtasks minute poke fallback
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      $tr = "`"$PsExe`" $guardArgs"
+      if ($IsAdmin) {
+        & schtasks.exe /Create /TN $guardName /SC MINUTE /MO 2 /RU SYSTEM /RL HIGHEST /TR $tr /F 2>$null | Out-Null
+      } else {
+        & schtasks.exe /Create /TN $guardName /SC MINUTE /MO 2 /TR $tr /F 2>$null | Out-Null
+      }
+      if ($LASTEXITCODE -eq 0) {
+        & schtasks.exe /Run /TN $guardName 2>$null | Out-Null
+        return $true
+      }
+    } catch {} finally {
+      $ErrorActionPreference = $prevEap
+    }
+    Write-Warn "ลงทะเบียน $guardName ไม่สำเร็จ: $($_.Exception.Message)"
+    return $false
+  }
+}
+
 function Invoke-InstallRemoteSsh {
   param([switch]$Quiet)
   if (-not $Quiet) {
-    Write-Section "ติดตั้ง 24/7 Remote SSH Tunnel Watchdog (PhotoBooth-RemoteSSH)"
+    Write-Section "ติดตั้ง 24/7 Remote SSH Tunnel Watchdog (PhotoBooth-RemoteSSH) — ฝังระดับเครื่อง"
   }
   $taskName = "PhotoBooth-RemoteSSH"
   $watchdogScript = Join-Path $RepoRoot "scripts\remote-ssh-tunnel.ps1"
@@ -1278,33 +1436,30 @@ function Invoke-InstallRemoteSsh {
 
   try {
     $action = New-ScheduledTaskAction -Execute $psExe -Argument $taskArgs -WorkingDirectory $RepoRoot
+    # Dual triggers: boot (or logon) + 2-minute repetition so a stopped task is forced back up.
+    $repeatTrigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 3650)
+    $settings = New-ScheduledTaskSettingsSet `
+      -AllowStartIfOnBatteries `
+      -DontStopIfGoingOnBatteries `
+      -StartWhenAvailable `
+      -ExecutionTimeLimit ([TimeSpan]::Zero) `
+      -RestartCount 999 `
+      -RestartInterval (New-TimeSpan -Minutes 1) `
+      -MultipleInstances IgnoreNew
     if ($isAdmin) {
-      $trigger = New-ScheduledTaskTrigger -AtStartup
-      $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -StartWhenAvailable `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -RestartCount 999 `
-        -RestartInterval (New-TimeSpan -Minutes 1) `
-        -MultipleInstances IgnoreNew
+      $bootTrigger = New-ScheduledTaskTrigger -AtStartup
       $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-      Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "Photo Booth 24/7 Independent Remote SSH Cloudflare Tunnel Watchdog" -Force | Out-Null
+      Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($bootTrigger, $repeatTrigger) -Settings $settings -Principal $principal -Description "Photo Booth 24/7 machine-embedded Remote SSH Cloudflare Tunnel Watchdog (AtStartup + auto-restart)" -Force | Out-Null
     } else {
-      Write-Warn "กำลังลงทะเบียนงาน $taskName แบบไม่มีสิทธิ์ Administrator (แนะนำให้คลิกขวา Run as Administrator เพื่อให้ทำงานตั้งแต่เปิดเครื่องก่อนล็อกอิน)"
+      Write-Warn "กำลังลงทะเบียนงาน $taskName แบบไม่มีสิทธิ์ Administrator (แนะนำ Run as Administrator เพื่อฝัง SYSTEM ตั้งแต่เปิดเครื่องก่อนล็อกอิน)"
       $fallbackTrigger = New-ScheduledTaskTrigger -AtLogOn
-      $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -StartWhenAvailable `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -MultipleInstances IgnoreNew
       $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-      Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $fallbackTrigger -Settings $settings -Principal $principal -Description "Photo Booth 24/7 Independent Remote SSH Cloudflare Tunnel Watchdog" -Force | Out-Null
+      Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($fallbackTrigger, $repeatTrigger) -Settings $settings -Principal $principal -Description "Photo Booth 24/7 Remote SSH Watchdog (logon fallback — elevate to embed SYSTEM)" -Force | Out-Null
     }
 
+    Register-PhotoBoothRemoteSshGuardTask -PsExe $psExe -IsAdmin $isAdmin | Out-Null
     Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    Write-Ok "ลงทะเบียนงาน $taskName เรียบร้อยแล้ว (SSH จะทำงาน 24/7 แยกจาก Kiosk & Bridge)"
+    Write-Ok "ฝังงาน $taskName ระดับเครื่องแล้ว (บูตอัตโนมัติ + RestartCount 999 + Guard ทุก 2 นาที)"
   } catch {
     # Fallback to schtasks.exe for older/stripped Windows builds — MUST use Continue so stderr never aborts launching the watchdog
     $trCmd = "`"$psExe`" $taskArgs"
@@ -1322,6 +1477,7 @@ function Invoke-InstallRemoteSsh {
         & schtasks.exe /Run /TN $taskName 2>$null | Out-Null
         Write-Ok "ลงทะเบียนงาน $taskName (schtasks) เรียบร้อยแล้ว"
       }
+      Register-PhotoBoothRemoteSshGuardTask -PsExe $psExe -IsAdmin $isAdmin | Out-Null
     } catch {
       Write-Warn "schtasks fallback มีคำเตือน: $($_.Exception.Message)"
     } finally {
@@ -1831,19 +1987,41 @@ function Invoke-Doctor {
 }
 
 function Backup-CurrentRuntime($backupDir) {
-  if (Test-Path $backupDir) { Remove-Item $backupDir -Recurse -Force }
+  if (Test-Path $backupDir) { Remove-Item $backupDir -Recurse -Force -ErrorAction SilentlyContinue }
   New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
   $items = @("src\bridge", "dist\kiosk", "scripts", "version.json")
   foreach ($rel in $items) {
     $src = Join-Path $RepoRoot $rel
-    if (Test-Path $src) {
-      $dst = Join-Path $backupDir $rel
-      New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
-      Copy-Item $src $dst -Recurse -Force
+    if (-not (Test-Path $src)) { continue }
+    $dst = Join-Path $backupDir $rel
+    New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
+    # Prefer robocopy with tiny retries so a single locked file cannot hang OTA forever at ~78-79%.
+    $robocopy = Join-Path $env:SystemRoot "System32\robocopy.exe"
+    if ((Test-Path $robocopy) -and (Test-Path $src -PathType Container)) {
+      if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
+      $prevEap = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = "Continue"
+        & $robocopy $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /XD node_modules .git | Out-Null
+        # robocopy exit codes 0-7 mean copy completed with/without extras; >=8 is failure
+        if ($LASTEXITCODE -ge 8) {
+          Write-Warn "robocopy backup warning for $rel (exit $LASTEXITCODE) — fallback Copy-Item"
+          Copy-Item $src $dst -Recurse -Force -ErrorAction SilentlyContinue
+        }
+      } finally {
+        $ErrorActionPreference = $prevEap
+      }
+    } else {
+      try {
+        Copy-Item $src $dst -Recurse -Force -ErrorAction Stop
+      } catch {
+        Write-Warn "Backup skip/partial for ${rel}: $($_.Exception.Message)"
+        Copy-Item $src $dst -Recurse -Force -ErrorAction SilentlyContinue
+      }
     }
   }
-  Get-ChildItem $RepoRoot -File -Include *.bat -ErrorAction SilentlyContinue | ForEach-Object {
-    Copy-Item $_.FullName (Join-Path $backupDir $_.Name) -Force
+  Get-ChildItem $RepoRoot -File -Filter *.bat -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $backupDir $_.Name) -Force -ErrorAction SilentlyContinue
   }
 }
 
@@ -2110,12 +2288,18 @@ function Invoke-Update {
         }
 
         $otaDataDir = Resolve-BridgeDataDir $envMap
+        Write-OtaLock -DataDir $otaDataDir -ReleaseId $rel.id -Version $rel.version -Progress 76 -Phase "pre_ssh"
+        $script:OtaPreferCentral = $true
+        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 76 -Message "กำลังเปิด Remote SSH แยกจาก Bridge ก่อนอัปเดต (กัน SSH หลุด)..."
+        Ensure-RemoteSshAliveForOta -EnvMap $envMap -DataDir $otaDataDir -WaitSeconds 18 | Out-Null
+
         Write-OtaLock -DataDir $otaDataDir -ReleaseId $rel.id -Version $rel.version -Progress 78 -Phase "pre_stop"
         Stop-KioskLauncherForOta $otaDataDir
-        $script:OtaPreferCentral = $true
-        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 78 -Message "กำลังสำรองเวอร์ชันเดิม & ปิดโปรแกรมชั่วคราว..."
+        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 78 -Message "กำลังปิด Kiosk/Bridge ชั่วคราว (คง PhotoBooth-RemoteSSH ไว้)..."
         Invoke-StopAll
         $stoppedRuntime = $true
+        # Give Windows a moment to release file handles before backup/copy.
+        Start-Sleep -Milliseconds 800
         Write-OtaLock -DataDir $otaDataDir -ReleaseId $rel.id -Version $rel.version -Progress 79 -Phase "backup"
         Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 79 -Message "กำลังสำรองไฟล์เวอร์ชันเดิม..."
         Backup-CurrentRuntime $backupDir
@@ -2138,21 +2322,27 @@ function Invoke-Update {
                 $scriptDest = Join-Path $RepoRoot $fullRel
                 $scriptDestDir = Split-Path $scriptDest -Parent
                 if (-not (Test-Path $scriptDestDir)) { New-Item -ItemType Directory -Path $scriptDestDir -Force | Out-Null }
-                Copy-Item $_.FullName $scriptDest -Force
+                Copy-Item $_.FullName $scriptDest -Force -ErrorAction SilentlyContinue
               }
             } else {
-              if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
-              Copy-Item $_.FullName $dest -Recurse -Force
+              if (Test-Path $dest) { Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue }
+              Copy-Item $_.FullName $dest -Recurse -Force -ErrorAction SilentlyContinue
             }
           } else {
-            Copy-Item $_.FullName $dest -Force
+            Copy-Item $_.FullName $dest -Force -ErrorAction SilentlyContinue
           }
         }
         # Ensure dedicated RemoteSSH cloudflared binary exists after install (bin\ is preserved).
         $preservedCf = Join-Path $RepoRoot "bin\cloudflared.exe"
         if (Test-Path $preservedCf) { Sync-CloudflaredRemoteSshBinary $preservedCf }
         Get-ChildItem $RepoRoot -Recurse -File -Include *.bat,*.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
-        # NEVER Stop-ScheduledTask PhotoBooth-RemoteSSH mid-OTA — watchdog self-reloads when Port 22 is free.
+        # NEVER Stop-ScheduledTask PhotoBooth-RemoteSSH mid-OTA — only Start if it was not running.
+        try {
+          $sshTask = Get-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+          if ($sshTask) {
+            Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+          }
+        } catch {}
 
         Send-OtaProgress -Status "restarting" -ReleaseId $rel.id -Version $rel.version -Progress 90 -Message "กำลังรีสตาร์ตโปรแกรม & ทดสอบสุขภาพ (15 วินาที)..."
         Write-Info "กำลังทดสอบสตาร์ตเวอร์ชันใหม่ (Health Verification 15 วินาที)..."
@@ -2481,7 +2671,152 @@ function Ensure-DigiCamControlInstalled {
   return $null
 }
 
+function Find-PbCameraDaemonPaths {
+  $candidates = @(
+    (Join-Path $RepoRoot "native\camera-daemon\bin\pb-camera-daemon.exe"),
+    (Join-Path $RepoRoot "bin\pb-camera-daemon.exe"),
+    (Join-Path $RepoRoot "pb-camera-daemon.exe")
+  )
+  $exe = $null
+  foreach ($c in $candidates) {
+    if ($c -and (Test-Path $c)) { $exe = $c; break }
+  }
+  $srcDir = Join-Path $RepoRoot "native\camera-daemon"
+  $buildPs1 = Join-Path $srcDir "build.ps1"
+  $dccDir = $null
+  foreach ($d in @(
+    "${env:ProgramFiles(x86)}\digiCamControl",
+    "$env:ProgramFiles\digiCamControl"
+  )) {
+    if ($d -and (Test-Path (Join-Path $d "CameraControl.Devices.dll"))) {
+      $dccDir = $d
+      break
+    }
+  }
+  return @{
+    Exe = $exe
+    SrcDir = $srcDir
+    BuildScript = $buildPs1
+    DccDir = $dccDir
+  }
+}
+
+function Ensure-PbCameraDaemonBuilt {
+  $paths = Find-PbCameraDaemonPaths
+  if ($paths.Exe -and (Test-Path $paths.Exe)) { return $paths.Exe }
+  if (-not (Test-Path $paths.BuildScript)) { return $null }
+  try {
+    Write-Info "กำลังคอมไพล์ pb-camera-daemon.exe จาก native/camera-daemon (csc x86)..."
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $paths.BuildScript | Out-Host
+    $built = Join-Path $paths.SrcDir "bin\pb-camera-daemon.exe"
+    if (Test-Path $built) { return $built }
+  } catch {
+    Write-Warn "คอมไพล์ pb-camera-daemon ไม่สำเร็จ: $($_.Exception.Message)"
+  }
+  return $null
+}
+
+function Stop-DigiCamControlGui {
+  $procs = Get-Process -Name "CameraControl" -ErrorAction SilentlyContinue
+  if (-not $procs) { return }
+  Write-Info "กำลังปิด CameraControl.exe เพื่อปลดล็อก USB ให้ pb-camera-daemon..."
+  foreach ($p in $procs) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  Start-Sleep -Milliseconds 800
+}
+
+function Stop-PbCameraDaemon {
+  $procs = Get-Process -Name "pb-camera-daemon" -ErrorAction SilentlyContinue
+  if (-not $procs) { return }
+  Write-Info "กำลังหยุด pb-camera-daemon เพื่อคืน USB ให้ digiCamControl fallback..."
+  foreach ($p in $procs) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  Start-Sleep -Milliseconds 600
+}
+
+function Test-PbCameraDaemonHealth([string]$HeadlessUrl, [int]$TimeoutSec = 2) {
+  try {
+    $chk = Invoke-WebRequest -Uri "$HeadlessUrl/health" -UseBasicParsing -TimeoutSec $TimeoutSec
+    if ($chk.StatusCode -eq 200 -and $chk.Content -match "pb-camera-daemon") {
+      return $true
+    }
+  } catch {}
+  return $false
+}
+
+function Ensure-PbCameraDaemonRunning($envMap) {
+  $provider = if ($envMap["DSLR_PROVIDER"]) { $envMap["DSLR_PROVIDER"].Trim().ToLower() } else { "auto" }
+  if ($provider -eq "digicamcontrol" -or $provider -eq "digicam" -or $provider -eq "dcc") {
+    return $false
+  }
+
+  $paths = Find-PbCameraDaemonPaths
+  if (-not $paths.DccDir) {
+    Write-Info "ยังไม่พบ CameraControl.Devices.dll — ข้าม headless daemon"
+    return $false
+  }
+
+  $exe = $paths.Exe
+  if (-not $exe) { $exe = Ensure-PbCameraDaemonBuilt }
+  if (-not $exe -or -not (Test-Path $exe)) {
+    Write-Info "ไม่พบ pb-camera-daemon.exe — จะใช้ digiCamControl GUI แทน"
+    return $false
+  }
+
+  $headlessUrl = if ($envMap["DSLR_HEADLESS_URL"]) { $envMap["DSLR_HEADLESS_URL"].Trim().TrimEnd("/") } else { "http://127.0.0.1:5514" }
+  if (Test-PbCameraDaemonHealth $headlessUrl 2) {
+    Write-Ok "pb-camera-daemon พร้อมแล้ว ($headlessUrl)"
+    return $true
+  }
+
+  # Free USB only when we are about to start the daemon; on failure we stop daemon so digiCam can reclaim USB.
+  Stop-DigiCamControlGui
+
+  Write-Info "กำลังเปิด pb-camera-daemon แบบ Hidden ($headlessUrl)..."
+  $argList = @(
+    "--listen", "$headlessUrl/",
+    "--dcc-dir", $paths.DccDir
+  )
+  try {
+    Start-Process -FilePath $exe -ArgumentList $argList -WindowStyle Hidden -ErrorAction Stop | Out-Null
+  } catch {
+    Write-Warn "สตาร์ต pb-camera-daemon ไม่สำเร็จ: $($_.Exception.Message)"
+    return $false
+  }
+
+  # Nikon/Canon USB enumerate can take several seconds after CameraControl.exe exits.
+  $deadline = (Get-Date).AddSeconds(12)
+  while ((Get-Date) -lt $deadline) {
+    if (Test-PbCameraDaemonHealth $headlessUrl 2) {
+      Write-Ok "pb-camera-daemon พร้อมทำงานแล้ว ($headlessUrl -> HTTP 200)"
+      return $true
+    }
+    Start-Sleep -Milliseconds 700
+  }
+
+  Write-Warn "pb-camera-daemon ไม่ตอบ /health ภายใน 12s — หยุด daemon และ fallback digiCamControl"
+  Stop-PbCameraDaemon
+  return $false
+}
+
 function Ensure-DigiCamControlRunning($envMap) {
+  # Prefer headless pb-camera-daemon when available (stops CameraControl.exe to free USB).
+  try {
+    if (Ensure-PbCameraDaemonRunning $envMap) {
+      return $true
+    }
+  } catch {
+    Write-Warn "pb-camera-daemon setup warning: $($_.Exception.Message)"
+  }
+
+  $provider = if ($envMap["DSLR_PROVIDER"]) { $envMap["DSLR_PROVIDER"].Trim().ToLower() } else { "auto" }
+  if ($provider -eq "headless" -or $provider -eq "pb-camera-daemon" -or $provider -eq "daemon") {
+    Write-Warn "DSLR_PROVIDER=headless แต่ pb-camera-daemon ยังไม่พร้อม — จะไม่เปิด CameraControl.exe อัตโนมัติ"
+    return $false
+  }
+
   $dccExe = Find-DigiCamControlExe
   if (-not $dccExe) { return $false }
   $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"].Trim().TrimEnd("/") } else { "http://127.0.0.1:5513" }
@@ -3115,6 +3450,8 @@ function Invoke-StartKiosk {
     return
   }
   Write-KioskLauncherPid $dataDir
+  # SSH first: never leave a booth without standalone Remote SSH, even when camera/daemon path fails.
+  Ensure-RemoteSshAlwaysOnline -EnvMap $envMap -DataDir $dataDir -WaitSeconds 12 -Reason "kiosk-start" | Out-Null
   Ensure-DigiCamControlRunning $envMap
   Ensure-CloudflareTunnelService $envMap
   $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }

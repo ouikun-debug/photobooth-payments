@@ -14,6 +14,10 @@ src/bridge/node_modules/
 dist/
 release/
 coverage/
+native/camera-daemon/bin/
+
+# Nikon Module SDK (MAID Type0003) — reference / field validation only; do NOT redistribute in OTA
+S-SDKD5000-011BF-ALLIN/
 
 # Binary archives & installers (never commit large binaries to Git)
 *.zip

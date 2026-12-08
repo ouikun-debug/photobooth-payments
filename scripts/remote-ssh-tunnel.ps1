@@ -967,7 +967,8 @@ while ($true) {
               if (-not (Test-LocalSshPort22)) {
                 Write-WatchdogLog "INFO" "Detected updated remote-ssh-tunnel.ps1 while Port 22 is closed - exiting for Scheduled Task reload"
                 try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-                exit 0
+                # Non-zero so Task Scheduler RestartCount / Guard force the watchdog back up immediately.
+                exit 1
               }
               Write-WatchdogLog "INFO" "deferred_reload: updated remote-ssh-tunnel.ps1 on disk but Port 22 is open — keeping SSH session alive"
             }

@@ -5,6 +5,9 @@ import http from 'node:http';
 import net from 'node:net';
 import {
   createDslrAdapter,
+  createPreferredDslrAdapter,
+  createHeadlessDslrAdapter,
+  normalizeDslrProvider,
   DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS,
   DIGICAM_LIVEVIEW_WINDOW_PS,
   hideDigiCamLiveViewOsWindows,
@@ -746,3 +749,240 @@ test('LiveViewWnd_Show schedules OS Live View window hide + cloak watcher withou
     await mock.close();
   }
 });
+
+function startMockHeadlessDaemon() {
+  let frameSeq = 0;
+  let liveViewActive = false;
+  let captureCount = 0;
+  const cameras = [{ name: 'D5000', brand: 'Nikon', serial: 'TEST123' }];
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const method = (req.method || 'GET').toUpperCase();
+
+    if (method === 'GET' && (u.pathname === '/health' || u.pathname === '/')) {
+      const body = JSON.stringify({
+        ok: true,
+        daemon: 'pb-camera-daemon',
+        cameraConnected: true,
+        cameras,
+        liveViewActive,
+        fps: liveViewActive ? 12.5 : 0,
+        seq: frameSeq,
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (method === 'POST' && u.pathname === '/liveview/start') {
+      liveViewActive = true;
+      const body = JSON.stringify({ ok: true, liveViewActive: true });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(body);
+      return;
+    }
+    if (method === 'POST' && u.pathname === '/liveview/stop') {
+      liveViewActive = false;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (method === 'GET' && u.pathname === '/liveview.jpg') {
+      if (!liveViewActive) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      frameSeq += 1;
+      const jpeg = makeFakeJpeg((frameSeq % 200) + 1, 720 + (frameSeq % 8));
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': jpeg.length,
+        'X-Frame-Seq': String(frameSeq),
+      });
+      res.end(jpeg);
+      return;
+    }
+    if (method === 'POST' && u.pathname === '/capture') {
+      captureCount += 1;
+      const jpeg = makeFakeJpeg(0x44, 2800);
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': jpeg.length });
+      res.end(jpeg);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        close: () =>
+          new Promise((r, j) => {
+            server.close((err) => (err ? j(err) : r()));
+          }),
+        stats: () => ({ frameSeq, liveViewActive, captureCount }),
+      });
+    });
+  });
+}
+
+test('normalizeDslrProvider maps auto/headless/digicamcontrol aliases', () => {
+  assert.equal(normalizeDslrProvider('auto'), 'auto');
+  assert.equal(normalizeDslrProvider('HEADLESS'), 'headless');
+  assert.equal(normalizeDslrProvider('pb-camera-daemon'), 'headless');
+  assert.equal(normalizeDslrProvider('digicam'), 'digicamcontrol');
+  assert.equal(normalizeDslrProvider(''), 'auto');
+});
+
+test('createPreferredDslrAdapter auto prefers headless when :5514 /health is up', async () => {
+  const headless = await startMockHeadlessDaemon();
+  const digicam = await startMockDigiCamControl();
+  const adapter = createPreferredDslrAdapter({
+    dslrProvider: 'auto',
+    dslrHeadlessUrl: headless.url,
+    dslrApiUrl: digicam.url,
+    minFrameIntervalMs: 20,
+    idleHideMs: 400,
+  });
+  try {
+    const ready = await adapter.checkReady();
+    assert.equal(ready.dslrProvider, 'headless');
+    assert.equal(ready.mode, 'headless');
+    assert.equal(ready.ready, true);
+    assert.equal(adapter.getProvider(), 'headless');
+
+    const frames = [];
+    const unsub = adapter.subscribeLiveView((buf) => frames.push(buf));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(frames.length >= 1, 'headless LV must deliver JPEG frames');
+    assert.ok(isJpegLike(frames[0]));
+    unsub();
+
+    const shot = await adapter.capturePhoto();
+    assert.match(shot.dataUrl, /^data:image\/jpeg;base64,/);
+    assert.equal(shot.source, 'dslr-headless');
+    assert.ok(headless.stats().captureCount >= 1);
+    assert.equal(
+      digicam.stats().liveViewShowCount,
+      0,
+      'digiCam path must not be used when headless is healthy',
+    );
+  } finally {
+    adapter.destroy();
+    await headless.close();
+    await digicam.close();
+  }
+});
+
+test('createPreferredDslrAdapter auto falls back to digicamcontrol when headless is down', async () => {
+  const digicam = await startMockDigiCamControl();
+  const adapter = createPreferredDslrAdapter({
+    dslrProvider: 'auto',
+    dslrHeadlessUrl: 'http://127.0.0.1:1',
+    dslrApiUrl: digicam.url,
+    minFrameIntervalMs: 20,
+    idleHideMs: 400,
+    providerProbeCacheMsDigicam: 0,
+    providerProbeCacheMsHeadless: 0,
+    platform: 'darwin',
+    hideLiveViewWindow: async () => ({ ok: true, skipped: true, hidden: 0 }),
+    startLiveViewCloakWatcher: () => ({ ok: true, skipped: true, started: false }),
+  });
+  try {
+    const ready = await adapter.checkReady();
+    assert.equal(ready.dslrProvider, 'digicamcontrol');
+    assert.equal(ready.mode, 'digicamcontrol');
+    assert.equal(ready.ready, true);
+    assert.equal(adapter.getProvider(), 'digicamcontrol');
+
+    const unsub = adapter.subscribeLiveView(() => {});
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(digicam.stats().liveViewShowCount >= 1);
+    unsub();
+  } finally {
+    adapter.destroy();
+    await digicam.close();
+  }
+});
+
+test('createPreferredDslrAdapter auto re-probes: upgrades digicam→headless and fails over headless→digicam', async () => {
+  const digicam = await startMockDigiCamControl();
+  let headless = null;
+  const adapter = createPreferredDslrAdapter({
+    dslrProvider: 'auto',
+    dslrHeadlessUrl: 'http://127.0.0.1:1',
+    dslrApiUrl: digicam.url,
+    providerProbeCacheMsDigicam: 0,
+    providerProbeCacheMsHeadless: 0,
+    minFrameIntervalMs: 20,
+    idleHideMs: 400,
+    platform: 'darwin',
+    hideLiveViewWindow: async () => ({ ok: true, skipped: true, hidden: 0 }),
+    startLiveViewCloakWatcher: () => ({ ok: true, skipped: true, started: false }),
+  });
+  try {
+    assert.equal((await adapter.checkReady()).dslrProvider, 'digicamcontrol');
+
+    headless = await startMockHeadlessDaemon();
+    // Rebuild preferred adapter against the live headless URL (simulates daemon appearing after Bridge boot).
+    adapter.destroy();
+    const adapter2 = createPreferredDslrAdapter({
+      dslrProvider: 'auto',
+      dslrHeadlessUrl: headless.url,
+      dslrApiUrl: digicam.url,
+      providerProbeCacheMsDigicam: 0,
+      providerProbeCacheMsHeadless: 0,
+      minFrameIntervalMs: 20,
+      idleHideMs: 400,
+    });
+    try {
+      assert.equal((await adapter2.checkReady()).dslrProvider, 'headless');
+
+      await headless.close();
+      headless = null;
+      const afterDeath = await adapter2.checkReady();
+      assert.equal(afterDeath.dslrProvider, 'digicamcontrol');
+      assert.equal(adapter2.getProvider(), 'digicamcontrol');
+    } finally {
+      adapter2.destroy();
+    }
+  } finally {
+    adapter.destroy();
+    if (headless) await headless.close();
+    await digicam.close();
+  }
+});
+
+test('createHeadlessDslrAdapter start/frame/stop + capture JPEG', async () => {
+  const mock = await startMockHeadlessDaemon();
+  const adapter = createHeadlessDslrAdapter({
+    dslrHeadlessUrl: mock.url,
+    dslrCaptureMode: 'CaptureNoAf',
+    minFrameIntervalMs: 15,
+    idleHideMs: 300,
+  });
+  try {
+    assert.equal(await adapter.startLiveView(), true);
+    assert.equal(mock.stats().liveViewActive, true);
+    const frame = await adapter.fetchLiveViewFrame();
+    assert.ok(frame?.buffer);
+    assert.ok(isJpegLike(frame.buffer));
+
+    const shot = await adapter.capturePhoto();
+    assert.equal(shot.source, 'dslr-headless');
+    assert.match(shot.dataUrl, /^data:image\/jpeg;base64,/);
+
+    await adapter.stopLiveView({ force: true });
+    assert.equal(mock.stats().liveViewActive, false);
+  } finally {
+    adapter.destroy();
+    await mock.close();
+  }
+});
+
+function isJpegLike(buf) {
+  return Buffer.isBuffer(buf) && buf.length > 200 && buf[0] === 0xff && buf[1] === 0xd8;
+}

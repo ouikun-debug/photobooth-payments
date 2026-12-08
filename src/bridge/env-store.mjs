@@ -14,6 +14,8 @@ export const EDITABLE_ENV_KEYS = [
   'PRINTER_NAME',
   'PRINT_DRY_RUN',
   'DSLR_API_URL',
+  'DSLR_HEADLESS_URL',
+  'DSLR_PROVIDER',
   'DSLR_CAPTURE_DIR',
   'DSLR_CAPTURE_CMD',
   'DSLR_CAPTURE_MODE',
@@ -105,6 +107,12 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
     }
     if (!merged.DSLR_API_URL) {
       merged.DSLR_API_URL = 'http://127.0.0.1:5513';
+    }
+    if (!merged.DSLR_HEADLESS_URL) {
+      merged.DSLR_HEADLESS_URL = 'http://127.0.0.1:5514';
+    }
+    if (!merged.DSLR_PROVIDER) {
+      merged.DSLR_PROVIDER = 'auto';
     }
     if (!merged.DSLR_CAPTURE_MODE) {
       merged.DSLR_CAPTURE_MODE = 'Capture';
@@ -332,6 +340,8 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       '',
       '# Optional USB DSLR Adapter (loopback only)',
       `DSLR_API_URL=${formatEnvValue(next.DSLR_API_URL)}`,
+      `DSLR_HEADLESS_URL=${formatEnvValue(next.DSLR_HEADLESS_URL || 'http://127.0.0.1:5514')}`,
+      `DSLR_PROVIDER=${formatEnvValue(next.DSLR_PROVIDER || 'auto')}`,
       `DSLR_CAPTURE_DIR=${formatEnvValue(next.DSLR_CAPTURE_DIR)}`,
       `DSLR_CAPTURE_CMD=${formatEnvValue(next.DSLR_CAPTURE_CMD)}`,
       `DSLR_CAPTURE_MODE=${formatEnvValue(next.DSLR_CAPTURE_MODE || 'Capture')}`,
@@ -383,6 +393,8 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       printerName: env.PRINTER_NAME,
       printDryRun: env.PRINT_DRY_RUN === 'true',
       dslrApiUrl: env.DSLR_API_URL,
+      dslrHeadlessUrl: env.DSLR_HEADLESS_URL || 'http://127.0.0.1:5514',
+      dslrProvider: env.DSLR_PROVIDER || 'auto',
       dslrCaptureDir: env.DSLR_CAPTURE_DIR,
       dslrCaptureCmd: env.DSLR_CAPTURE_CMD,
       dslrCaptureMode: env.DSLR_CAPTURE_MODE || 'Capture',

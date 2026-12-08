@@ -15,9 +15,10 @@ import { assertSafeCentralUrl, createCentralClient } from '../src/bridge/central
 import { createDslrAdapter } from '../src/bridge/camera-dslr.mjs';
 import { createEnvStore } from '../src/bridge/env-store.mjs';
 import {
-  OTA_DEFERRED_EXIT_CODE,
+  buildOtaBreakawayLauncherCommand,
   computeBackoffMs,
   createWindowsOtaRunner,
+  downloadFreshOtaBootstrapSync,
   prepareOtaUpdaterScript,
   resolveWindowsPowerShell,
 } from '../src/bridge/ota-runner.mjs';
@@ -697,60 +698,48 @@ test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and 
       },
     });
 
-    // First attempt starts cleanly with hidden window, detached=false (PS 5.1 invariant), -InputFormat None, env handoff & file-backed stdio
-    const r1 = winRunner.start({ targetReleaseId: 'rel-1' });
+    // Breakaway launcher: short-lived -Command Start-Process of TEMP -File updater (not a Bridge child tree)
+    const cleanEnv = { SystemRoot: 'C:\\Windows', TEMP: tmpDir, TMP: tmpDir };
+    const r1 = winRunner.start({ targetReleaseId: 'rel-1', env: cleanEnv });
     assert.equal(r1.ok, true);
+    assert.equal(r1.breakaway, true);
     assert.equal(spawnedCalls.length, 1);
     assert.equal(
       spawnedCalls[0].opts.detached,
       false,
-      'detached MUST be false so Windows PowerShell 5.1 does not exit immediately with code 0',
+      'launcher itself stays attached; Start-Process creates the independent updater',
     );
     assert.equal(spawnedCalls[0].opts.windowsHide, true);
-    const inputFmtIdx = spawnedCalls[0].args.indexOf('-InputFormat');
-    const fileIdx = spawnedCalls[0].args.indexOf('-File');
-    assert.ok(inputFmtIdx >= 0 && spawnedCalls[0].args[inputFmtIdx + 1] === 'None');
-    assert.ok(inputFmtIdx < fileIdx, '-InputFormat None must appear before -File');
+    assert.equal(spawnedCalls[0].opts.stdio, 'ignore');
+    const cmdIdx = spawnedCalls[0].args.indexOf('-Command');
+    assert.ok(cmdIdx >= 0, 'breakaway launcher must use powershell -Command');
+    assert.match(spawnedCalls[0].args[cmdIdx + 1], /Start-Process/);
+    assert.match(spawnedCalls[0].args[cmdIdx + 1], /pb-ota-update-/);
+    assert.match(spawnedCalls[0].args[cmdIdx + 1], /-Action/);
     assert.equal(spawnedCalls[0].opts.env.PHOTOBOOTH_NODE_EXE, 'C:\\custom-node\\v22\\node.exe');
     assert.equal(spawnedCalls[0].opts.env.ENV_AGENT_PATH, path.join(tmpDir, '.env.agent'));
     assert.equal(spawnedCalls[0].opts.env.PHOTOBOOTH_NON_INTERACTIVE, '1');
-    assert.equal(
-      spawnedCalls[0].opts.env.PHOTOBOOTH_REPO_ROOT,
-      tmpDir,
-      'TEMP updater must receive PHOTOBOOTH_REPO_ROOT so RepoRoot is not %TEMP%\\..',
-    );
-    const fileArgIdx = spawnedCalls[0].args.indexOf('-File');
-    assert.ok(fileArgIdx >= 0);
-    assert.match(
-      spawnedCalls[0].args[fileArgIdx + 1],
-      /pb-ota-update-.*\.ps1$/,
-      'OTA updater must spawn from a TEMP copy, not scripts\\windows-bootstrap.ps1 in-place',
-    );
-    assert.ok(
-      !spawnedCalls[0].args[fileArgIdx + 1].includes(path.join('scripts', 'windows-bootstrap.ps1')),
-      'must not -File the in-repo bootstrap during OTA',
-    );
-    assert.ok(Array.isArray(spawnedCalls[0].opts.stdio), 'stdio must redirect to ota-updater.log fd');
-    assert.equal(spawnedCalls[0].opts.stdio[0], 'ignore');
-    assert.equal(typeof spawnedCalls[0].opts.stdio[1], 'number');
+    assert.equal(spawnedCalls[0].opts.env.PHOTOBOOTH_REPO_ROOT, tmpDir);
 
     // Concurrent attempt blocked while in-flight
-    assert.equal(winRunner.start({ targetReleaseId: 'rel-1' }).error, 'ota_already_in_progress');
+    assert.equal(
+      winRunner.start({ targetReleaseId: 'rel-1', env: cleanEnv }).error,
+      'ota_already_in_progress',
+    );
 
-    // Simulate non-zero crash -> records failure, captures log tail, enables backoff
+    // Launcher non-zero exit -> failure + backoff
     children[0].emit('exit', 1, null);
     assert.equal(failures.length, 1);
     assert.equal(failures[0].exitCode, 1);
     assert.match(failures[0].logTail, /ParserError: simulated PowerShell error/);
     assert.equal(failures[0].consecutiveFailures, 1);
 
-    // Immediate retry for same target is blocked by exponential backoff (no 2-minute spam loop!)
-    const r2 = winRunner.start({ targetReleaseId: 'rel-1' });
+    const r2 = winRunner.start({ targetReleaseId: 'rel-1', env: cleanEnv });
     assert.equal(r2.ok, false);
     assert.equal(r2.error, 'ota_retry_backoff');
 
     // Manual trigger bypasses backoff immediately
-    const rManual = winRunner.start({ targetReleaseId: 'rel-1', manual: true });
+    const rManual = winRunner.start({ targetReleaseId: 'rel-1', manual: true, env: cleanEnv });
     assert.equal(rManual.ok, true);
     assert.equal(spawnedCalls.length, 2);
 
@@ -760,25 +749,18 @@ test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and 
     assert.match(failures[1].error, /ENOENT/);
 
     // Switching to a NEW targetReleaseId resets backoff immediately
-    const rNewTarget = winRunner.start({ targetReleaseId: 'rel-2' });
+    const rNewTarget = winRunner.start({ targetReleaseId: 'rel-2', env: cleanEnv });
     assert.equal(rNewTarget.ok, true);
     assert.equal(spawnedCalls.length, 3);
 
-    // After backoff expires, retry is allowed again; exit code 2 marks deferred (busy booth, nonFatal)
+    // Launcher exit 0 means Start-Process succeeded — do NOT treat as updater failure.
     children[2].emit('exit', 0, null);
-    assert.equal(failures.length, 3);
-    assert.equal(failures[2].nonFatal, true);
-    assert.equal(failures[2].deferred, false);
-    assert.equal(winRunner.start({ targetReleaseId: 'rel-2' }).error, 'ota_retry_backoff');
-    fakeNow += 61_000;
-    const rAfterBackoff = winRunner.start({ targetReleaseId: 'rel-2' });
-    assert.equal(rAfterBackoff.ok, true);
-    children[3].emit('exit', OTA_DEFERRED_EXIT_CODE, null);
-    assert.equal(failures.length, 4);
-    assert.equal(failures[3].exitCode, 2);
-    assert.equal(failures[3].nonFatal, true);
-    assert.equal(failures[3].deferred, true);
-    assert.equal(winRunner.start({ targetReleaseId: 'rel-2' }).error, 'ota_retry_backoff');
+    assert.equal(failures.length, 2);
+    assert.equal(
+      winRunner.start({ targetReleaseId: 'rel-2', env: cleanEnv }).error,
+      'ota_already_in_progress',
+      'successful breakaway keeps inFlight until timeout',
+    );
 
     winRunner.stop();
   } finally {
@@ -861,6 +843,11 @@ test('GET /update.ps1 and /ssh.ps1 are independent one-liners (pure ASCII, no pr
     /COPY scripts\/ssh-from-domain\.ps1/,
     'Docker image must ship ssh-from-domain.ps1 for GET /ssh.ps1',
   );
+  assert.match(
+    dockerfile,
+    /COPY scripts\/windows-bootstrap\.ps1/,
+    'Docker image must ship windows-bootstrap.ps1 for GET /releases/updater-script',
+  );
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-update-ssh-ps1-'));
   const db = openDatabase(':memory:');
@@ -935,6 +922,9 @@ test('GET /update.ps1 and /ssh.ps1 are independent one-liners (pure ASCII, no pr
     assert.match(adminSrc, /\/update\.ps1/);
     assert.match(adminSrc, /\/ssh\.ps1/);
     assert.match(adminSrc, /เครื่องมือซ่อมแยกชิ้น/);
+    assert.match(adminSrc, /export const RELEASES_LIST_PREVIEW_LIMIT = 3/);
+    assert.match(adminSrc, /allReleases\.slice\(0,\s*RELEASES_LIST_PREVIEW_LIMIT\)/);
+    assert.match(adminSrc, /รายการ Release ล่าสุด/);
   } finally {
     app.closeRateLimiters();
     await new Promise((resolve) => server.close(resolve));
@@ -1309,8 +1299,13 @@ test('OTA unstick + always-on SSH: TEMP spawn, ota-lock before stop, progress 79
   const psSrc = fs.readFileSync(path.join(repoRoot, 'scripts/windows-bootstrap.ps1'), 'utf8');
   const runnerSrc = fs.readFileSync(path.join(repoRoot, 'src/bridge/ota-runner.mjs'), 'utf8');
   const tunnelSrc = fs.readFileSync(path.join(repoRoot, 'scripts/remote-ssh-tunnel.ps1'), 'utf8');
+  const updatePs1 = fs.readFileSync(path.join(repoRoot, 'scripts/update-from-domain.ps1'), 'utf8');
+  const dockerfile = fs.readFileSync(path.join(repoRoot, 'Dockerfile'), 'utf8');
 
   assert.match(runnerSrc, /prepareOtaUpdaterScript/);
+  assert.match(runnerSrc, /downloadFreshOtaBootstrapSync/);
+  assert.match(runnerSrc, /buildOtaBreakawayLauncherCommand/);
+  assert.match(runnerSrc, /Start-Process/);
   assert.match(runnerSrc, /PHOTOBOOTH_REPO_ROOT/);
   assert.match(runnerSrc, /pb-ota-update-/);
 
@@ -1334,8 +1329,20 @@ test('OTA unstick + always-on SSH: TEMP spawn, ota-lock before stop, progress 79
   assert.match(psSrc, /function Write-OtaLock[\s\S]*?ota-lock\.json/);
   assert.match(psSrc, /function Get-KioskLauncherPidPath[\s\S]*?kiosk-launcher\.pid/);
   assert.match(psSrc, /function Stop-KioskLauncherForOta[\s\S]*?Get-KioskLauncherPidPath/);
-  assert.match(psSrc, /Write-OtaLock[\s\S]*?Stop-KioskLauncherForOta[\s\S]*?Progress 78/);
+  assert.match(psSrc, /function Ensure-RemoteSshAlwaysOnline/);
+  assert.match(psSrc, /function Ensure-RemoteSshAliveForOta/);
+  assert.match(psSrc, /function Test-RemoteSshTaskMachineEmbedded/);
+  assert.match(psSrc, /function Register-PhotoBoothRemoteSshGuardTask/);
+  assert.match(psSrc, /PhotoBooth-RemoteSSH-Guard/);
+  assert.match(psSrc, /RestartCount 999/);
+  assert.match(psSrc, /RepetitionInterval \(New-TimeSpan -Minutes 2\)/);
+  assert.match(psSrc, /Ensure-RemoteSshAliveForOta[\s\S]*?Progress 78/);
+  assert.match(psSrc, /Ensure-RemoteSshAlwaysOnline[\s\S]*?kiosk-start/);
+  assert.match(psSrc, /Stop-PbCameraDaemon/);
+  assert.match(psSrc, /pb-camera-daemon ไม่ตอบ \/health ภายใน 12s/);
+  assert.match(tunnelSrc, /exiting for Scheduled Task reload[\s\S]*?exit 1/);
   assert.match(psSrc, /Progress 79[\s\S]*?Backup-CurrentRuntime[\s\S]*?Progress 82[\s\S]*?Progress 84/);
+  assert.match(psSrc, /robocopy\.exe/);
   assert.match(psSrc, /\$script:OtaPreferCentral = \$true/);
   assert.match(psSrc, /Test-OtaLockPresent \$dataDir[\s\S]*?ข้ามการสตาร์ต Kiosk/);
   assert.match(psSrc, /Test-OtaLockPresent \$dataDir[\s\S]*?ไม่รีสตาร์ตอัตโนมัติ/);
@@ -1343,20 +1350,46 @@ test('OTA unstick + always-on SSH: TEMP spawn, ota-lock before stop, progress 79
   assert.match(psSrc, /function Sync-CloudflaredRemoteSshBinary/);
   assert.match(psSrc, /remote-ssh-tunnel\.ps1/);
   assert.match(psSrc, /Get-ProtectedRemoteSshPids[\s\S]*?ssh:\/\/127\.0\.0\.1:22/);
+  assert.match(psSrc, /tunnel --no-autoupdate run --token/);
 
   const updateStart = psSrc.indexOf('function Invoke-Update');
   const updateEnd = psSrc.indexOf('# Mode 2 (Fallback)', updateStart);
   const updateBody = psSrc.slice(updateStart, updateEnd > 0 ? updateEnd : undefined);
   assert.ok(
     !/Stop-ScheduledTask\s+-TaskName\s+"PhotoBooth-RemoteSSH"/i.test(updateBody),
-    'Invoke-Update must not restart PhotoBooth-RemoteSSH mid-OTA',
+    'Invoke-Update must not Stop PhotoBooth-RemoteSSH mid-OTA',
   );
+  assert.match(updateBody, /Start-ScheduledTask\s+-TaskName\s+"PhotoBooth-RemoteSSH"/);
   assert.match(updateBody, /Name -eq "scripts"[\s\S]*?Copy-Item \$_\.FullName \$scriptDest -Force/);
 
   assert.match(tunnelSrc, /\$KeepaliveIntervalSec = 30/);
   assert.match(tunnelSrc, /Invoke-StaleOtaLockRecovery/);
   assert.match(tunnelSrc, /deferred_reload/);
   assert.match(tunnelSrc, /cloudflared-remote-ssh\.exe/);
+
+  assert.match(updatePs1, /releases\/updater-script/);
+  assert.match(updatePs1, /PHOTOBOOTH_REPO_ROOT/);
+  assert.match(dockerfile, /COPY scripts\/windows-bootstrap\.ps1/);
+
+  const launcher = buildOtaBreakawayLauncherCommand({
+    psExe: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    scriptPath: 'C:\\Temp\\pb-ota-update.ps1',
+    repoRoot: 'C:\\photobooth-payments',
+    envFilePath: 'C:\\photobooth-payments\\.env.agent',
+    nodeExecPath: 'C:\\Program Files\\nodejs\\node.exe',
+  });
+  assert.match(launcher, /Start-Process/);
+  assert.match(launcher, /-Action/);
+  assert.match(launcher, /PHOTOBOOTH_REPO_ROOT/);
+  assert.equal(
+    downloadFreshOtaBootstrapSync({
+      centralUrl: '',
+      boothId: 'x',
+      boothToken: 'y',
+      destPath: path.join(os.tmpdir(), 'nope.ps1'),
+    }).ok,
+    false,
+  );
 });
 
 test('estimateOtaEtaSeconds and customer-facing OtaUpdatingModal provide live progress bar, ETA, and loopback feed', () => {

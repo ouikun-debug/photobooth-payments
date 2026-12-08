@@ -194,7 +194,7 @@ irm "https://photobooth.betweensunandmoon.coffee/ssh.ps1" | iex
 3. **ขอสิทธิ์ UAC (Administrator) อัตโนมัติครั้งเดียว** (ส่งผ่าน `PB_BOOTH_ID`/`PB_BOOTH_TOKEN`/`PB_INSTALL_DIR`/`PB_CENTRAL_URL` ผ่าน temporary `-HandoffFile` ที่ลบทิ้งทันทีหลังอ่าน) แล้วรัน `-Action ProvisionAll -AutoInstall` ครบ 6 ขั้นตอน:
    - ติดตั้ง/ตรวจ **Node.js 22 LTS** + Bridge dependencies (`express`)
    - ติดตั้ง/ซ่อม **OpenSSH Server (`sshd`)** + เปิด Firewall TCP `22` + เขียน **`SUPPORT_SSH_PUBLIC_KEYS`** (Public Key เท่านั้น) ลง `C:\ProgramData\ssh\administrators_authorized_keys` (ล็อกสิทธิ์ `icacls`) + ยืนยัน `127.0.0.1:22 LISTENING`
-   - ติดตั้ง **`digiCamControl`** (`dukus.digiCamControl` via `winget` หรือ direct installer), ตั้งค่า `C:\ProgramData\digiCamControl\settings.xml` (`UseWebserver=true`, `WebserverPort=5513`, `StartMinimized=true`), เปิด `/minimized` และตรวจ `http://127.0.0.1:5513/?slc=list&param1=cameras` (`HTTP 200`)
+   - ติดตั้ง **`digiCamControl`** (`dukus.digiCamControl` via `winget` หรือ direct installer) เพื่อให้มี `CameraControl.Devices.dll` + native Nikon/Canon modules; ถ้ามี `pb-camera-daemon` จะคอมไพล์/เปิด Hidden บน `http://127.0.0.1:5514` และหยุด `CameraControl.exe` (USB free) — มิฉะนั้นตั้ง `settings.xml` (`UseWebserver=true`, `WebserverPort=5513`, `StartMinimized=true`), เปิด `/minimized` และตรวจ `http://127.0.0.1:5513/?slc=list&param1=cameras` (`HTTP 200`)
    - ลงทะเบียน **`PhotoBooth-RemoteSSH`** (`ONSTART`, `SYSTEM`, `RestartCount=999`) เปิด 24/7 Cloudflare SSH Tunnel แยกอิสระจาก Kiosk/Bridge
    - ปรับแต่ง **Windows Kiosk Stability Tuning**: ตั้ง Power Plan เป็น **High Performance**, ปิด Sleep/Hibernate/Disk spin-down บน AC, และ **ปิด USB Selective Suspend** (AC/DC) ป้องกันกล้อง DSLR/ปริ้นเตอร์หลุด + ลงทะเบียน Kiosk Auto-Start
    - รัน **Full-System Diagnostic Engine (`Invoke-Doctor`)** อัตโนมัติ แสดง Scorecard `[PASS]/[WARN]/[FAIL]` ภาษาไทยพร้อมวิธีแก้ และส่งรายงาน JSON ขึ้น `POST /api/booths/:id/diagnostics`
@@ -234,7 +234,12 @@ RELEASE_CHANNEL=beta RELEASE_NOTES="ทดสอบฟิลเตอร์ใ�
 > **การแยก Cloudflare ของลูกค้า (Customer Cloudflare Isolation & White-Label):**
 > - **ค่าเริ่มต้น**: ตู้ลูกค้าเชื่อมแบบ Outbound HTTPS มาที่ `photobooth.betweensunandmoon.coffee` ด้วย `BOOTH_TOKEN` เท่านั้น ไม่ต้องมี Cloudflare อะไรบนเครื่องตู้เลย
 > - **ถ้าลูกค้าต้องการรีโมตเข้าตู้ตัวเอง**: ให้ลูกค้ารัน `Setup-CustomerCloudflare.bat` (Run as administrator) แล้วใส่ Tunnel Token จากบัญชี Cloudflare Zero Trust ของลูกค้าเอง
-> - **Remote SSH 24/7 สำหรับทีมช่าง (แยกจาก Kiosk & Bridge, ตั้งแต่ `v1.2.14`, แข็งแรงขึ้นใน `v1.2.35`)**: รัน `Install-AutoStart.bat` (แนะนำ Run as administrator) หรือ `powershell -ExecutionPolicy Bypass -File scripts\windows-bootstrap.ps1 -Action InstallRemoteSsh` เพื่อลงทะเบียน Windows Scheduled Task **`PhotoBooth-RemoteSSH`** (`ONSTART`, `SYSTEM`, `RestartCount=999`, `ExecutionTimeLimit=0`) ที่รัน `scripts/remote-ssh-tunnel.ps1` เปิดเฉพาะ **`ssh://localhost:22`** ตลอด 24 ชั่วโมง (รองรับทั้ง **Mode A**: ตั้ง `CF_SSH_TUNNEL_TOKEN` + `CF_SSH_HOSTNAME` ใน `.env.agent` และ **Mode B**: Zero-config Quick Tunnel อัตโนมัติ) พร้อมรายงาน hostname ขึ้น Admin Dashboard (`POST /api/booths/:id/remote-access`) โดยไม่กระทบการแจ้งเตือนตู้ Offline และไม่ถูกปิดเมื่อสั่ง `Stop-PhotoBooth.bat` หรือ OTA `Invoke-StopAll` — ตั้งแต่ `v1.2.35` OTA **ห้าม** `Stop-ScheduledTask PhotoBooth-RemoteSSH`, ใช้ `bin\cloudflared-remote-ssh.exe` แยก, poll คำสั่งกู้ทุก 30 วินาที และกู้ OTA ค้างเองภายใน 10 นาที
+> - **Remote SSH 24/7 ฝังระดับเครื่อง (แยกจาก Kiosk & Bridge, ตั้งแต่ `v1.2.14`, แข็งแรงขึ้นใน `v1.2.35` / `v1.2.38` — Senior invariant)**: รัน `Install-AutoStart.bat` / `irm …/ssh.ps1 | iex` / `-Action InstallRemoteSsh` **Run as Administrator** เพื่อฝัง:
+>   1. **`PhotoBooth-RemoteSSH`** — `AtStartup` + `SYSTEM` + `RestartCount=999` (รีทุก 1 นาทีถ้าโปรเซสตาย) + trigger ซ้ำทุก 2 นาที + `ExecutionTimeLimit=0` รัน `scripts/remote-ssh-tunnel.ps1` เปิดเฉพาะ **`ssh://localhost:22`**
+>   2. **`PhotoBooth-RemoteSSH-Guard`** — งานสั้นทุก 2 นาที สั่ง `Start-ScheduledTask PhotoBooth-RemoteSSH` บังคับให้กลับมาถ้าถูกหยุด
+>   - Mode A: `CF_SSH_TUNNEL_TOKEN` + `CF_SSH_HOSTNAME` / Mode B: Quick Tunnel — รายงาน Admin ผ่าน `POST /api/booths/:id/remote-access`
+>   - **ห้าม** `Stop-ScheduledTask` ทั้งสองงานตอน Update/Stop; ใช้ `bin\cloudflared-remote-ssh.exe` แยก
+>   - **`v1.2.38`**: `Ensure-RemoteSshAlwaysOnline` ตรวจว่าฝังเครื่องครบ แล้วซ่อม/สตาร์ทตอน **เริ่ม Kiosk** และ **ก่อน OTA หยุด Bridge** — SSH ต้องรอดแม้ Bridge/Kiosk/กล้องพัง
 > - **Remote Self-Healing ผ่าน Heartbeat (ไม่ต้องใช้ SSH, ตั้งแต่ `v1.2.22`)**: หาก `sshd` ค้าง `StartPending` หรือมีโปรแกรมแย่งกล้อง (`LumaBooth` / `dslrBooth` / `EOSUtility`) แอดมินสามารถสั่งจาก Admin Dashboard (แท็บ **จัดการเครื่องบูธ** หรือ **แจ้งเตือน & Log → ฮาร์ดแวร์**) ได้ 3 คำสั่งที่อนุญาตเฉพาะรายการพร้อมหน้าต่างยืนยัน: **ปิดโปรแกรมแย่งกล้อง** (`close_camera_conflicts` พร้อมสำรอง Auto-Start ลง `data\bridge\startup-backup.json`), **ซ่อม OpenSSH พอร์ต 22** (`repair_ssh` แก้ `StartPending` + ACL โดยไม่รัน MSI ทับ Inbox `sshd` กัน error `1603`), และ **รีสตาร์ท Kiosk** (`restart_kiosk` โดยคง `PhotoBooth-RemoteSSH` ไว้)
 > - **ถ้าลูกค้าต้องการโดเมนดาวน์โหลดรูปเป็นชื่อร้านตัวเอง**: ลูกค้าตั้ง CNAME ใน Cloudflare ของเขาเอง + กรอก `https://photo.customershop.com` ในช่อง **โดเมนดาวน์โหลดของลูกค้าเอง** ของเครื่องบูธนั้นใน Admin Dashboard (QR บนตู้จะออกเป็นโดเมนของร้านลูกค้าทันที)
 
@@ -285,6 +290,8 @@ PRINT_DRY_RUN=false
 
 # ตั้งค่ากล้อง USB DSLR (ใส่เฉพาะกรณีเลือกโหมด dslr ใน Admin Dashboard)
 DSLR_API_URL=http://127.0.0.1:5513
+DSLR_HEADLESS_URL=http://127.0.0.1:5514
+DSLR_PROVIDER=auto
 DSLR_CAPTURE_DIR=
 DSLR_CAPTURE_CMD=
 

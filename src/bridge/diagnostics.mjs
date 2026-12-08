@@ -337,6 +337,7 @@ export function analyzeHardwareSnapshot({
       browserCameras: normBrowserCams,
       dslrReady: Boolean(dslrStatus?.ready),
       dslrMode: String(dslrStatus?.mode || 'none'),
+      dslrProvider: String(dslrStatus?.dslrProvider || dslrStatus?.mode || 'none'),
     },
     printers: {
       totalCount: normPrinters.length,

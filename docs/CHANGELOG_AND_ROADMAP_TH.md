@@ -16,17 +16,67 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.37` Live (`90b2bc8`)** | Central + OTA stable เผยแพร่แล้ว — DSLR Live View UX + Dashboard Update/SSH |
-| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.37` |
-| **Automated Test Suite** | 🟢 **`88` tests** | รวม cloak watcher / onFirstFrame gate / full-bleed canvas + `/update.ps1` + `/ssh.ps1` + Dockerfile COPY |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.37` Live** | Local พร้อม `v1.2.38` (SSH ฝังเครื่อง boot+Guard + headless DSLR + Releases preview) รอยืนยัน deploy/OTA |
+| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.38` |
+| **Automated Test Suite** | 🟡 **Local `v1.2.38`** | SSH always-on + DSLR re-probe failover + OTA survival + Releases preview |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.37` Published (`50b824fc-…`)** | sha256 `72a0fcd7…` — channel `stable` (DSLR LV UX + Update/SSH one-liners) |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.37` Published (`50b824fc-…`)** | sha256 `72a0fcd7…` — `v1.2.38` local pending OTA (SSH survival + headless camera daemon) |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` Live** | Chrome/stepper + `.lf-*-v2` screens 01–10 ตาม Figma |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — Cursor rule: Triple Role Delivery (always-on)
+**หัวข้อ:** บังคับเอเจนต์ทำงานครบ 3 บทบาททุกงาน — ดู `.cursor/rules/triple-role-delivery.mdc`
+1. **ซีเนียร์เดฟ** — ออกแบบและลงมือทำฟีเจอร์ครบวงจร  
+2. **ซอฟต์แวร์แมเนเจอร์** — จัดลำดับงาน คุมขอบเขต MVP ส่งมอบให้ครบ  
+3. **UX/UI** — ประสบการณ์/หน้าตา Admin–Kiosk ชัด สุภาพ ใช้จริงได้  
+- **Database Migration:** ไม่มี
+
+### 2026-12-08 — `v1.2.38` SSH machine-embed (boot + Guard force-restart) (local, pending deploy/OTA)
+**บทบาท:** Senior Dev + Software Manager — ยกระดับ SSH จาก “เรียกตอนสตาร์ท” เป็น **ฝังระดับเครื่อง**
+- **`PhotoBooth-RemoteSSH`**: `AtStartup`/`SYSTEM` + `RestartCount 999` + trigger ซ้ำทุก 2 นาที
+- **`PhotoBooth-RemoteSSH-Guard`**: งานสั้นทุก 2 นาที บังคับ `Start-ScheduledTask` ถ้า watchdog หยุด
+- **`Ensure-RemoteSshAlwaysOnline`**: ตรวจ `Test-RemoteSshTaskMachineEmbedded` แล้วซ่อม/ฝังใหม่ถ้าไม่ครบ; เรียกตอน kiosk-start + OTA pre-stop
+- **Watchdog:** reload หลัง OTA ใช้ `exit 1` เพื่อให้ RestartCount/Guard ดึงกลับทันที
+- **Tests/Docs:** `tests/pricing-and-bridge.test.mjs`; `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`; ไฟล์นี้
+- **Database Migration:** ไม่มี
+
+### 2026-12-08 — `v1.2.38` Risk hardening (Senior Engineer) — SSH 24/7 + DSLR failover (local, pending deploy/OTA)
+**บทบาทผู้ดำเนินการ:** Senior Software Engineer / Tech Lead ของ `photobooth-payments` — จัดลำดับความเสี่ยงก่อนปล่อย OTA, ยึด invariant เงิน/SSH/กล้อง, ไม่ปล่อย field-unproven เป็น single point of failure
+- **SSH (P0 ops):** `Ensure-RemoteSshAlwaysOnline` — เรียกทุก `kiosk-start` และก่อน OTA stop Bridge; `PhotoBooth-RemoteSSH` ต้องออนไลน์แยกจาก Bridge ตลอด (kill-switch ห้ามยุ่ง task นี้ตอน Update/Stop)
+- **DSLR auto (P1):** `createPreferredDslrAdapter` ไม่ sticky แล้ว — re-probe + failover headless↔digicam + remount Live View fanout; capture บังคับ `force` probe
+- **USB handoff (P1):** daemon `/health` retry 12s; ถ้าไม่ขึ้น → `Stop-PbCameraDaemon` คืน USB แล้วเปิด digiCam; ไม่ทิ้งตู้ไว้ไม่มีทั้งสองทาง
+- **Tests/Docs:** `tests/dslr-liveview.test.mjs` (re-probe), `tests/pricing-and-bridge.test.mjs` (SSH always-on + daemon rollback); ไฟล์นี้; `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`; `docs/kiosk-and-hardware.md`
+- **ความเสี่ยงที่ยังเหลือ (ยอมรับชั่วคราว):** ยังไม่ smoke บน Windows+D5000 จริง; bundle จาก Mac ยังไม่มี prebuilt exe (booth csc) — แนะนำปล่อยแกน SSH/OTA ก่อน แล้วค่อยเปิด headless หลัง field smoke (`DSLR_PROVIDER=digicamcontrol` เป็น kill switch)
+- **Database Migration:** ไม่มี
+
+### 2026-12-08 — `v1.2.38` Headless `pb-camera-daemon` + digiCam fallback (local, pending deploy/OTA)
+**หัวข้อ:** รัน Nikon/Canon DSLR แบบไม่มีหน้าต่าง digiCamControl ทับ Kiosk — ใช้ `CameraControl.Devices.dll` ผ่าน daemon บน `:5514` แล้ว fallback `:5513` อัตโนมัติ
+- **Native:** `native/camera-daemon/` (.NET 4.8 x86, reflection load Devices.dll) — `/health`, LV start/stop/`liveview.jpg`, `/capture`; idle stop ~10s; `build.ps1` (csc)
+- **Bridge:** `DSLR_PROVIDER=auto|headless|digicamcontrol`, `DSLR_HEADLESS_URL`; `createPreferredDslrAdapter` probe `:5514` ก่อน; readiness/diagnostics เปิด `dslrProvider`
+- **Bootstrap:** Prefer Hidden `pb-camera-daemon`, หยุด `CameraControl.exe` เมื่อใช้ headless; fallback `/minimized` เมื่อ daemon ไม่พร้อม
+- **Pack/Gitignore:** OTA รวม `native/camera-daemon` (+ exe ถ้ามี); ignore `S-SDKD5000-011BF-ALLIN/` (อ้างอิง MAID เท่านั้น ไม่ redistribute)
+- **Tests/Docs:** `tests/dslr-liveview.test.mjs`; ไฟล์นี้; `docs/kiosk-and-hardware.md`
+- **Database Migration:** ไม่มี
+
+### 2026-12-08 — `v1.2.38` OTA SSH survival (local, pending deploy/OTA)
+**หัวข้อ:** แก้เคสอัปเดตแล้ว SSH หลุด / ค้างที่ ~78% จนต้องเดินไปหน้าตู้ — สาเหตุหลักคือ SSH ยังผูกกับ Bridge (PhotoBooth-RemoteSSH ไม่ได้รันแยก) พอ Force-kill Bridge อุโมงค์ก็ตาย
+- **Pre-stop:** `Ensure-RemoteSshAliveForOta` เปิด/รอ `PhotoBooth-RemoteSSH` ก่อน `Invoke-StopAll`
+- **Updater:** ดาวน์โหลด `GET /api/booths/:id/releases/updater-script` (fresh bootstrap) + breakaway `Start-Process` ไม่ให้ OTA เป็นลูกของ Bridge; backup ใช้ `robocopy /R:1`
+- **Domain:** `update.ps1` ดึง bootstrap ใหม่จาก Central ก่อนรัน
+- **Admin:** ตาราง Release แสดงแค่ 3 ล่าสุด
+- **Tests/Docs:** `tests/pricing-and-bridge.test.mjs`; ไฟล์นี้; `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`
+- **Database Migration:** ไม่มี
+
+### 2026-12-08 — Admin Releases list shows only 3 newest (local, pending deploy)
+**หัวข้อ:** ตาราง “รายการ Release ที่เผยแพร่” ใน Admin แสดงแค่ 3 เวอร์ชันล่าสุด แทนทั้งประวัติ (~35 แถว)
+- **Admin:** `RELEASES_LIST_PREVIEW_LIMIT = 3` ใน `ReleasesTab.tsx`; เมนู Rollback/ต่อตู้ยังใช้รายการเต็มจาก API
+- **Tests:** `tests/pricing-and-bridge.test.mjs`
+- **Docs:** ไฟล์นี้
+- **Database Migration:** ไม่มี
 
 ### 2026-12-08 — `v1.2.37` Live on production + OTA published (`90b2bc8` / `50b824fc-…`)
 **หัวข้อ:** Deploy Central `v1.2.37` และเผยแพร่ Windows Booth OTA stable — DSLR Live View UX + Update/SSH one-liners
@@ -595,6 +645,7 @@
 - [x] **Lobfon Figma layout rebuild (pixel-closer)**: chrome stepper + `.lf-*-v2` screens ตาม mock 01–10 (`v1.2.34`)
 - [x] **Hide digiCamControl Live View Win32 window during capture**: OS hide after `LiveViewWnd_Show` without stopping `/liveview.jpg` (`v1.2.34`)
 - [x] **LobFon DSLR Live View UX field bugs**: burst cloak watcher + off-screen/TOOLWINDOW, full-bleed dark stage canvas, gate countdown on first frame + freeze/flash/preview (`v1.2.37`)
+- [x] **Headless `pb-camera-daemon` (Devices.dll) + digiCam `:5513` auto fallback**: zero WPF windows for Nikon/Canon; `S-SDKD5000` reference-only (`v1.2.38` local)
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ
 - [x] **OTA Unstick + Always-On SSH (`v1.2.35`)**: TEMP updater, ota-lock, no mid-OTA RemoteSSH restart, 30s command poll, 10m stale lock recovery — live + OTA published
 - [x] **Dashboard separate Update + SSH one-liners (`v1.2.36` local)**: `/update.ps1` + `/ssh.ps1` + Admin copy boxes

@@ -75,11 +75,25 @@ const filesToCopy = [
   'scripts/start-kiosk.ps1',
   'dist/kiosk',
   'src/bridge',
+  'native/camera-daemon',
   'docs/DEPLOYMENT_AND_OPERATIONS_TH.md',
 ];
 
 for (const item of filesToCopy) {
   copySafe(item);
+}
+
+// Optional prebuilt headless daemon (gitignored *.exe). Booth bootstrap can also csc-build from sources.
+const prebuiltDaemon = path.join(repoRoot, 'native/camera-daemon/bin/pb-camera-daemon.exe');
+if (fs.existsSync(prebuiltDaemon)) {
+  const destDaemon = path.join(bundleDir, 'native/camera-daemon/bin/pb-camera-daemon.exe');
+  fs.mkdirSync(path.dirname(destDaemon), { recursive: true });
+  fs.copyFileSync(prebuiltDaemon, destDaemon);
+  console.log('Included prebuilt pb-camera-daemon.exe');
+} else {
+  console.log(
+    'No prebuilt pb-camera-daemon.exe — booth will compile via native/camera-daemon/build.ps1 when needed',
+  );
 }
 
 // Offline OpenSSH ZIP (airgap) — require a real Win64 package, never README-only

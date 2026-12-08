@@ -28,6 +28,7 @@ COPY src/server ./src/server
 COPY scripts/install-from-domain.ps1 ./scripts/install-from-domain.ps1
 COPY scripts/update-from-domain.ps1 ./scripts/update-from-domain.ps1
 COPY scripts/ssh-from-domain.ps1 ./scripts/ssh-from-domain.ps1
+COPY scripts/windows-bootstrap.ps1 ./scripts/windows-bootstrap.ps1
 COPY --from=builder /build/dist/admin ./dist/admin
 
 RUN mkdir -p /app/data/media /app/data/releases /app/data/backups && chown -R node:node /app

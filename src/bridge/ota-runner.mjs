@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn as nodeSpawn } from 'node:child_process';
+import { execFileSync, spawn as nodeSpawn } from 'node:child_process';
 
 export const OTA_DEFERRED_EXIT_CODE = 2;
 
@@ -86,6 +86,101 @@ export function prepareOtaUpdaterScript({
   return { ok: true, sourcePath, tempPath };
 }
 
+function psSingleQuote(value) {
+  return `'${String(value ?? '').replace(/'/g, "''")}'`;
+}
+
+/**
+ * Download Central's current windows-bootstrap.ps1 so OTA uses the newest stop/SSH survival logic
+ * even when the booth's on-disk scripts are still an older version (chicken-egg).
+ */
+export function downloadFreshOtaBootstrapSync({
+  centralUrl,
+  boothId,
+  boothToken,
+  destPath,
+  psExe = 'powershell.exe',
+  execFileSyncImpl = execFileSync,
+  existsSync = fs.existsSync,
+  statSync = fs.statSync,
+  timeoutMs = 100_000,
+} = {}) {
+  const base = String(centralUrl || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const id = String(boothId || '').trim();
+  const token = String(boothToken || '').trim();
+  if (!base || !id || !token || token === 'provisioned-once-from-dashboard') {
+    return { ok: false, error: 'missing_central_creds' };
+  }
+  const url = `${base}/api/booths/${encodeURIComponent(id)}/releases/updater-script`;
+  const command = [
+    `$ErrorActionPreference = 'Stop'`,
+    `Invoke-WebRequest -Uri ${psSingleQuote(url)} -Headers @{ Authorization = ${psSingleQuote(`Bearer ${token}`)} } -OutFile ${psSingleQuote(destPath)} -UseBasicParsing -TimeoutSec 90`,
+  ].join('; ');
+  try {
+    execFileSyncImpl(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
+      timeout: timeoutMs,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+  } catch (err) {
+    return { ok: false, error: `download_failed: ${err.message}` };
+  }
+  try {
+    if (!existsSync(destPath)) return { ok: false, error: 'download_missing' };
+    const size = statSync(destPath).size || 0;
+    if (size < 50_000) return { ok: false, error: `download_too_small:${size}` };
+    return { ok: true, size };
+  } catch (err) {
+    return { ok: false, error: `download_stat_failed: ${err.message}` };
+  }
+}
+
+/**
+ * Build a short-lived PowerShell -Command that Start-Process-es the real updater, then exits.
+ * The updater becomes an independent process tree so Force-killing Booth Bridge cannot kill OTA mid-flight.
+ */
+export function buildOtaBreakawayLauncherCommand({
+  psExe,
+  scriptPath,
+  repoRoot,
+  envFilePath = '',
+  nodeExecPath = '',
+  logPath = '',
+} = {}) {
+  const lines = [
+    `$ErrorActionPreference = 'Stop'`,
+    `$env:PHOTOBOOTH_REPO_ROOT = ${psSingleQuote(repoRoot)}`,
+    `$env:PHOTOBOOTH_NON_INTERACTIVE = '1'`,
+  ];
+  if (envFilePath) lines.push(`$env:ENV_AGENT_PATH = ${psSingleQuote(envFilePath)}`);
+  if (nodeExecPath) lines.push(`$env:PHOTOBOOTH_NODE_EXE = ${psSingleQuote(nodeExecPath)}`);
+  const argList = [
+    '-NoProfile',
+    '-InputFormat',
+    'None',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    scriptPath,
+    '-Action',
+    'Update',
+    '-NonInteractive',
+  ]
+    .map((a) => psSingleQuote(a))
+    .join(',');
+  lines.push(
+    `$p = Start-Process -FilePath ${psSingleQuote(psExe)} -ArgumentList @(${argList}) -WorkingDirectory ${psSingleQuote(repoRoot)} -WindowStyle Hidden -PassThru` +
+      (logPath
+        ? ` -RedirectStandardOutput ${psSingleQuote(logPath)} -RedirectStandardError ${psSingleQuote(logPath)}`
+        : ''),
+  );
+  lines.push(`if (-not $p) { throw 'Start-Process OTA updater failed' }`);
+  lines.push(`Write-Output ('started:' + $p.Id)`);
+  return lines.join('; ');
+}
+
 /**
  * Manages spawning scripts/windows-bootstrap.ps1 -Action Update -NonInteractive
  * with persistent log capture (logs/ota-updater.log), crash/exit reporting, and
@@ -103,7 +198,7 @@ export function createWindowsOtaRunner({
   unlinkSync = fs.unlinkSync,
   tmpDir = process.env.TEMP || process.env.TMPDIR || os.tmpdir(),
   now = () => Date.now(),
-  inFlightTimeoutMs = 180_000,
+  inFlightTimeoutMs = 12 * 60 * 1000,
   backoffScheduleMs = DEFAULT_BACKOFF_SCHEDULE_MS,
   onFailure = () => {},
 } = {}) {
@@ -165,18 +260,6 @@ export function createWindowsOtaRunner({
       return { ok: false, error: 'ota_auto_apply_supported_on_windows_only' };
     }
 
-    const prepared = prepareOtaUpdaterScript({
-      repoRoot,
-      existsSync,
-      copyFileSync,
-      mkdirSync,
-      tmpDir,
-    });
-    if (!prepared.ok) {
-      return { ok: false, error: prepared.error || 'bootstrap_script_missing' };
-    }
-    const scriptPath = prepared.tempPath;
-
     if (targetReleaseId && targetReleaseId !== lastTargetReleaseId) {
       resetBackoff();
       lastTargetReleaseId = targetReleaseId;
@@ -199,63 +282,84 @@ export function createWindowsOtaRunner({
       };
     }
 
-    let logFd = null;
+    const psExe = resolveWindowsPowerShell({ env, existsSync });
+    let scriptPath = '';
+    let usedFreshDownload = false;
     try {
-      fs.mkdirSync(path.dirname(logPath), { recursive: true });
-      const header = `\n=== OTA Update Attempt ${new Date(currentTime).toISOString()} (target=${targetReleaseId || 'latest'}, manual=${manual}, script=${scriptPath}) ===\n`;
-      fs.appendFileSync(logPath, header, 'utf8');
-      logFd = fs.openSync(logPath, 'a');
+      mkdirSync(tmpDir, { recursive: true });
     } catch {
-      logFd = null;
+      // ignore
+    }
+    const freshPath = path.join(
+      tmpDir,
+      `pb-ota-update-fresh-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.ps1`,
+    );
+    const fresh = downloadFreshOtaBootstrapSync({
+      centralUrl: env.CENTRAL_API_URL || '',
+      boothId: env.BOOTH_ID || '',
+      boothToken: env.BOOTH_TOKEN || '',
+      destPath: freshPath,
+      psExe,
+      existsSync,
+    });
+    if (fresh.ok) {
+      scriptPath = freshPath;
+      usedFreshDownload = true;
+    } else {
+      const prepared = prepareOtaUpdaterScript({
+        repoRoot,
+        existsSync,
+        copyFileSync,
+        mkdirSync,
+        tmpDir,
+      });
+      if (!prepared.ok) {
+        return { ok: false, error: prepared.error || 'bootstrap_script_missing' };
+      }
+      scriptPath = prepared.tempPath;
     }
 
-    const psExe = resolveWindowsPowerShell({ env, existsSync });
-    const args = [
-      '-NoProfile',
-      '-InputFormat',
-      'None',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
+    try {
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      const header = `\n=== OTA Update Attempt ${new Date(currentTime).toISOString()} (target=${targetReleaseId || 'latest'}, manual=${manual}, script=${scriptPath}, fresh=${usedFreshDownload}) ===\n`;
+      fs.appendFileSync(logPath, header, 'utf8');
+    } catch {
+      // ignore log header failures
+    }
+
+    const launcherCommand = buildOtaBreakawayLauncherCommand({
+      psExe,
       scriptPath,
-      '-Action',
-      'Update',
-      '-NonInteractive',
-    ];
-    const childEnv = {
-      ...env,
-      ...(nodeExecPath ? { PHOTOBOOTH_NODE_EXE: nodeExecPath } : {}),
-      ...(envFilePath ? { ENV_AGENT_PATH: envFilePath } : {}),
-      PHOTOBOOTH_NON_INTERACTIVE: '1',
-      // TEMP -File copy must not resolve RepoRoot from $PSScriptRoot\..
-      PHOTOBOOTH_REPO_ROOT: repoRoot,
-    };
+      repoRoot,
+      envFilePath,
+      nodeExecPath,
+      // Avoid RedirectStandard* here: Start-Process redirect can contend with concurrent launches.
+      // Updater itself appends to logs/ota-updater.log via Write-OtaProgressLog.
+      logPath: '',
+    });
 
     inFlight = true;
     lastAttemptAt = new Date(currentTime).toISOString();
 
     let child;
     try {
-      // IMPORTANT (Windows PowerShell 5.1 invariant): NEVER set `detached: true` here.
-      // On Windows, `detached: true` passes DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP to libuv,
-      // which causes powershell.exe spawned from a hidden node.exe to exit immediately (~129ms, code 0,
-      // empty log) before executing Invoke-Update. Keeping `detached: false` + `windowsHide: true`
-      // lets PowerShell run cleanly and survive Invoke-StopAll killing node.exe.
-      child = spawnImpl(psExe, args, {
+      // Breakaway pattern: short-lived launcher Start-Process-es the real -File updater, then exits.
+      // Updater is NOT a child of Booth Bridge, so Invoke-StopAll Force-kill of node cannot kill OTA.
+      // (Direct `spawn(..., { detached: true })` of powershell -File is unsafe on Win PS 5.1.)
+      child = spawnImpl(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', launcherCommand], {
         cwd: repoRoot,
-        env: childEnv,
+        env: {
+          ...env,
+          ...(nodeExecPath ? { PHOTOBOOTH_NODE_EXE: nodeExecPath } : {}),
+          ...(envFilePath ? { ENV_AGENT_PATH: envFilePath } : {}),
+          PHOTOBOOTH_NON_INTERACTIVE: '1',
+          PHOTOBOOTH_REPO_ROOT: repoRoot,
+        },
         detached: false,
         windowsHide: true,
-        stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
+        stdio: 'ignore',
       });
     } catch (err) {
-      if (logFd !== null) {
-        try {
-          fs.closeSync(logFd);
-        } catch {
-          // ignore
-        }
-      }
       try {
         unlinkSync(scriptPath);
       } catch {
@@ -268,28 +372,29 @@ export function createWindowsOtaRunner({
       return { ok: false, error: lastError };
     }
 
-    // Close parent's fd immediately after child inherits it
-    if (logFd !== null) {
-      try {
-        fs.closeSync(logFd);
-      } catch {
-        // ignore
-      }
-    }
-
-    const cleanupTempScript = () => {
-      try {
-        unlinkSync(scriptPath);
-      } catch {
-        // ignore — file may still be locked briefly on Windows
-      }
+    // TEMP updater script must outlive this launcher — schedule delayed cleanup.
+    const cleanupTempScriptLater = () => {
+      setTimeout(
+        () => {
+          try {
+            unlinkSync(scriptPath);
+          } catch {
+            // ignore — updater may still hold the -File lock briefly
+          }
+        },
+        30 * 60 * 1000,
+      ).unref?.();
     };
 
     let settled = false;
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
-      cleanupTempScript();
+      try {
+        unlinkSync(scriptPath);
+      } catch {
+        // ignore
+      }
       recordFailure({
         targetReleaseId,
         errorMessage: `PowerShell spawn error: ${err.message}`,
@@ -299,66 +404,32 @@ export function createWindowsOtaRunner({
     child.on('exit', (code, signal) => {
       if (settled) return;
       settled = true;
-      cleanupTempScript();
-      // Note: On a successful OTA update, Invoke-StopAll kills this Node bridge process
-      // before the PowerShell updater finishes. If we are still alive when PowerShell exits,
-      // the updater exited without replacing this Bridge runtime.
-      if (code === OTA_DEFERRED_EXIT_CODE) {
-        // Exit code 2 = updater intentionally deferred (e.g. active guest photo session).
-        // Apply backoff cleanly without reporting a red 'failed' error to Central.
+      // Breakaway launcher should exit quickly after Start-Process. The real updater is independent.
+      if (code === 0) {
+        cleanupTempScriptLater();
+        // Keep inFlight until timeout so we do not double-spawn while updater runs.
         clearInFlightTimer();
-        inFlight = false;
-        consecutiveFailures += 1;
-        nextRetryAt = now() + computeBackoffMs(consecutiveFailures, backoffScheduleMs);
-        const logTail = readLogTail(logPath, 400);
-        lastError = `Updater deferred (code ${OTA_DEFERRED_EXIT_CODE})${logTail ? `: ${logTail.slice(-180)}` : ''}`;
-        try {
-          onFailure({
-            targetReleaseId,
-            exitCode: code,
-            signal,
-            error: lastError,
-            logTail,
-            consecutiveFailures,
-            nextRetryAt: new Date(nextRetryAt).toISOString(),
-            logPath,
-            nonFatal: true,
-            deferred: true,
-          });
-        } catch {
-          // ignore
+        inFlightTimer = setTimeout(() => {
+          inFlight = false;
+          inFlightTimer = null;
+        }, inFlightTimeoutMs);
+        if (typeof inFlightTimer.unref === 'function') {
+          inFlightTimer.unref();
         }
-      } else if (code !== 0) {
-        recordFailure({
-          targetReleaseId,
-          exitCode: code,
-          signal,
-        });
-      } else {
-        // Exited with code 0 without replacing Bridge (either already up-to-date ack or silent early return).
-        clearInFlightTimer();
-        inFlight = false;
-        consecutiveFailures += 1;
-        nextRetryAt = now() + computeBackoffMs(consecutiveFailures, backoffScheduleMs);
-        const logTail = readLogTail(logPath, 400);
-        lastError = `Updater exited (code 0) without restarting Bridge${logTail ? `: ${logTail.slice(-180)}` : ''}`;
-        try {
-          onFailure({
-            targetReleaseId,
-            exitCode: 0,
-            signal,
-            error: lastError,
-            logTail,
-            consecutiveFailures,
-            nextRetryAt: new Date(nextRetryAt).toISOString(),
-            logPath,
-            nonFatal: true,
-            deferred: false,
-          });
-        } catch {
-          // ignore
-        }
+        return;
       }
+      try {
+        unlinkSync(scriptPath);
+      } catch {
+        // ignore
+      }
+      recordFailure({
+        targetReleaseId,
+        exitCode: code,
+        signal,
+        errorMessage:
+          code === OTA_DEFERRED_EXIT_CODE ? undefined : `OTA breakaway launcher exited with code ${code}`,
+      });
     });
 
     if (typeof child.unref === 'function') {
@@ -374,7 +445,7 @@ export function createWindowsOtaRunner({
       inFlightTimer.unref();
     }
 
-    return { ok: true, started: true, logPath };
+    return { ok: true, started: true, logPath, breakaway: true, freshDownload: usedFreshDownload };
   }
 
   function getState() {

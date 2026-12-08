@@ -24,6 +24,9 @@ import type {
   EmergencyMaintenanceState,
 } from '../../../shared/types';
 
+/** Published-release table shows only the newest N rows (API still returns full history for rollback selects). */
+export const RELEASES_LIST_PREVIEW_LIMIT = 3;
+
 interface ReleaseRecord {
   id: string;
   platform: string;
@@ -533,7 +536,10 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
     `irm ${window.location.origin}/install.ps1 | iex`;
   const updateCmd = `irm ${window.location.origin}/update.ps1 | iex`;
   const sshCmd = `irm ${window.location.origin}/ssh.ps1 | iex`;
-  const releasesById = new Map((data?.releases || []).map((r) => [r.id, r]));
+  const allReleases = data?.releases || [];
+  const releasesById = new Map(allReleases.map((r) => [r.id, r]));
+  const previewReleases = allReleases.slice(0, RELEASES_LIST_PREVIEW_LIMIT);
+  const hiddenReleaseCount = Math.max(0, allReleases.length - previewReleases.length);
 
   return (
     <div className="stack">
@@ -901,7 +907,16 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
         )}
 
         <div className="card">
-          <h2>รายการ Release ที่เผยแพร่ ({data?.releases.length || 0})</h2>
+          <h2>
+            รายการ Release ล่าสุด ({previewReleases.length}
+            {allReleases.length > previewReleases.length ? ` จาก ${allReleases.length}` : ''})
+          </h2>
+          {hiddenReleaseCount > 0 && (
+            <p className="muted" style={{ margin: '0 0 10px' }}>
+              แสดงเฉพาะ {RELEASES_LIST_PREVIEW_LIMIT} เวอร์ชันใหม่สุด — เวอร์ชันเก่าอีก {hiddenReleaseCount}{' '}
+              รายการใช้เลือกจากเมนู Rollback ด้านบน / ต่อตู้ได้ตามปกติ
+            </p>
+          )}
           <div className="table-wrap">
             <table>
               <thead>
@@ -915,7 +930,7 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                 </tr>
               </thead>
               <tbody>
-                {(data?.releases || []).map((r) => (
+                {previewReleases.map((r) => (
                   <tr key={r.id}>
                     <td>
                       <strong>v{r.version}</strong>
@@ -958,7 +973,7 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                     )}
                   </tr>
                 ))}
-                {data && data.releases.length === 0 && (
+                {data && allReleases.length === 0 && (
                   <tr>
                     <td colSpan={isSuperAdmin ? 6 : 5} className="muted">
                       ยังไม่มี Release บนเซิร์ฟเวอร์ — อัปโหลดจากฟอร์มซ้ายมือ หรือรัน <code>npm run release:publish</code>

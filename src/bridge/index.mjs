@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { assertSafeCentralUrl, createCentralClient } from './central-client.mjs';
-import { createDslrAdapter } from './camera-dslr.mjs';
+import { createPreferredDslrAdapter } from './camera-dslr.mjs';
 import { attachLiveViewWebSocket } from './liveview-ws.mjs';
 import { createPrinter } from './printer.mjs';
 import { createAssetCache } from './asset-cache.mjs';
@@ -120,7 +120,9 @@ function reloadRuntimeAdapters(envObj) {
     dslrAdapter.destroy();
   }
   try {
-    dslrAdapter = createDslrAdapter({
+    dslrAdapter = createPreferredDslrAdapter({
+      dslrProvider: envObj.DSLR_PROVIDER || 'auto',
+      dslrHeadlessUrl: envObj.DSLR_HEADLESS_URL || 'http://127.0.0.1:5514',
       dslrApiUrl: envObj.DSLR_API_URL || 'http://127.0.0.1:5513',
       dslrCaptureDir: envObj.DSLR_CAPTURE_DIR || '',
       dslrCaptureCmd: envObj.DSLR_CAPTURE_CMD || '',
@@ -128,7 +130,10 @@ function reloadRuntimeAdapters(envObj) {
     });
   } catch (err) {
     console.error('DSLR adapter config warning:', err.message);
-    dslrAdapter = createDslrAdapter({ dslrApiUrl: 'http://127.0.0.1:5513' });
+    dslrAdapter = createPreferredDslrAdapter({
+      dslrProvider: 'digicamcontrol',
+      dslrApiUrl: 'http://127.0.0.1:5513',
+    });
   }
   hardwareDiag = createHardwareDiagnostics({ dslrAdapter, printer });
 
@@ -1086,9 +1091,12 @@ app.get('/api/readiness', async (req, res) => {
   else if (otaProgress.active) reason = otaProgress.message || 'กำลังอัปเดตระบบตู้ถ่ายรูป กรุณารอสักครู่';
   else if (maintenancePaused) reason = centralMaintenance.message || 'ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่';
   else if (cameraMode === 'dslr' && !dslrStatus.ready) {
+    const provider = dslrStatus.dslrProvider || 'digicamcontrol';
     reason = dslrStatus.webserverReachable
-      ? 'เปิด digiCamControl แล้ว แต่ยังตรวจไม่พบกล้อง DSLR ต่อสาย USB'
-      : 'กล้อง DSLR ไม่พร้อมใช้งาน (ไม่พบ digiCamControl Webserver พอร์ต 5513)';
+      ? 'เปิดไดรเวอร์กล้องแล้ว แต่ยังตรวจไม่พบกล้อง DSLR ต่อสาย USB'
+      : provider === 'headless'
+        ? 'กล้อง DSLR ไม่พร้อมใช้งาน (ไม่พบ pb-camera-daemon พอร์ต 5514 และ digiCamControl พอร์ต 5513)'
+        : 'กล้อง DSLR ไม่พร้อมใช้งาน (ไม่พบ digiCamControl Webserver พอร์ต 5513)';
   }
 
   const kioskIdle = computeKioskIdle(now);
@@ -1130,6 +1138,7 @@ app.get('/api/readiness', async (req, res) => {
     centralReachable,
     dslrReachable: dslrStatus.ready,
     dslrWebserverReachable: Boolean(dslrStatus.webserverReachable),
+    dslrProvider: dslrStatus.dslrProvider || dslrAdapter.getProvider?.() || null,
     dslrCameras: Array.isArray(dslrStatus.cameras) ? dslrStatus.cameras : [],
     dslrLiveView: dslrAdapter.getLiveViewStats(),
     printerConfigured,

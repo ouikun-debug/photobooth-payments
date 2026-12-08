@@ -5,9 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { exec, execFile, spawn as nodeSpawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createHeadlessDslrAdapter, probeHeadlessDaemon } from './camera-dslr-headless.mjs';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
+
+export { createHeadlessDslrAdapter, probeHeadlessDaemon };
 
 /**
  * digiCamControl `LiveViewWnd_Show` opens a native "Live view - …" Win32 window on top of
@@ -942,6 +945,7 @@ export function createDslrAdapter({
         cameraConnected: true,
         cameras: [],
         mode: 'cli',
+        dslrProvider: 'digicamcontrol',
         liveView: getLiveViewStats(),
       };
     }
@@ -952,6 +956,7 @@ export function createDslrAdapter({
         cameraConnected: false,
         cameras: [],
         mode: 'none',
+        dslrProvider: 'digicamcontrol',
         liveView: getLiveViewStats(),
       };
     }
@@ -964,6 +969,7 @@ export function createDslrAdapter({
           cameraConnected: false,
           cameras: [],
           mode: 'digicamcontrol',
+          dslrProvider: 'digicamcontrol',
           liveView: getLiveViewStats(),
         };
       }
@@ -975,6 +981,7 @@ export function createDslrAdapter({
         cameraConnected,
         cameras: camProbe.cameras,
         mode: 'digicamcontrol',
+        dslrProvider: 'digicamcontrol',
         liveView: getLiveViewStats(),
       };
     } catch {
@@ -984,6 +991,7 @@ export function createDslrAdapter({
         cameraConnected: false,
         cameras: [],
         mode: 'digicamcontrol',
+        dslrProvider: 'digicamcontrol',
         liveView: getLiveViewStats(),
       };
     }
@@ -1172,5 +1180,212 @@ export function createDslrAdapter({
     subscribeLiveView,
     getLiveViewStats,
     destroy,
+    getProvider: () => 'digicamcontrol',
+  };
+}
+
+export function normalizeDslrProvider(raw) {
+  const v = String(raw || '')
+    .trim()
+    .toLowerCase();
+  if (v === 'headless' || v === 'pb-camera-daemon' || v === 'daemon') return 'headless';
+  if (v === 'digicamcontrol' || v === 'digicam' || v === 'dcc') return 'digicamcontrol';
+  return 'auto';
+}
+
+/**
+ * Prefer pb-camera-daemon (:5514) when DSLR_PROVIDER=auto|headless; fall back to digiCamControl (:5513).
+ * Auto mode re-probes (not sticky): headless death → digicam; digicam + daemon up later → headless.
+ */
+export function createPreferredDslrAdapter({
+  dslrProvider = process.env.DSLR_PROVIDER || 'auto',
+  dslrHeadlessUrl = process.env.DSLR_HEADLESS_URL || 'http://127.0.0.1:5514',
+  dslrApiUrl = process.env.DSLR_API_URL || 'http://127.0.0.1:5513',
+  fetchImpl,
+  /** Cache TTL while on digicam before re-checking whether headless came online (ms). */
+  providerProbeCacheMsDigicam = 5_000,
+  /** Cache TTL while on headless before re-checking health (ms). Dead daemon fails over immediately. */
+  providerProbeCacheMsHeadless = 2_500,
+  ...rest
+} = {}) {
+  const preference = normalizeDslrProvider(dslrProvider);
+  const digicam = createDslrAdapter({ dslrApiUrl, ...rest });
+  let headless = null;
+  try {
+    headless = createHeadlessDslrAdapter({
+      dslrHeadlessUrl,
+      dslrCaptureMode: rest.dslrCaptureMode,
+      minFrameIntervalMs: rest.minFrameIntervalMs,
+      idleHideMs: rest.idleHideMs,
+    });
+  } catch (err) {
+    if (preference === 'headless') throw err;
+    headless = null;
+  }
+
+  let selected =
+    preference === 'digicamcontrol' ? 'digicamcontrol' : preference === 'headless' ? 'headless' : null;
+  let selectedAt = 0;
+  let resolvePromise = null;
+  const liveSubscribers = new Set();
+  let liveFanoutUnsub = null;
+
+  function active() {
+    if (selected === 'headless' && headless) return headless;
+    return digicam;
+  }
+
+  function remountLiveViewFanout() {
+    if (typeof liveFanoutUnsub === 'function') {
+      try {
+        liveFanoutUnsub();
+      } catch {
+        // ignore
+      }
+      liveFanoutUnsub = null;
+    }
+    if (liveSubscribers.size === 0) return;
+    liveFanoutUnsub = active().subscribeLiveView((buf) => {
+      for (const listener of liveSubscribers) {
+        try {
+          listener(buf);
+        } catch {
+          // ignore subscriber errors
+        }
+      }
+    });
+  }
+
+  async function applySelection(next) {
+    const prev = selected;
+    selected = next;
+    selectedAt = Date.now();
+    if (prev && prev !== next && liveSubscribers.size > 0) {
+      remountLiveViewFanout();
+    }
+  }
+
+  async function resolveProvider({ force = false } = {}) {
+    if (preference === 'digicamcontrol') {
+      await applySelection('digicamcontrol');
+      return selected;
+    }
+    if (preference === 'headless') {
+      await applySelection('headless');
+      return selected;
+    }
+
+    if (resolvePromise) return resolvePromise;
+    resolvePromise = (async () => {
+      const now = Date.now();
+      const cacheMs =
+        selected === 'headless'
+          ? Math.max(0, providerProbeCacheMsHeadless)
+          : Math.max(0, providerProbeCacheMsDigicam);
+
+      if (!force && selected && now - selectedAt < cacheMs) {
+        if (selected === 'headless' && headless) {
+          const quick = await probeHeadlessDaemon(dslrHeadlessUrl, { timeoutMs: 400, fetchImpl });
+          if (quick.ok) {
+            selectedAt = Date.now();
+            return selected;
+          }
+          // Headless died inside cache window — fall through to digicam immediately.
+        } else {
+          return selected;
+        }
+      }
+
+      if (!headless) {
+        await applySelection('digicamcontrol');
+        return selected;
+      }
+      const probe = await probeHeadlessDaemon(dslrHeadlessUrl, { timeoutMs: 800, fetchImpl });
+      await applySelection(probe.ok ? 'headless' : 'digicamcontrol');
+      return selected;
+    })();
+    try {
+      return await resolvePromise;
+    } finally {
+      resolvePromise = null;
+    }
+  }
+
+  return {
+    async checkReady() {
+      await resolveProvider();
+      const status = await active().checkReady();
+      return {
+        ...status,
+        dslrProvider: selected || status.dslrProvider || 'digicamcontrol',
+        dslrProviderPreference: preference,
+      };
+    },
+    async capturePhoto() {
+      await resolveProvider({ force: true });
+      return active().capturePhoto();
+    },
+    async startLiveView() {
+      await resolveProvider();
+      return active().startLiveView();
+    },
+    async stopLiveView(opts) {
+      await resolveProvider();
+      return active().stopLiveView(opts);
+    },
+    async fetchLiveViewFrame() {
+      await resolveProvider();
+      return active().fetchLiveViewFrame();
+    },
+    subscribeLiveView(listener) {
+      if (typeof listener !== 'function') {
+        throw new Error('subscribeLiveView requires a callback function');
+      }
+      liveSubscribers.add(listener);
+      void (async () => {
+        await resolveProvider();
+        remountLiveViewFanout();
+      })();
+      return () => {
+        liveSubscribers.delete(listener);
+        if (liveSubscribers.size === 0) {
+          if (typeof liveFanoutUnsub === 'function') {
+            try {
+              liveFanoutUnsub();
+            } catch {
+              // ignore
+            }
+            liveFanoutUnsub = null;
+          }
+        }
+      };
+    },
+    getLiveViewStats() {
+      const stats = active().getLiveViewStats();
+      return { ...stats, provider: selected || stats.provider || 'pending' };
+    },
+    destroy() {
+      liveSubscribers.clear();
+      if (typeof liveFanoutUnsub === 'function') {
+        try {
+          liveFanoutUnsub();
+        } catch {
+          // ignore
+        }
+        liveFanoutUnsub = null;
+      }
+      try {
+        headless?.destroy?.();
+      } catch {
+        // ignore
+      }
+      try {
+        digicam.destroy?.();
+      } catch {
+        // ignore
+      }
+    },
+    getProvider: () => selected || 'pending',
+    resolveProvider,
   };
 }
