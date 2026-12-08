@@ -126,6 +126,16 @@ function Find-CloudflaredExe {
   foreach ($p in $candidates) {
     if ($p -and (Test-Path $p)) { return $p }
   }
+  # When running as NT AUTHORITY\SYSTEM, winget-installed cloudflared may live under a user profile
+  try {
+    $userProfiles = Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue
+    foreach ($u in $userProfiles) {
+      foreach ($rel in @("AppData\Local\Microsoft\WinGet\Links\cloudflared.exe", ".cloudflared\cloudflared.exe")) {
+        $p = Join-Path $u.FullName $rel
+        if (Test-Path $p) { return $p }
+      }
+    }
+  } catch {}
   $cmd = Get-Command cloudflared -ErrorAction SilentlyContinue
   if ($cmd -and $cmd.Source) { return $cmd.Source }
   return $null
@@ -258,11 +268,12 @@ function Send-RemoteAccessReport {
   } | ConvertTo-Json -Compress
 
   try {
+    # IMPORTANT: In Windows PowerShell 5.1, Content-Type MUST be passed via -ContentType (NOT inside -Headers!)
     $headers = @{
-      Authorization  = "Bearer $boothToken"
-      "Content-Type" = "application/json"
+      Authorization = "Bearer $boothToken"
     }
-    Invoke-RestMethod -Method Post -Uri $endpoint -Headers $headers -Body $body -TimeoutSec 10 | Out-Null
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+    Invoke-RestMethod -Method Post -Uri $endpoint -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 10 | Out-Null
   } catch {
     Write-WatchdogLog "WARN" "Central remote-access report failed: $($_.Exception.Message)"
   }
@@ -309,9 +320,9 @@ while ($true) {
     $psi.Arguments = "tunnel --no-autoupdate run --token $sshToken"
     Write-WatchdogLog "INFO" "Launching Mode A (Named SSH Tunnel) host=$(if ($namedHost) { $namedHost } else { 'from-token' })"
   } else {
-    # Mode B: Zero-config Quick Tunnel — strictly ssh://localhost:22 ONLY
-    $psi.Arguments = "tunnel --no-autoupdate --url ssh://localhost:22"
-    Write-WatchdogLog "INFO" "Launching Mode B (Quick SSH Tunnel -> ssh://localhost:22)"
+    # Mode B: Zero-config Quick Tunnel — strictly ssh://127.0.0.1:22 ONLY (IPv4 avoids ::1 mismatch on Windows)
+    $psi.Arguments = "tunnel --no-autoupdate --url ssh://127.0.0.1:22"
+    Write-WatchdogLog "INFO" "Launching Mode B (Quick SSH Tunnel -> ssh://127.0.0.1:22)"
   }
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true

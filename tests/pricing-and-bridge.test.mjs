@@ -1370,12 +1370,26 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   assert.match(bootstrapSrc, /function Find-CloudflaredExe[\s\S]*?bin\\cloudflared\.exe/);
   assert.match(bootstrapSrc, /function Ensure-CloudflaredInstalled[\s\S]*?cloudflared-windows-amd64\.exe/);
   assert.match(bootstrapSrc, /function Invoke-InstallRemoteSsh[\s\S]*?Ensure-CloudflaredInstalled/);
-  assert.match(bootstrapSrc, /Add-WindowsCapability -Online -Name "OpenSSH\.Server~~~~0\.0\.1\.0"/);
+  assert.match(bootstrapSrc, /Get-WindowsCapability -Online -Name "OpenSSH\.Server\*"/);
+  assert.match(bootstrapSrc, /Add-WindowsCapability -Online -Name \$capName/);
   assert.match(bootstrapSrc, /\$excludeNames = @\("\.env\.agent", "data", "logs", "bin"\)/);
   assert.match(bootstrapSrc, /function Test-KioskBrowserRunning[\s\S]*?kiosk-browser-profile/);
   assert.match(bootstrapSrc, /--new-window/);
   assert.match(bootstrapSrc, /Test-KioskBrowserRunning -PrimaryProc \$browserProc/);
 
-  // 4. remote-ssh-tunnel.ps1 must also discover portable <RepoRoot>\bin\cloudflared.exe
+  // 4. remote-ssh-tunnel.ps1 must discover portable <RepoRoot>\bin\cloudflared.exe, scan C:\Users for winget installs,
+  // use IPv4 ssh://127.0.0.1:22, and NEVER pass Content-Type inside -Headers (throws ArgumentException in PS 5.1!)
   assert.match(remoteSshSrc, /Join-Path \$RepoRoot "bin\\cloudflared\.exe"/);
+  assert.match(remoteSshSrc, /ssh:\/\/127\.0\.0\.1:22/);
+  assert.match(remoteSshSrc, /-ContentType "application\/json; charset=utf-8"/);
+  assert.ok(
+    !/"Content-Type"\s*=/.test(remoteSshSrc),
+    'remote-ssh-tunnel.ps1 must NEVER put Content-Type inside -Headers (restricted header in Windows PS 5.1)',
+  );
+  assert.ok(
+    !/"Content-Type"\s*=/.test(bootstrapSrc),
+    'windows-bootstrap.ps1 must NEVER put Content-Type inside -Headers (restricted header in Windows PS 5.1)',
+  );
+  assert.match(bootstrapSrc, /function Copy-CloudflaredToLocalBin/);
+  assert.match(bootstrapSrc, /Start-Process -FilePath \$psExe[\s\S]*?watchdogScript/);
 });

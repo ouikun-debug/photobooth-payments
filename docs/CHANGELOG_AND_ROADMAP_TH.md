@@ -16,16 +16,30 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.15` (รอ Deploy & Publish OTA)** | แก้จบ 4 ปัญหาการติดตั้ง Windows 1 บรรทัด (`irm .../install.ps1?code=... \| iex`): บันทึก `.env.agent` ทันทีหลัง provision (ไม่ขอโค้ดซ้ำ/ไม่แก้ไฟล์เอง), ติดตั้ง `cloudflared` (พร้อม fallback `<RepoRoot>\bin\cloudflared.exe` แบบไม่ต้องใช้ Admin/winget) + `OpenSSH.Server` (`sshd`) + Auto-Start อัตโนมัติ, และแก้ Kiosk Launcher `Test-KioskBrowserRunning` ไม่ให้ฆ่า Booth Bridge หลัง Chrome/Edge handoff multi-process |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.15` Live / `v1.2.16` พร้อม Deploy & Publish** | แก้ขาดบัค 24/7 Remote SSH ไม่เปิดบน Windows PS 5.1 (`Content-Type` ใน `-Headers`, `SYSTEM` หา `cloudflared` ใน `C:\Users` ไม่เจอ, `ssh://127.0.0.1:22`, สตาร์ต Watchdog ตรงทันทีหลังติดตั้ง + `winget` fallback สำหรับ OpenSSH) และเพิ่มข้อความแจ้งผลการกด "โอนแล้ว? ตรวจสอบทันที" บน Kiosk |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
 | **Automated Test Suite** | 🟢 **51 / 51 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (51 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.14` Live / `v1.2.15` พร้อม Publish (`stable`)** | โค้ดพร้อมในเครื่องและผ่านการทดสอบ 100% รอการยืนยันจากผู้ใช้ก่อน Commit / Push / Deploy VPS / Publish OTA `v1.2.15` |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.15` Live / `v1.2.16` พร้อม Publish (`stable`)** | โค้ดพร้อมในเครื่องและผ่านการทดสอบ 100% รอการยืนยันจากผู้ใช้ก่อน Commit / Push / Deploy VPS / Publish OTA `v1.2.16` |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.16` แก้ขาด 24/7 Remote SSH ไม่เปิดบน Windows PowerShell 5.1 + เพิ่มข้อความแจ้งผลปุ่มตรวจยอด PromptPay บน Kiosk
+**หัวข้อ:** แก้ต้นตอที่ทำให้ `PhotoBooth-RemoteSSH` ไม่เปิด/ไม่ส่งลิงก์ SSH 24/7 ขึ้น Dashboard บนเครื่องจริง (`COLUMBOO`) และเพิ่มข้อความแจ้งสถานะเมื่อกด "โอนแล้ว? ตรวจสอบทันที"
+- **`scripts/remote-ssh-tunnel.ps1`**:
+  - แก้บัคสำคัญบน Windows PowerShell 5.1: ย้าย `"Content-Type"` ออกจาก `-Headers` ไปใช้พารามิเตอร์ `-ContentType "application/json; charset=utf-8"` + UTF-8 bytes (เดิม PS 5.1 โยน `ArgumentException: The 'Content-Type' header must be modified using the appropriate property` ทุกครั้งจน `POST /api/booths/:id/remote-access` ไม่เคยส่งออกได้)
+  - อัปเดต `Find-CloudflaredExe` ให้สแกนหาใน `C:\Users\*\AppData\Local\Microsoft\WinGet\Links\cloudflared.exe` ด้วยเมื่อรันภายใต้ `NT AUTHORITY\SYSTEM`
+  - เปลี่ยนเป้าหมาย Quick Tunnel จาก `ssh://localhost:22` เป็น `ssh://127.0.0.1:22` ป้องกันปัญหา IPv6 `::1` บน Windows
+- **`scripts/windows-bootstrap.ps1`**:
+  - เพิ่ม `Copy-CloudflaredToLocalBin`: เมื่อพบ `cloudflared.exe` อยู่ในโฟลเดอร์ `C:\Users\...` ให้คัดลอกสำเนาไว้ที่ `<RepoRoot>\bin\cloudflared.exe` เพื่อให้ `NT AUTHORITY\SYSTEM` รันได้ 100%
+  - ปรับ `Invoke-InstallRemoteSsh`: ค้นหา `OpenSSH.Server*` แบบไดนามิกพร้อม fallback ไป `winget install Microsoft.OpenSSH.Beta`, ไม่ใส่ `-RestartCount` ในโหมด non-Admin (ป้องกัน `Register-ScheduledTask` error), ตรวจและสตาร์ต `remote-ssh-tunnel.ps1` โดยตรงทันทีหาก Scheduled Task ยังไม่ spawn และรอพิมพ์ URL `SSH 24/7` ออกหน้าจอให้เห็นทันที
+- **`web/kiosk/src/App.tsx`**:
+  - ปุ่ม **โอนแล้ว? ตรวจสอบทันที** แสดงข้อความแจ้งผลทันทีเมื่อตรวจกับ Stripe แล้วยังไม่พบยอดโอนเข้า (ไม่เงียบหาย)
+- **Automated Tests (`tests/pricing-and-bridge.test.mjs`)**:
+  - เพิ่มการตรวจห้ามใช้ `"Content-Type"` ใน `-Headers` บนทุกสคริปต์ PowerShell, ตรวจ `ssh://127.0.0.1:22`, `Copy-CloudflaredToLocalBin`, และ direct watchdog fallback (รวม **51 / 51 ผ่านทั้งหมด**)
 
 ### 2026-12-08 — `v1.2.15` แก้จบการติดตั้ง Windows 1 บรรทัด (`.env.agent` อัตโนมัติ + ลง `cloudflared`/`sshd` ครบ + แก้ Kiosk ขึ้น `ไม่สามารถติดต่อ Booth Bridge`)
 **หัวข้อ:** แก้ครบทั้ง 4 ปัญหาที่พบจริงหลังทดสอบติดตั้งเครื่องใหม่ผ่าน `irm "https://photobooth.betweensunandmoon.coffee/install.ps1?code=..." | iex`

@@ -92,6 +92,7 @@ export default function App() {
   const [fallbackQrDataUrl, setFallbackQrDataUrl] = useState<string>('');
   const [payBusy, setPayBusy] = useState(false);
   const [payChecking, setPayChecking] = useState(false);
+  const [payCheckNote, setPayCheckNote] = useState<string | null>(null);
   const [payError, setPayError] = useState<string | null>(null);
   const [qrSecondsLeft, setQrSecondsLeft] = useState<number>(0);
 
@@ -283,6 +284,7 @@ export default function App() {
     setVoucherInput('');
     setTicketInput('');
     setPayError(null);
+    setPayCheckNote(null);
     setPayTab('promptpay');
     setExtraPrints(0);
     setPhotos([]);
@@ -378,6 +380,7 @@ export default function App() {
       if (!selectedFrame) return;
       setPayBusy(true);
       setPayError(null);
+      setPayCheckNote(null);
       try {
         if (activeOrder && activeOrder.paymentStatus === 'pending') {
           stopPolling();
@@ -1515,10 +1518,16 @@ export default function App() {
                             onClick={async () => {
                               if (!activeOrder) return;
                               setPayChecking(true);
+                              setPayCheckNote(null);
                               try {
-                                await checkOrderStatusOnce(activeOrder.orderId, true);
+                                const outcome = await checkOrderStatusOnce(activeOrder.orderId, true);
+                                if (outcome === 'pending') {
+                                  setPayCheckNote(
+                                    'ตรวจสอบกับ Stripe แล้ว — ยังไม่พบยอดโอนเข้า (หากเพิ่งโอน กรุณารอ 5–10 วินาทีแล้วกดอีกครั้ง)',
+                                  );
+                                }
                               } catch {
-                                // ignore transient error
+                                setPayCheckNote('ไม่สามารถเชื่อมต่อตรวจสอบยอดได้ชั่วคราว กรุณาลองใหม่');
                               } finally {
                                 setPayChecking(false);
                               }
@@ -1526,6 +1535,11 @@ export default function App() {
                           >
                             <RefreshCw size={15} /> {payChecking ? 'กำลังตรวจสอบ...' : 'โอนแล้ว? ตรวจสอบทันที'}
                           </button>
+                          {payCheckNote && (
+                            <div style={{ fontSize: 12.5, color: '#b45309', marginTop: 8, fontWeight: 600 }}>
+                              {payCheckNote}
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div style={{ display: 'grid', gap: 10, justifyItems: 'center' }}>
