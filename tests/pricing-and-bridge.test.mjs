@@ -849,6 +849,19 @@ test('GET /install.ps1 serves pure ASCII without UTF-8 BOM for Windows PowerShel
 });
 
 test('GET /update.ps1 and /ssh.ps1 are independent one-liners (pure ASCII, no provision, no cross-action)', async () => {
+  const dockerfile = fs.readFileSync(path.join(process.cwd(), 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /COPY scripts\/install-from-domain\.ps1/);
+  assert.match(
+    dockerfile,
+    /COPY scripts\/update-from-domain\.ps1/,
+    'Docker image must ship update-from-domain.ps1 for GET /update.ps1',
+  );
+  assert.match(
+    dockerfile,
+    /COPY scripts\/ssh-from-domain\.ps1/,
+    'Docker image must ship ssh-from-domain.ps1 for GET /ssh.ps1',
+  );
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-update-ssh-ps1-'));
   const db = openDatabase(':memory:');
   const mediaStore = createMediaStore(tmpDir);
