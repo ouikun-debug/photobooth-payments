@@ -8,10 +8,11 @@
   version verification against the Central Server, stale port cleanup, and crash recovery.
 #>
 param(
-  [ValidateSet("Start", "Update", "Doctor", "InstallAutoStart", "InstallRemoteSsh", "SetupCustomerCF", "Stop")]
+  [ValidateSet("Start", "Update", "Doctor", "InstallAutoStart", "InstallRemoteSsh", "ProvisionAll", "SetupCustomerCF", "Stop")]
   [string]$Action = "Start",
   [switch]$NonInteractive,
-  [switch]$AutoInstall
+  [switch]$AutoInstall,
+  [string]$HandoffFile = ""
 )
 
 if ($env:PHOTOBOOTH_NON_INTERACTIVE -eq "1") {
@@ -19,6 +20,19 @@ if ($env:PHOTOBOOTH_NON_INTERACTIVE -eq "1") {
 }
 if ($env:PB_AUTO_INSTALL -eq "1") {
   $AutoInstall = $true
+}
+
+# Read and immediately delete any one-time UAC env handoff file passed from install-from-domain.ps1
+if ($HandoffFile -and (Test-Path $HandoffFile)) {
+  try {
+    $ho = Get-Content -Path $HandoffFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($ho.PB_BOOTH_ID)    { $env:PB_BOOTH_ID    = [string]$ho.PB_BOOTH_ID }
+    if ($ho.PB_BOOTH_TOKEN) { $env:PB_BOOTH_TOKEN = [string]$ho.PB_BOOTH_TOKEN }
+    if ($ho.PB_INSTALL_DIR) { $env:PB_INSTALL_DIR = [string]$ho.PB_INSTALL_DIR }
+    if ($ho.PB_CENTRAL_URL) { $env:PB_CENTRAL_URL = [string]$ho.PB_CENTRAL_URL }
+  } catch {} finally {
+    Remove-Item -Path $HandoffFile -Force -ErrorAction SilentlyContinue
+  }
 }
 
 $ErrorActionPreference = "Stop"
@@ -1351,7 +1365,10 @@ function Invoke-InstallRemoteSsh {
 }
 
 function Invoke-InstallAutoStart {
-  param([switch]$ForceEnable)
+  param(
+    [switch]$ForceEnable,
+    [switch]$SkipRemoteSsh
+  )
   Write-Section "ตั้งค่าเปิดอัตโนมัติเมื่อเปิดเครื่อง Windows (Auto-Start)"
   if ($AutoInstall) {
     Ensure-Node22 | Out-Null
@@ -1376,7 +1393,9 @@ function Invoke-InstallAutoStart {
     } else {
       Write-Ok "คงค่า Auto-Start ไว้ตามเดิม"
     }
-    try { Invoke-InstallRemoteSsh } catch { Write-Warn "ข้ามการติดตั้ง Remote SSH Task: $($_.Exception.Message)" }
+    if (-not $SkipRemoteSsh) {
+      try { Invoke-InstallRemoteSsh } catch { Write-Warn "ข้ามการติดตั้ง Remote SSH Task: $($_.Exception.Message)" }
+    }
     return
   }
 
@@ -1393,173 +1412,335 @@ function Invoke-InstallAutoStart {
   }
   Write-Ok "สร้าง Auto-Start เรียบร้อยแล้วที่: $shortcutPath"
 
-  # Automatically install cloudflared + sshd + register 24/7 independent Remote SSH Tunnel Watchdog
-  try {
-    Invoke-InstallRemoteSsh
-  } catch {
-    Write-Warn "ติดตั้ง Kiosk Auto-Start สำเร็จแล้ว แต่ติดตั้ง Remote SSH Task ไม่สำเร็จ: $($_.Exception.Message)"
+  if (-not $SkipRemoteSsh) {
+    # Automatically install cloudflared + sshd + register 24/7 independent Remote SSH Tunnel Watchdog
+    try {
+      Invoke-InstallRemoteSsh
+    } catch {
+      Write-Warn "ติดตั้ง Kiosk Auto-Start สำเร็จแล้ว แต่ติดตั้ง Remote SSH Task ไม่สำเร็จ: $($_.Exception.Message)"
+    }
   }
 }
 
 function Invoke-Doctor {
-  Write-Section "Photo Booth Windows Doctor — ตรวจสอบความพร้อมเครื่องตู้"
+  param([string]$Source = "doctor")
+  Write-Section "Photo Booth Windows Doctor — ตรวจสอบความพร้อมเครื่องตู้ครบระบบ"
   $win = Get-WindowsInfo
-  Write-Info "OS: $($win.Caption) [$($win.Arch)] | PowerShell $($win.PSVersion)"
+  Write-Info "OS: $($win.Caption) [$($win.Arch)] | PowerShell $($win.PSVersion) | Admin: $(Test-IsAdministrator)"
   Write-Info "Folder: $RepoRoot"
 
-  # 1. Node.js
+  $checks = New-Object System.Collections.Generic.List[object]
+  $addCheck = {
+    param([string]$Id, [string]$Category, [string]$Status, [string]$Title, [string]$Detail = "", [string]$FixHint = "")
+    $checks.Add([ordered]@{
+      id       = $Id
+      category = $Category
+      status   = $Status
+      title    = $Title
+      detail   = $Detail
+      fixHint  = $FixHint
+    })
+    $label = if ($Detail) { "$Title ($Detail)" } else { $Title }
+    if ($Status -eq "pass") {
+      Write-BootstrapLine "  [PASS] $label" -Color Green
+    } elseif ($Status -eq "warn") {
+      Write-BootstrapLine "  [WARN] $label" -Color Yellow
+    } else {
+      Write-BootstrapLine "  [FAIL] $label" -Color Red -IsError
+    }
+  }
+
+  # 1. Core Runtime: Node.js 22 & Browser & Local Files
   $nodeSt = Get-NodeStatus
   if ($nodeSt.Found -and $nodeSt.Compatible) {
-    Write-Ok "Node.js: $($nodeSt.Version) ($($nodeSt.Path))"
-  } elseif ($nodeSt.Found) {
-    Write-Err "Node.js: $($nodeSt.Version) ต่ำกว่า v22.5 — กรุณาอัปเกรดเป็น v22 LTS (https://nodejs.org)"
+    & $addCheck "node_runtime" "runtime" "pass" "Node.js $($nodeSt.Version) พร้อมใช้งาน" $nodeSt.Path ""
   } else {
-    Write-Err "Node.js: ยังไม่ได้ติดตั้ง (รัน Start-PhotoBooth.bat เพื่อติดตั้งอัตโนมัติ)"
+    & $addCheck "node_runtime" "runtime" "fail" "Node.js ไม่พร้อมใช้งาน ($(if ($nodeSt.Found) { $nodeSt.Version } else { 'ไม่พบ' }))" "ต้องการ >= v22.5" "รัน Setup-OneClick.bat เพื่อติดตั้ง Node.js 22 LTS อัตโนมัติ"
   }
 
-  # 2. Git & Winget
-  $gitCmd = Get-Command git -ErrorAction SilentlyContinue
-  if ($gitCmd) {
-    $gitVer = (& git --version 2>$null)
-    Write-Ok "Git: $gitVer"
-  } else {
-    Write-Info "Git: ไม่ได้ติดตั้ง (ไม่จำเป็นหากใช้ชุด Windows Bundle ZIP)"
-  }
-
-  $wingetCmd = Get-Command winget -ErrorAction SilentlyContinue
-  if ($wingetCmd) { Write-Ok "winget: พร้อมใช้งาน" }
-  else { Write-Info "winget: ไม่มี (สคริปต์รองรับดาวน์โหลด .msi ตรงจาก nodejs.org แทน)" }
-
-  # 3. Browser
   $envMap = Parse-EnvFile $EnvFile
   $browser = Find-KioskBrowser $envMap["BROWSER_PATH"]
-  if ($browser) { Write-Ok "Browser: $browser" }
-  else { Write-Err "ไม่พบ Chrome หรือ Edge — ดาวน์โหลด Chrome ที่ https://www.google.com/chrome/" }
+  if ($browser) {
+    & $addCheck "kiosk_browser" "runtime" "pass" "Kiosk Browser พร้อมใช้งาน" $browser ""
+  } else {
+    & $addCheck "kiosk_browser" "runtime" "fail" "ไม่พบ Chrome หรือ Edge บนเครื่อง" "" "ติดตั้ง Google Chrome ที่ https://www.google.com/chrome/"
+  }
 
-  # 4. Files & Build info
   $localInfo = Get-LocalBuildInfo
   Write-Info "โหมดติดตั้ง: $($localInfo.Mode) | เวอร์ชันเครื่องตู้: v$($localInfo.Version) $(if ($localInfo.Commit) { "($($localInfo.Commit))" })"
 
-  if (Test-Path (Join-Path $BridgeDir "node_modules\express")) { Write-Ok "Bridge Dependencies: พร้อมใช้งาน" }
-  else { Write-Warn "Bridge Dependencies: ยังไม่ได้ติดตั้ง (Start-PhotoBooth.bat จะติดตั้งให้อัตโนมัติ)" }
+  # 2. Network & Central Auth + Version Check
+  $cUrl = if ($envMap["CENTRAL_API_URL"]) { $envMap["CENTRAL_API_URL"].Trim().TrimEnd("/") } else { "" }
+  $bId = if ($envMap["BOOTH_ID"]) { $envMap["BOOTH_ID"].Trim() } else { "" }
+  $bTok = if ($envMap["BOOTH_TOKEN"]) { $envMap["BOOTH_TOKEN"].Trim() } else { "" }
+  $localPort = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
+  $cameraMode = "webrtc"
+  $centralReachable = $false
+  $boothAuthOk = $false
+  $cfgRes = $null
 
-  if (Test-Path (Join-Path $KioskDistDir "index.html")) { Write-Ok "Kiosk UI (dist\kiosk): พร้อมใช้งาน" }
-  else { Write-Warn "Kiosk UI: ยังไม่พบ dist\kiosk\index.html" }
-
-  # 5. .env.agent & Central Auth check
-  if (Test-Path $EnvFile) {
-    $cUrl = $envMap["CENTRAL_API_URL"]
-    $bId = $envMap["BOOTH_ID"]
-    $bTok = $envMap["BOOTH_TOKEN"]
-    $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
-    Write-Ok ".env.agent: พบไฟล์ (BOOTH_ID=$bId, PORT=$port)"
-    Check-CentralHealthAndVersion $cUrl $localInfo | Out-Null
-
-    if ($cUrl -and $bId -and $bTok -and $bTok -ne "provisioned-once-from-dashboard") {
-      try {
-        $cfgRes = Invoke-RestMethod -Uri ($cUrl.TrimEnd("/") + "/api/booths/$bId/config") -Headers @{ Authorization = "Bearer $bTok" } -TimeoutSec 8
-        Write-Ok "Booth Token ถูกต้อง! (ชื่อบูธ: $($cfgRes.boothName), หมวดหมู่: $($cfgRes.categories.Count), กรอบรูป: $($cfgRes.frames.Count))"
-      } catch {
-        Write-Err "ยืนยันตัวตนเครื่องบูธไม่ผ่าน (เช็ก BOOTH_ID / BOOTH_TOKEN): $($_.Exception.Message)"
+  if ($cUrl) {
+    try {
+      $hRes = Invoke-RestMethod -Uri "$cUrl/health" -TimeoutSec 8
+      if ($hRes -and $hRes.ok) { $centralReachable = $true }
+    } catch {}
+  }
+  if ($centralReachable -and $bId -and $bTok -and $bTok -ne "provisioned-once-from-dashboard") {
+    try {
+      $cfgRes = Invoke-RestMethod -Uri "$cUrl/api/booths/$([uri]::EscapeDataString($bId))/config" -Headers @{ Authorization = "Bearer $bTok" } -TimeoutSec 8
+      if ($cfgRes -and $cfgRes.boothId) {
+        $boothAuthOk = $true
+        if ($cfgRes.config -and $cfgRes.config.studio -and $cfgRes.config.studio.cameraMode) {
+          $cameraMode = ([string]$cfgRes.config.studio.cameraMode).ToLowerInvariant()
+        }
       }
-    } else {
-      Write-Warn "ยังไม่ได้ใส่ BOOTH_TOKEN จริงใน .env.agent"
-    }
-  } else {
-    Write-Warn "ยังไม่พบ .env.agent (ดับเบิลคลิก Start-PhotoBooth.bat เพื่อเข้า Wizard ตั้งค่า)"
+    } catch {}
   }
 
-  # 6. Cameras
+  if ($centralReachable -and $boothAuthOk) {
+    $verOk = Check-CentralHealthAndVersion $cUrl $localInfo
+    if ($verOk) {
+      & $addCheck "central_auth" "network" "pass" "เชื่อมต่อ Central Server และยืนยัน BOOTH_TOKEN สำเร็จ" "BOOTH_ID=$bId | โหมดกล้อง=$cameraMode" ""
+    } else {
+      & $addCheck "central_auth" "network" "warn" "ยืนยันตัวตนสำเร็จ แต่เวอร์ชันเครื่องตู้ไม่ตรงกับ Central" "เครื่องตู้ v$($localInfo.Version)" "รัน Update-PhotoBooth.bat หรือสั่ง OTA Push จากหน้า Admin Dashboard"
+    }
+  } else {
+    & $addCheck "central_auth" "network" "fail" "เชื่อมต่อ Central Server หรือยืนยัน BOOTH_TOKEN ไม่ผ่าน" "HTTPS=$centralReachable, Auth=$boothAuthOk" "ตรวจสอบอินเทอร์เน็ตและค่า CENTRAL_API_URL / BOOTH_ID / BOOTH_TOKEN ใน .env.agent"
+  }
+
+  # 3. Cameras Inventory (Webcams + DSLR/Imaging USB PTP + digiCamControl 5513 + Conflict Processes + Mode Mismatch)
+  $webcams = @()
+  $dslrUsb = @()
+  $imagingAll = @()
   try {
-    $cams = Get-PnpDevice -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.Class -in @("Camera", "Image") }
-    if ($cams) {
-      Write-Ok "พบกล้องใน Windows ($($cams.Count) ตัว): $(($cams.FriendlyName) -join ', ')"
-    } else {
-      Write-Warn "ยังไม่พบกล้อง USB/Webcam ใน Windows (เช็กสาย USB และ Privacy Settings)"
-    }
-  } catch {
-    Write-Info "ไม่สามารถอ่านรายการกล้องผ่าน Get-PnpDevice ได้บน Windows รุ่นนี้"
-  }
+    $webcams = @(Get-PnpDevice -Class Camera -Status OK -ErrorAction SilentlyContinue)
+    $imagingAll = @(Get-PnpDevice -Class WPD,Image -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -and $_.FriendlyName -notmatch "Scanner|Fax|MTP USB Device$" })
+    $dslrUsb = @($imagingAll | Where-Object { $_.FriendlyName -match "\b(Nikon|Canon|Sony|Fuji|Fujifilm|EOS|D\d{2,4}|Z\d{1,2}|Alpha|ILCE|X-T\d|Lumix)\b" })
+  } catch {}
 
-  # 7. Printers
-  $printers = Get-InstalledPrinters
-  if ($printers -and $printers.Count -gt 0) {
-    $def = $printers | Where-Object { $_.Default } | Select-Object -First 1
-    Write-Ok "พบปริ้นเตอร์ ($($printers.Count) เครื่อง) | Default: $(if ($def) { $def.Name } else { 'ไม่ได้ตั้งค่า' })"
-    if ($envMap["PRINTER_NAME"]) {
-      $match = $printers | Where-Object { $_.Name -eq $envMap["PRINTER_NAME"] }
-      if ($match) { Write-Ok "PRINTER_NAME '$($envMap["PRINTER_NAME"])' ตรงกับใน Windows" }
-      else { Write-Err "PRINTER_NAME '$($envMap["PRINTER_NAME"])' ไม่พบในรายชื่อปริ้นเตอร์ของ Windows!" }
-    }
-  } else {
-    Write-Warn "ไม่พบเครื่องปริ้นเตอร์ใน Windows"
-  }
-
-  # 8. Optional DSLR digiCamControl (Nikon & Canon USB Live View)
-  $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"] } else { "http://127.0.0.1:5513" }
+  $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"].Trim().TrimEnd("/") } else { "http://127.0.0.1:5513" }
   $dccExe = Find-DigiCamControlExe
-  if ($dccExe) {
-    Write-Ok "พบโปรแกรม digiCamControl: $dccExe"
-  } else {
-    Write-Info "ยังไม่พบ digiCamControl บนเครื่อง (ติดตั้งได้ฟรีจาก https://digicamcontrol.com สำหรับกล้อง Nikon/Canon USB)"
-  }
+  $dccReachable = $false
+  $dccCameras = @()
   try {
-    $dRes = Invoke-WebRequest -Uri ($dslrUrl.TrimEnd("/") + "/?slc=get&param1=lastcaptured") -UseBasicParsing -TimeoutSec 2
-    if ($dRes.StatusCode -eq 200) {
-      $camsText = ""
-      try {
-        $cRes = Invoke-WebRequest -Uri ($dslrUrl.TrimEnd("/") + "/?slc=list&param1=cameras") -UseBasicParsing -TimeoutSec 2
-        $camsText = ($cRes.Content | Out-String).Trim()
-      } catch {}
-      if ($camsText) {
-        Write-Ok "digiCamControl Webserver พร้อมใช้งาน ($dslrUrl) | กล้อง: $camsText"
-      } else {
-        Write-Warn "digiCamControl Webserver เปิดอยู่ ($dslrUrl) แต่ยังตรวจไม่พบกล้อง Nikon/Canon ต่อสาย USB"
+    $cRes = Invoke-WebRequest -Uri "$dslrUrl/?slc=list&param1=cameras" -UseBasicParsing -TimeoutSec 2
+    if ($cRes.StatusCode -eq 200) {
+      $dccReachable = $true
+      $rawLines = ($cRes.Content | Out-String) -split "[\r\n]+"
+      foreach ($rl in $rawLines) {
+        $t = $rl.Trim()
+        if ($t -and $t -ne "-") { $dccCameras += $t }
       }
     }
-  } catch {
-    Write-Info "digiCamControl Webserver ไม่ได้เปิดอยู่ (ปกติหากใช้โหมด WebRTC / HDMI Capture Card)"
-  }
-  Write-Info "เคล็ดลับ Real-Time DSLR: เสียบสาย USB ตรงพอร์ตหลังเมนบอร์ด, ปิด USB Selective Suspend ใน Power Options, ตั้งกล้อง JPG + AF-S + Single Shot + PTP"
+  } catch {}
 
-  # 9. Auto-start & 24/7 Remote SSH check
-  $startupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "PhotoBooth-Kiosk.lnk"
-  $commonStartupDir = [Environment]::GetFolderPath("CommonStartup")
-  $commonStartupLnk = if ($commonStartupDir) { Join-Path $commonStartupDir "PhotoBooth-Kiosk.lnk" } else { $null }
-  if (($commonStartupLnk -and (Test-Path $commonStartupLnk)) -or (Test-Path $startupLnk)) {
-    Write-Ok "Auto-Start: เปิดใช้งานอยู่"
+  $totalCams = $webcams.Count + $imagingAll.Count + $dccCameras.Count
+  if ($totalCams -gt 0) {
+    $wcNames = ($webcams | ForEach-Object { $_.FriendlyName }) -join ", "
+    $dsNames = ($dslrUsb | ForEach-Object { $_.FriendlyName }) -join ", "
+    & $addCheck "cameras_inventory" "cameras" "pass" "ตรวจพบกล้องในระบบ (Webcam: $($webcams.Count), DSLR USB: $($dslrUsb.Count), digiCamControl: $($dccCameras.Count))" "Webcam=[$wcNames] | DSLR=[$dsNames]" ""
   } else {
-    Write-Info "Auto-Start: ยังไม่ได้เปิด (ดับเบิลคลิก Install-AutoStart.bat เพื่อเปิด)"
+    & $addCheck "cameras_inventory" "cameras" "fail" "ไม่พบกล้องเชื่อมต่อกับเครื่องเลย" "Webcam=0, DSLR USB=0" "เสียบสาย USB กล้องตรงพอร์ตหลังเมนบอร์ด, เปิดสวิตช์กล้อง, และเช็ก Windows Camera Privacy"
   }
 
+  # Flag USB Locker / Conflict Processes with PIDs
+  $conflictRe = if ($cameraMode -eq "dslr") {
+    "^(LumaBooth|dslrBooth|EOSUtility|ImagingEdge|Remote|CaptureOne|Lightroom|obs|WindowsCamera)"
+  } else {
+    "^(LumaBooth|dslrBooth|EOSUtility|ImagingEdge|Remote|CaptureOne|Lightroom|obs|WindowsCamera|Zoom|cpthost|Teams|ms-teams|Skype|Webex)"
+  }
+  $conflictProcs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $conflictRe })
+  if ($conflictProcs.Count -gt 0) {
+    $pDesc = ($conflictProcs | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ", "
+    & $addCheck "camera_conflicts" "cameras" "fail" "พบโปรแกรมแย่งพอร์ตกล้องกำลังเปิดอยู่ ($($conflictProcs.Count) โปรเซส)" $pDesc "ปิดโปรแกรม $pDesc (Task Manager / System Tray) เพื่อคืนพอร์ต USB ให้กล้อง"
+  } else {
+    & $addCheck "camera_conflicts" "cameras" "pass" "ไม่พบโปรแกรมแย่งพอร์ตกล้อง" "ไม่พบ LumaBooth / dslrBooth / EOSUtility / Lightroom" ""
+  }
+
+  # Config mismatch check
+  if ($cameraMode -eq "webrtc" -and $webcams.Count -eq 0 -and ($dslrUsb.Count -gt 0 -or $imagingAll.Count -gt 0)) {
+    & $addCheck "camera_mode_mismatch" "cameras" "warn" "โหมดกล้องไม่ตรงกับอุปกรณ์ (ตั้ง WebRTC แต่พบกล้อง DSLR USB)" "DSLR USB: $(($imagingAll | ForEach-Object { $_.FriendlyName }) -join ', ')" "เปลี่ยนโหมดกล้องใน Admin Dashboard เป็น 'dslr' หรือ 'hybrid' และเปิด digiCamControl พอร์ต 5513"
+  } elseif ($cameraMode -eq "dslr" -and -not $dccReachable) {
+    & $addCheck "camera_mode_mismatch" "cameras" "fail" "โหมดกล้องเป็น DSLR แต่ติดต่อ digiCamControl ($dslrUrl) ไม่ได้" "HTTP 5513 ไม่ตอบสนอง" "รัน Setup-OneClick.bat เพื่อติดตั้งและเปิด digiCamControl พอร์ต 5513 อัตโนมัติ"
+  } elseif ($cameraMode -eq "dslr" -and $dccReachable -and $dccCameras.Count -eq 0) {
+    & $addCheck "camera_mode_mismatch" "cameras" "warn" "digiCamControl เปิดแล้ว แต่ยังตรวจไม่พบกล้อง Nikon/Canon" "list cameras ว่าง" "เปิดสวิตช์กล้อง, ตั้ง USB เป็น PTP, ปิด Wi-Fi ในกล้อง และเสียบสาย USB ตรงพอร์ตหลังเครื่อง"
+  } else {
+    & $addCheck "camera_mode_mismatch" "cameras" "pass" "โหมดกล้อง ($cameraMode) สอดคล้องกับอุปกรณ์" $(if ($dccCameras.Count -gt 0) { "digiCamControl พบ: $($dccCameras -join ', ')" } else { "พร้อมใช้งาน" }) ""
+  }
+
+  # 4. Printers Inventory + Spooler + Stuck Jobs
+  $printers = @(Get-InstalledPrinters)
+  $virtualRe = "Microsoft Print to PDF|Microsoft XPS|OneNote|Fax|Send To OneNote|Adobe PDF|CutePDF|Foxit PDF|Nitro PDF|PDFCreator"
+  $physicalPrinters = @($printers | Where-Object { $_.Name -notmatch $virtualRe })
+  $virtualPrinters = @($printers | Where-Object { $_.Name -match $virtualRe })
+  $defPrinter = $printers | Where-Object { $_.Default } | Select-Object -First 1
+
+  if ($physicalPrinters.Count -eq 0) {
+    & $addCheck "printers_inventory" "printers" "warn" "ไม่พบเครื่องพิมพ์จริง (ทั้งหมด $($printers.Count), จำลอง $($virtualPrinters.Count))" "Default: $(if ($defPrinter) { $defPrinter.Name } else { 'ไม่มี' })" "เสียบสาย USB เครื่องพิมพ์และติดตั้งไดรเวอร์ (เช่น DNP DS-RX1 / HiTi) ใน Windows Settings -> Printers"
+  } elseif ($envMap["PRINTER_NAME"] -and -not ($printers | Where-Object { $_.Name -eq $envMap["PRINTER_NAME"] })) {
+    & $addCheck "printers_inventory" "printers" "fail" "ไม่พบเครื่องพิมพ์ที่ตั้งไว้ใน PRINTER_NAME ('$($envMap["PRINTER_NAME"])')" "พบจริง: $(($physicalPrinters | ForEach-Object { $_.Name }) -join ', ')" "แก้ค่า PRINTER_NAME ใน .env.agent หรือ Admin Dashboard ให้ตรงกับเครื่องพิมพ์ใน Windows"
+  } else {
+    & $addCheck "printers_inventory" "printers" "pass" "พบเครื่องพิมพ์จริง $($physicalPrinters.Count) เครื่อง (ทั้งหมด $($printers.Count))" "Default: $(if ($defPrinter) { $defPrinter.Name } else { 'ไม่ได้ตั้งค่า' }) | จริง: $(($physicalPrinters | ForEach-Object { $_.Name }) -join ', ')" ""
+  }
+
+  $spoolerSvc = Get-Service -Name "Spooler" -ErrorAction SilentlyContinue
+  $spoolerRunning = [bool]($spoolerSvc -and $spoolerSvc.Status -eq "Running")
+  $stuckJobs = 0
+  try {
+    $jobs = @(Get-CimInstance Win32_PrintJob -ErrorAction SilentlyContinue)
+    $stuckJobs = $jobs.Count
+  } catch {}
+  if (-not $spoolerRunning) {
+    & $addCheck "print_spooler" "printers" "fail" "Windows Print Spooler หยุดทำงาน" "Spooler != Running" "รัน PowerShell (Admin): Start-Service Spooler"
+  } elseif ($stuckJobs -gt 0) {
+    & $addCheck "print_spooler" "printers" "warn" "พบคิวงานพิมพ์ค้างอยู่ $stuckJobs งาน" "Print Spooler Running" "เปิด Print Queue ใน Windows เพื่อเคลียร์งานค้าง หรือตรวจกระดาษ/หมึกเครื่องพิมพ์"
+  } else {
+    & $addCheck "print_spooler" "printers" "pass" "Windows Print Spooler ปกติ (ไม่มีงานค้าง)" "Spooler: Running | Jobs: 0" ""
+  }
+
+  # 5. Ports & Services Health (sshd :22, digiCamControl :5513, Bridge :8181, PhotoBooth-RemoteSSH)
   $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-  $sshPortOpen = Test-LocalSshPort22
-  if ($sshdSvc -and $sshdSvc.Status -eq "Running" -and $sshPortOpen) {
-    Write-Ok "OpenSSH Server (sshd): Running (Port 22 เปิดพร้อมรับการเชื่อมต่อ)"
-  } elseif ($sshdSvc) {
-    Write-Warn "OpenSSH Server (sshd): สถานะ $($sshdSvc.Status) (Port 22: $sshPortOpen)"
+  $sshdRunning = [bool]($sshdSvc -and $sshdSvc.Status -eq "Running")
+  $port22Open = Test-LocalSshPort22
+  if ($sshdRunning -and $port22Open) {
+    & $addCheck "sshd_port22" "services" "pass" "OpenSSH Server (sshd) พร้อมใช้งาน (127.0.0.1:22 LISTENING)" "Status: Running" ""
   } else {
-    Write-Warn "OpenSSH Server (sshd): ยังไม่ได้ติดตั้ง (รัน Install-AutoStart.bat หรือ install.ps1 แบบ Administrator)"
+    $stTxt = if ($sshdSvc) { $sshdSvc.Status } else { "NotInstalled" }
+    & $addCheck "sshd_port22" "services" "fail" "OpenSSH Server (sshd) ยังไม่พร้อม" "Status=$stTxt, Port22=$port22Open" "รัน Setup-OneClick.bat (Run as Administrator) เพื่อติดตั้ง/ซ่อม sshd และเปิด Firewall พอร์ต 22"
   }
 
-  $cfExe = Find-CloudflaredExe
-  if ($cfExe) { Write-Ok "cloudflared: $cfExe" }
-  else { Write-Warn "cloudflared: ยังไม่ได้ติดตั้ง" }
+  if ($dccReachable) {
+    & $addCheck "digicamcontrol_5513" "services" "pass" "digiCamControl Webserver (พอร์ต 5513) พร้อมใช้งาน" $(if ($dccCameras.Count -gt 0) { "กล้อง: $($dccCameras -join ', ')" } else { "HTTP 200 OK" }) ""
+  } else {
+    $dccStatus = if ($cameraMode -eq "dslr") { "fail" } else { "warn" }
+    & $addCheck "digicamcontrol_5513" "services" $dccStatus "digiCamControl Webserver (พอร์ต 5513) ไม่ตอบสนอง" $(if ($dccExe) { "พบไฟล์ $dccExe แต่ยังไม่เปิด" } else { "ยังไม่ได้ติดตั้ง" }) "รัน Setup-OneClick.bat เพื่อติดตั้ง/ตั้งค่า settings.xml และเปิด digiCamControl อัตโนมัติ"
+  }
+
+  $bridgeReachable = $false
+  try {
+    $brRes = Invoke-WebRequest -Uri "http://127.0.0.1:$localPort/api/readiness" -UseBasicParsing -TimeoutSec 2
+    if ($brRes.StatusCode -eq 200) { $bridgeReachable = $true }
+  } catch {}
+  if ($bridgeReachable) {
+    & $addCheck "bridge_8181" "services" "pass" "Booth Bridge (พอร์ต $localPort) กำลังทำงานปกติ" "http://127.0.0.1:$localPort/api/readiness HTTP 200" ""
+  } else {
+    & $addCheck "bridge_8181" "services" "warn" "Booth Bridge (พอร์ต $localPort) ยังไม่ได้เปิดอยู่" "ปกติหากยังไม่ได้เปิด Start-PhotoBooth.bat" "ดับเบิลคลิก Start-PhotoBooth.bat เพื่อเปิด Booth Bridge และ Kiosk"
+  }
 
   $sshStatePath = Join-Path $RepoRoot "data\bridge\remote-ssh-state.json"
+  $remoteSshRunning = $false
+  $remoteSshHost = $null
+  $remoteSshUser = $null
   if (Test-Path $sshStatePath) {
     try {
       $sshSt = Get-Content $sshStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
       if ($sshSt.running -and $sshSt.hostname) {
-        $lbl = if ($sshSt.sshUser) { "$($sshSt.sshUser)@$($sshSt.hostname)" } else { $sshSt.hostname }
-        Write-Ok "Remote SSH 24/7 Watchdog: ออนไลน์ ($lbl)"
-      } else {
-        Write-Warn "Remote SSH 24/7 Watchdog: ยังไม่เชื่อมต่อ (error: $($sshSt.error))"
+        $remoteSshRunning = $true
+        $remoteSshHost = [string]$sshSt.hostname
+        $remoteSshUser = if ($sshSt.sshUser) { [string]$sshSt.sshUser } elseif ($sshSt.windowsUsername) { [string]$sshSt.windowsUsername } else { $null }
       }
     } catch {}
-  } else {
-    Write-Info "Remote SSH 24/7 Watchdog: ยังไม่พบไฟล์สถานะ remote-ssh-state.json"
   }
+
+  $sshCmd = $null
+  if ($remoteSshHost) {
+    $targetPart = if ($remoteSshUser) {
+      if ($remoteSshUser.Contains(" ")) { "-l `"$remoteSshUser`" $remoteSshHost" } else { "$remoteSshUser@$remoteSshHost" }
+    } else {
+      $remoteSshHost
+    }
+    $sshCmd = "ssh -o ProxyCommand=`"cloudflared access ssh --hostname $remoteSshHost`" $targetPart"
+  }
+  if ($remoteSshRunning -and $remoteSshHost) {
+    & $addCheck "remote_ssh_tunnel" "services" "pass" "PhotoBooth-RemoteSSH 24/7 ออนไลน์แล้ว" $sshCmd ""
+  } else {
+    & $addCheck "remote_ssh_tunnel" "services" "fail" "PhotoBooth-RemoteSSH 24/7 ยังไม่ออนไลน์" "ไม่พบ live hostname ใน remote-ssh-state.json" "รัน Setup-OneClick.bat (Run as Administrator) เพื่อลงทะเบียนและสตาร์ตงาน PhotoBooth-RemoteSSH"
+  }
+
+  # 6. Auto-Start Shortcut check
+  $startupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "PhotoBooth-Kiosk.lnk"
+  $commonStartupDir = [Environment]::GetFolderPath("CommonStartup")
+  $commonStartupLnk = if ($commonStartupDir) { Join-Path $commonStartupDir "PhotoBooth-Kiosk.lnk" } else { $null }
+  if (($commonStartupLnk -and (Test-Path $commonStartupLnk)) -or (Test-Path $startupLnk)) {
+    & $addCheck "kiosk_autostart" "services" "pass" "Kiosk Auto-Start เปิดใช้งานอยู่" "" ""
+  } else {
+    & $addCheck "kiosk_autostart" "services" "warn" "Kiosk Auto-Start ยังไม่ได้เปิดใช้งาน" "" "ดับเบิลคลิก Setup-OneClick.bat หรือ Install-AutoStart.bat"
+  }
+
+  # Actionable Scorecard Summary
+  $passCount = @($checks | Where-Object { $_.status -eq "pass" }).Count
+  $warnCount = @($checks | Where-Object { $_.status -eq "warn" }).Count
+  $failCount = @($checks | Where-Object { $_.status -eq "fail" }).Count
+
+  Write-Host ""
+  Write-Host "============================================================" -ForegroundColor Cyan
+  Write-Host ("  DOCTOR SCORECARD -> PASS: {0} | WARN: {1} | FAIL: {2}" -f $passCount, $warnCount, $failCount) -ForegroundColor $(if ($failCount -gt 0) { "Red" } elseif ($warnCount -gt 0) { "Yellow" } else { "Green" })
+  if ($sshCmd) {
+    Write-Host "  ADMIN SSH COMMAND: $sshCmd" -ForegroundColor White
+  }
+  Write-Host "============================================================" -ForegroundColor Cyan
+  foreach ($item in $checks) {
+    if ($item.status -ne "pass" -and $item.fixHint) {
+      Write-Host "  -> [$($item.status.ToUpper())] $($item.title)" -ForegroundColor $(if ($item.status -eq "fail") { "Red" } else { "Yellow" })
+      Write-Host "     วิธีแก้: $($item.fixHint)" -ForegroundColor Gray
+    }
+  }
+
+  # Save structured JSON report locally & send to Central POST /api/booths/:id/diagnostics
+  $reportPayload = [ordered]@{
+    scannedAt = (Get-Date).ToUniversalTime().ToString("o")
+    source    = $Source
+    summary   = [ordered]@{
+      pass = $passCount
+      warn = $warnCount
+      fail = $failCount
+    }
+    checks    = $checks
+    cameras   = [ordered]@{
+      webcamCount            = $webcams.Count
+      dslrUsbCount           = $dslrUsb.Count
+      dslrWebserverReachable = $dccReachable
+      dslrCameras            = $dccCameras
+      conflicts              = @($conflictProcs | ForEach-Object { @{ processName = $_.ProcessName; pid = $_.Id } })
+    }
+    printers  = [ordered]@{
+      totalCount     = $printers.Count
+      physicalCount  = $physicalPrinters.Count
+      virtualCount   = $virtualPrinters.Count
+      defaultPrinter = if ($defPrinter) { $defPrinter.Name } else { $null }
+      spoolerRunning = $spoolerRunning
+      stuckJobs      = $stuckJobs
+    }
+    services  = [ordered]@{
+      sshdRunning             = $sshdRunning
+      port22Listening         = $port22Open
+      digiCamControlReachable = $dccReachable
+      bridgeReachable         = $bridgeReachable
+      remoteSshRunning        = $remoteSshRunning
+      remoteSshHost           = $remoteSshHost
+      remoteSshUser           = $remoteSshUser
+    }
+  }
+
+  try {
+    $logDir = Join-Path $RepoRoot "logs"
+    if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Join-Path $logDir "last-doctor-report.json"), (($reportPayload | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+  } catch {}
+
+  if ($centralReachable -and $boothAuthOk -and $cUrl -and $bId -and $bTok) {
+    try {
+      $diagUrl = "$cUrl/api/booths/$([uri]::EscapeDataString($bId))/diagnostics"
+      $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes(($reportPayload | ConvertTo-Json -Depth 6 -Compress))
+      Invoke-RestMethod -Method Post -Uri $diagUrl -Headers @{ Authorization = "Bearer $bTok" } -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 10 | Out-Null
+      Write-Ok "ส่งรายงาน Doctor Scorecard ขึ้น Central Server เรียบร้อยแล้ว"
+    } catch {
+      Write-Warn "ส่งรายงาน Doctor ขึ้น Central ไม่สำเร็จ: $($_.Exception.Message)"
+    }
+  }
+
+  return $reportPayload
 }
 
 function Backup-CurrentRuntime($backupDir) {
@@ -2058,23 +2239,50 @@ function Find-DigiCamControlExe {
 }
 
 function Ensure-DigiCamControlWebserverConfigured([int]$Port = 5513) {
-  $settingsPath = Join-Path $env:ProgramData "digiCamControl\settings.xml"
-  if (-not (Test-Path $settingsPath)) { return }
+  $settingsDir = Join-Path $env:ProgramData "digiCamControl"
+  $settingsPath = Join-Path $settingsDir "settings.xml"
   try {
+    if (-not (Test-Path $settingsDir)) {
+      New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
+    }
+    if (-not (Test-Path $settingsPath)) {
+      $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+      $initialXml = @"
+<?xml version="1.0" encoding="utf-8"?>
+<Settings>
+  <UseWebserver>true</UseWebserver>
+  <WebserverPort>$Port</WebserverPort>
+  <StartMinimized>true</StartMinimized>
+</Settings>
+"@
+      [System.IO.File]::WriteAllText($settingsPath, ($initialXml -replace "`r?`n", "`r`n"), $utf8NoBom)
+      Write-Ok "สร้างไฟล์ digiCamControl settings.xml (UseWebserver=true, Port=$Port, StartMinimized=true) เรียบร้อยแล้ว"
+      return
+    }
     [xml]$xml = Get-Content -Path $settingsPath -Raw -Encoding UTF8
     $changed = $false
     if ($xml.Settings) {
-      if ($xml.Settings.UseWebserver -ne "true") {
-        $xml.Settings.UseWebserver = "true"
-        $changed = $true
-      }
-      if ([string]$xml.Settings.WebserverPort -ne [string]$Port) {
-        $xml.Settings.WebserverPort = [string]$Port
-        $changed = $true
+      foreach ($pair in @(
+        @{ key = "UseWebserver"; val = "true" },
+        @{ key = "WebserverPort"; val = [string]$Port },
+        @{ key = "StartMinimized"; val = "true" }
+      )) {
+        $k = $pair.key
+        $v = $pair.val
+        $node = $xml.Settings.SelectSingleNode($k)
+        if (-not $node) {
+          $el = $xml.CreateElement($k)
+          $el.InnerText = $v
+          $xml.Settings.AppendChild($el) | Out-Null
+          $changed = $true
+        } elseif ($node.InnerText -ne $v) {
+          $node.InnerText = $v
+          $changed = $true
+        }
       }
       if ($changed) {
         $xml.Save($settingsPath)
-        Write-Ok "อัปเดต digiCamControl settings.xml ให้เปิด Webserver พอร์ต $Port อัตโนมัติแล้ว"
+        Write-Ok "อัปเดต digiCamControl settings.xml (UseWebserver=true, Port=$Port, StartMinimized=true) เรียบร้อยแล้ว"
       }
     }
   } catch {
@@ -2082,21 +2290,229 @@ function Ensure-DigiCamControlWebserverConfigured([int]$Port = 5513) {
   }
 }
 
+function Ensure-DigiCamControlInstalled {
+  $existing = Find-DigiCamControlExe
+  if ($existing) {
+    Write-Ok "พบ digiCamControl: $existing"
+    return $existing
+  }
+
+  Write-Info "ยังไม่พบ digiCamControl — กำลังติดตั้งอัตโนมัติ (รองรับกล้อง Nikon/Canon DSLR USB)..."
+  $winget = Get-Command winget -ErrorAction SilentlyContinue
+  if ($winget) {
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      & winget install --id dukus.digiCamControl -e --accept-source-agreements --accept-package-agreements
+      Refresh-ProcessPath
+      $found = Find-DigiCamControlExe
+      if ($found) {
+        Write-Ok "ติดตั้ง digiCamControl ผ่าน winget สำเร็จ: $found"
+        return $found
+      }
+    } catch {} finally {
+      $ErrorActionPreference = $prevEap
+    }
+  }
+
+  # Direct official download fallback when winget is unavailable
+  $tmpSetup = Join-Path $env:TEMP ("digiCamControl-setup-" + [Guid]::NewGuid().ToString("N") + ".exe")
+  try {
+    $directUrl = "https://sourceforge.net/projects/digicamcontrol/files/latest/download"
+    Write-Info "กำลังดาวน์โหลดตัวติดตั้ง digiCamControl โดยตรง ($directUrl)..."
+    Invoke-WebRequest -Uri $directUrl -OutFile $tmpSetup -UseBasicParsing -TimeoutSec 180 -UserAgent "Mozilla/5.0"
+    Unblock-File -Path $tmpSetup -ErrorAction SilentlyContinue
+    if ((Get-Item $tmpSetup -ErrorAction SilentlyContinue).Length -gt 5000000) {
+      Start-Process -FilePath $tmpSetup -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES" -Wait -ErrorAction Stop
+      Refresh-ProcessPath
+      $found = Find-DigiCamControlExe
+      if ($found) {
+        Write-Ok "ติดตั้ง digiCamControl จากตัวติดตั้งตรงสำเร็จ: $found"
+        return $found
+      }
+    }
+  } catch {
+    Write-Warn "ติดตั้ง digiCamControl อัตโนมัติไม่สำเร็จ (ข้ามได้หากใช้กล้อง Webcam/HDMI): $($_.Exception.Message)"
+  } finally {
+    Remove-Item $tmpSetup -Force -ErrorAction SilentlyContinue
+  }
+  return $null
+}
+
 function Ensure-DigiCamControlRunning($envMap) {
   $dccExe = Find-DigiCamControlExe
-  if (-not $dccExe) { return }
-  $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"] } else { "http://127.0.0.1:5513" }
+  if (-not $dccExe) { return $false }
+  $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"].Trim().TrimEnd("/") } else { "http://127.0.0.1:5513" }
   $dccPort = 5513
   try {
     $uri = [Uri]$dslrUrl
     if ($uri.Port -gt 0) { $dccPort = $uri.Port }
   } catch {}
+  Ensure-DigiCamControlWebserverConfigured -Port $dccPort
   $existing = Get-Process -Name "CameraControl" -ErrorAction SilentlyContinue
   if (-not $existing) {
-    Ensure-DigiCamControlWebserverConfigured -Port $dccPort
-    Write-Info "พบ digiCamControl บนเครื่อง — กำลังเปิดแบบย่อหน้าต่างเพื่อรองรับ Nikon/Canon USB Real-Time Live View..."
+    Write-Info "พบ digiCamControl บนเครื่อง — กำลังเปิดแบบย่อหน้าต่าง (/minimized) เพื่อรองรับ Nikon/Canon USB..."
     Start-Process -FilePath $dccExe -ArgumentList "/minimized" -WindowStyle Minimized -ErrorAction SilentlyContinue | Out-Null
-    Start-Sleep -Milliseconds 1500
+    Start-Sleep -Milliseconds 2000
+  }
+  try {
+    $chk = Invoke-WebRequest -Uri "$dslrUrl/?slc=list&param1=cameras" -UseBasicParsing -TimeoutSec 3
+    if ($chk.StatusCode -eq 200) {
+      Write-Ok "digiCamControl Webserver พร้อมทำงานแล้ว ($dslrUrl -> HTTP 200)"
+      return $true
+    }
+  } catch {
+    Write-Info "digiCamControl กำลังเริ่มทำงาน (ตรวจสอบ $dslrUrl อีกครั้งหลังโปรแกรมเปิดเต็มที่)"
+  }
+  return $false
+}
+
+function Ensure-WindowsKioskStabilityTuning {
+  Write-Section "ปรับแต่ง Windows Power & USB Stability (กันกล้อง DSLR / ปริ้นเตอร์หลุด)"
+  if (-not (Test-IsAdministrator)) {
+    Write-Warn "ข้ามการปรับ Power Plan / USB Selective Suspend (ต้องใช้สิทธิ์ Administrator)"
+    return
+  }
+  $prevEap = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = "Continue"
+    # Activate High Performance power plan if available
+    & powercfg.exe /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null | Out-Null
+    # Disable Sleep, Hibernate, Disk spin-down, and Monitor timeout on AC power
+    & powercfg.exe /change standby-timeout-ac 0 2>$null | Out-Null
+    & powercfg.exe /change hibernate-timeout-ac 0 2>$null | Out-Null
+    & powercfg.exe /change disk-timeout-ac 0 2>$null | Out-Null
+    & powercfg.exe /change monitor-timeout-ac 0 2>$null | Out-Null
+    & powercfg.exe /h off 2>$null | Out-Null
+    # Disable USB Selective Suspend on both AC and DC so DSLR USB PTP & thermal printers never disconnect
+    # Subgroup 2a737441-1930-4402-8d77-b2bebba308a3 (USB settings), Setting 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 (USB selective suspend), Value 0 (Disabled)
+    & powercfg.exe /setacvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0 2>$null | Out-Null
+    & powercfg.exe /setdcvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0 2>$null | Out-Null
+    & powercfg.exe /setactive SCHEME_CURRENT 2>$null | Out-Null
+    Write-Ok "ตั้งค่า High Performance + ปิด Sleep/Hibernate/Disk spin-down + ปิด USB Selective Suspend เรียบร้อยแล้ว"
+  } catch {
+    Write-Warn "ปรับแต่ง Power Plan / USB มีคำเตือน: $($_.Exception.Message)"
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+}
+
+function Invoke-ProvisionAll {
+  Write-Section "Photo Booth Studio — One-Click ProvisionAll (ติดตั้งครบทุกบริการแบบ Idempotent)"
+
+  # Self-elevate once via UAC if invoked directly (e.g. double-clicking Setup-OneClick.bat) without Administrator rights
+  if (-not (Test-IsAdministrator) -and -not $NonInteractive) {
+    Write-Info "กำลังขอสิทธิ์ Administrator (UAC) เพื่อให้ติดตั้ง OpenSSH Server, Firewall 22, digiCamControl, Remote SSH และ Power/USB Tuning ได้ครบ..."
+    $uacHandoff = $null
+    try {
+      $selfScript = Join-Path $RepoRoot "scripts\windows-bootstrap.ps1"
+      $uacArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$selfScript`"", "-Action", "ProvisionAll", "-AutoInstall")
+      if ($env:PB_BOOTH_ID -or $env:PB_BOOTH_TOKEN -or $env:PB_CENTRAL_URL -or $env:PB_INSTALL_DIR) {
+        $uacHandoff = Join-Path $env:TEMP ("pb-uac-handoff-" + [Guid]::NewGuid().ToString("N") + ".json")
+        $payload = @{
+          PB_BOOTH_ID    = [string]$env:PB_BOOTH_ID
+          PB_BOOTH_TOKEN = [string]$env:PB_BOOTH_TOKEN
+          PB_INSTALL_DIR = [string]$env:PB_INSTALL_DIR
+          PB_CENTRAL_URL = [string]$env:PB_CENTRAL_URL
+        } | ConvertTo-Json -Compress
+        Write-Utf8NoBom $uacHandoff $payload
+        $uacArgs += @("-HandoffFile", "`"$uacHandoff`"")
+      }
+      $p = Start-Process -FilePath "powershell.exe" `
+        -ArgumentList $uacArgs `
+        -WorkingDirectory $RepoRoot `
+        -Verb RunAs `
+        -Wait `
+        -PassThru
+      if ($p -and $p.ExitCode -eq 0) {
+        return
+      }
+      Write-Warn "การรันสิทธิ์ Administrator จบด้วย exit code $(if ($p) { $p.ExitCode } else { -1 }) — จะทำต่อเท่าที่สิทธิ์ผู้ใช้ปัจจุบันทำได้"
+    } catch {
+      Write-Warn "ไม่ได้รับสิทธิ์ UAC ($($_.Exception.Message)) — จะทำต่อในโหมดผู้ใช้ปกติ (sshd/Firewall/USB tuning ต้องใช้ Admin)"
+    } finally {
+      if ($uacHandoff -and (Test-Path $uacHandoff)) {
+        Remove-Item $uacHandoff -Force -ErrorAction SilentlyContinue
+      }
+    }
+  }
+
+  $script:AutoInstall = $true
+  $AutoInstall = $true
+
+  # Step 1: Core Runtime (Node.js 22 LTS + Bridge deps + .env.agent idempotent preservation)
+  Ensure-Node22 | Out-Null
+  try {
+    Ensure-BridgeAndKioskReady
+  } catch {
+    Write-Warn "ตรวจสอบ Bridge/Kiosk bundle มีคำเตือน: $($_.Exception.Message)"
+  }
+  $envMap = Parse-EnvFile $EnvFile
+  if ((-not (Test-Path $EnvFile)) -or (-not $envMap["BOOTH_ID"]) -or (-not $envMap["BOOTH_TOKEN"])) {
+    if ($env:PB_BOOTH_ID -and $env:PB_BOOTH_TOKEN) {
+      $cUrl = if ($env:PB_CENTRAL_URL) { $env:PB_CENTRAL_URL.Trim().TrimEnd("/") } else { $DefaultCentralUrl }
+      $envContent = @"
+# Generated by Photo Booth One-Click ProvisionAll
+CENTRAL_API_URL=$cUrl
+BOOTH_ID=$($env:PB_BOOTH_ID.Trim())
+BOOTH_TOKEN=$($env:PB_BOOTH_TOKEN.Trim())
+LOCAL_PORT=8181
+BRIDGE_DATA_DIR=./data/bridge
+PRINTER_NAME=
+PRINT_DRY_RUN=false
+DSLR_API_URL=http://127.0.0.1:5513
+DSLR_CAPTURE_DIR=
+DSLR_CAPTURE_CMD=
+BROWSER_PATH=
+KIOSK_SCALE_FACTOR=
+BOOTH_BUNDLE_URL=
+"@
+      Write-Utf8NoBom $EnvFile $envContent
+      Write-Ok "สร้างไฟล์ .env.agent จากค่า environment เรียบร้อยแล้ว (UTF-8 without BOM)"
+      $envMap = Parse-EnvFile $EnvFile
+    } elseif (-not $NonInteractive) {
+      Run-EnvWizard
+      $envMap = Parse-EnvFile $EnvFile
+    }
+  } else {
+    Write-Ok "พบไฟล์ .env.agent เดิมที่สมบูรณ์อยู่แล้ว (BOOTH_ID=$($envMap['BOOTH_ID'])) — คงค่าเดิมไว้"
+  }
+
+  # Step 2: OpenSSH Server (sshd) + Firewall 22 + Support SSH Public Keys + Active TCP 22 verification
+  try {
+    Ensure-WindowsOpenSsh | Out-Null
+  } catch {
+    Write-Warn "ติดตั้ง/ซ่อม OpenSSH Server มีคำเตือน: $($_.Exception.Message)"
+  }
+
+  # Step 3: digiCamControl Auto-Install + settings.xml (5513 + StartMinimized) + launch & verify HTTP 200
+  try {
+    Ensure-DigiCamControlInstalled | Out-Null
+    Ensure-DigiCamControlRunning $envMap | Out-Null
+  } catch {
+    Write-Warn "ติดตั้ง/เปิด digiCamControl มีคำเตือน: $($_.Exception.Message)"
+  }
+
+  # Step 4: Independent 24/7 Remote SSH Tunnel Watchdog (cloudflared + PhotoBooth-RemoteSSH task)
+  try {
+    Invoke-InstallRemoteSsh
+  } catch {
+    Write-Warn "ติดตั้ง PhotoBooth-RemoteSSH มีคำเตือน: $($_.Exception.Message)"
+  }
+
+  # Step 5: Windows Power Plan / USB Selective Suspend Stability Tuning + Kiosk Auto-Start
+  Ensure-WindowsKioskStabilityTuning
+  try {
+    Invoke-InstallAutoStart -ForceEnable -SkipRemoteSsh
+  } catch {
+    Write-Warn "ตั้งค่า Kiosk Auto-Start มีคำเตือน: $($_.Exception.Message)"
+  }
+
+  # Step 6: Full-System Hardware & Readiness Audit (Scorecard + JSON report to Central)
+  try {
+    Invoke-Doctor -Source "provision_all" | Out-Null
+  } catch {
+    Write-Warn "รัน Doctor ท้ายการติดตั้งมีคำเตือน: $($_.Exception.Message)"
   }
 }
 
@@ -2273,6 +2689,7 @@ try {
     "Doctor"           { Invoke-Doctor }
     "InstallAutoStart" { Invoke-InstallAutoStart }
     "InstallRemoteSsh" { Invoke-InstallRemoteSsh }
+    "ProvisionAll"     { Invoke-ProvisionAll }
     "SetupCustomerCF"  { Invoke-SetupCustomerCloudflare }
     "Stop"             { Invoke-StopAll }
   }

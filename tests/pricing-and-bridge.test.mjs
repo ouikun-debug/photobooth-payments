@@ -1393,19 +1393,42 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   assert.match(bootstrapSrc, /function Copy-CloudflaredToLocalBin/);
   assert.match(bootstrapSrc, /Start-Process -FilePath \$psExe[\s\S]*?watchdogScript/);
 
-  // 5. v1.2.18 full auto-install invariants:
-  //    - install-from-domain.ps1 auto-elevates via UAC (-Verb RunAs -Wait -PassThru) when non-Admin so sshd + Firewall 22 + SYSTEM RemoteSSH install in one shot (with graceful non-Admin fallback)
+  // 5. v1.2.18–v1.2.21 full one-click ProvisionAll & auto-elevation invariants:
+  //    - install-from-domain.ps1 auto-elevates via UAC (-Verb RunAs -Wait -PassThru) passing PB_* env via temp -HandoffFile
+  //      and invokes -Action ProvisionAll -AutoInstall (with graceful non-Admin fallback)
   assert.match(installSrc, /WindowsBuiltInRole\]::Administrator/);
   assert.match(
     installSrc,
-    /Start-Process -FilePath "powershell\.exe"[\s\S]*?-Action", "InstallAutoStart", "-AutoInstall"[\s\S]*?-Verb RunAs[\s\S]*?-Wait[\s\S]*?-PassThru/,
+    /Start-Process -FilePath "powershell\.exe"[\s\S]*?-Action", "ProvisionAll", "-AutoInstall"[\s\S]*?-Verb RunAs[\s\S]*?-Wait[\s\S]*?-PassThru/,
   );
+  assert.match(installSrc, /-HandoffFile/);
+  assert.match(installSrc, /pb-uac-handoff-/);
   assert.match(installSrc, /if \(-not \$ElevatedOk\)/);
   assert.match(installSrc, /Get-Service -Name "sshd"/);
   assert.match(installSrc, /remote-ssh-state\.json/);
 
-  //    - windows-bootstrap.ps1 has 3-stage Ensure-OpenSshServerInstalled (Windows Capability -> official PowerShell/Win32-OpenSSH ZIP + install-sshd.ps1 -> winget),
-  //      verifies TCP port 22, guards schtasks.exe with ErrorActionPreference = "Continue", restarts stale watchdogs, validates copied cloudflared size > 1MB, and uses CommonStartup when Admin
+  //    - All scripts/*.ps1 EXCEPT install-from-domain.ps1 MUST keep UTF-8 BOM (0xEF 0xBB 0xBF)
+  const scriptsDir = path.join(process.cwd(), 'scripts');
+  for (const file of fs.readdirSync(scriptsDir).filter((f) => f.endsWith('.ps1'))) {
+    const raw = fs.readFileSync(path.join(scriptsDir, file));
+    const hasBom = raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
+    if (file === 'install-from-domain.ps1') {
+      assert.equal(hasBom, false, `${file} MUST NOT have UTF-8 BOM`);
+    } else {
+      assert.equal(hasBom, true, `${file} MUST keep UTF-8 BOM (0xEF 0xBB 0xBF) for Windows PS 5.1`);
+    }
+  }
+
+  //    - Setup-OneClick.bat exists, invokes -Action ProvisionAll -AutoInstall, and is packaged by pack-windows-booth.mjs
+  const oneClickBatPath = path.join(process.cwd(), 'Setup-OneClick.bat');
+  assert.equal(fs.existsSync(oneClickBatPath), true, 'Setup-OneClick.bat must exist at repo root');
+  const oneClickBatSrc = fs.readFileSync(oneClickBatPath, 'utf8');
+  assert.match(oneClickBatSrc, /-Action ProvisionAll -AutoInstall/);
+  const packSrc = fs.readFileSync(path.join(scriptsDir, 'pack-windows-booth.mjs'), 'utf8');
+  assert.match(packSrc, /Setup-OneClick\.bat/);
+
+  //    - windows-bootstrap.ps1 has 3-stage Ensure-OpenSshServerInstalled, ProvisionAll, digiCamControl auto-install + 5513 + StartMinimized,
+  //      Power/USB Selective Suspend tuning, and upgraded Doctor scorecard + Central /diagnostics upload
   assert.match(bootstrapSrc, /function Test-LocalSshPort22/);
   assert.match(bootstrapSrc, /function Ensure-OpenSshServerInstalled/);
   assert.match(
@@ -1425,6 +1448,28 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   assert.match(bootstrapSrc, /function Install-SupportSshPublicKeys[\s\S]*?administrators_authorized_keys/);
   assert.match(bootstrapSrc, /\*S-1-5-32-544:F[\s\S]*?\*S-1-5-18:F/);
   assert.match(bootstrapSrc, /function Ensure-WindowsOpenSsh/);
+  assert.match(bootstrapSrc, /function Ensure-DigiCamControlInstalled[\s\S]*?dukus\.digiCamControl/);
+  assert.match(
+    bootstrapSrc,
+    /<UseWebserver>true<\/UseWebserver>[\s\S]*?<StartMinimized>true<\/StartMinimized>/,
+  );
+  assert.match(
+    bootstrapSrc,
+    /function Ensure-WindowsKioskStabilityTuning[\s\S]*?8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c/,
+  );
+  assert.match(
+    bootstrapSrc,
+    /2a737441-1930-4402-8d77-b2bebba308a3\s+48e6b7a6-50f5-4782-a5d4-53bb8f07e226\s+0/,
+  );
+  assert.match(
+    bootstrapSrc,
+    /function Invoke-ProvisionAll[\s\S]*?Ensure-WindowsKioskStabilityTuning[\s\S]*?Invoke-Doctor/,
+  );
+  assert.match(bootstrapSrc, /"ProvisionAll"\s*\{\s*Invoke-ProvisionAll\s*\}/);
+  assert.match(bootstrapSrc, /\/api\/booths\/\$\(\[uri\]::EscapeDataString\(\$bId\)\)\/diagnostics/);
+  assert.match(bootstrapSrc, /DOCTOR SCORECARD -> PASS: \{0\} \| WARN: \{1\} \| FAIL: \{2\}/);
+  //    - Invoke-StopAll must preserve PhotoBooth-RemoteSSH PIDs
+  assert.match(bootstrapSrc, /function Invoke-StopAll[\s\S]*?Get-ProtectedRemoteSshPids/);
   assert.match(remoteSshSrc, /function Sync-SupportSshPublicKeys[\s\S]*?administrators_authorized_keys/);
   assert.match(remoteSshSrc, /windowsUsername\s*=\s*\$SshUser/);
   assert.match(remoteSshSrc, /Set-Service -Name "sshd" -StartupType Automatic/);
@@ -1514,6 +1559,7 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
     'Update-PhotoBooth',
     'Install-AutoStart',
     'Setup-CustomerCloudflare',
+    'Setup-OneClick',
   ]);
   for (const psFile of [installPath, bootstrapPath, remoteSshPath]) {
     const src = fs.readFileSync(psFile, 'utf8');

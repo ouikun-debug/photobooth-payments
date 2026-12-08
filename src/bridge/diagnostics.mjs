@@ -8,6 +8,20 @@ const VIRTUAL_PRINTER_RE =
 
 const KNOWN_CAMERA_LOCK_APPS = [
   {
+    match: /^lumabooth/i,
+    label: 'LumaBooth',
+    dslrSafe: false,
+    usbPtpConflict: true,
+    reason: 'โปรแกรม LumaBooth กำลังแย่งจับพอร์ต USB ของกล้องอยู่',
+  },
+  {
+    match: /^dslrbooth/i,
+    label: 'dslrBooth',
+    dslrSafe: false,
+    usbPtpConflict: true,
+    reason: 'โปรแกรม dslrBooth กำลังแย่งจับพอร์ต USB ของกล้องอยู่',
+  },
+  {
     match: /^eosutility/i,
     label: 'Canon EOS Utility',
     dslrSafe: false,
@@ -336,6 +350,377 @@ export function analyzeHardwareSnapshot({
   };
 }
 
+const DSLR_DEVICE_HINT_RE =
+  /\b(nikon|canon|sony|fuji|fujifilm|eos|d\d{2,4}|z\d{1,2}|alpha|ilce|x-t\d|lumix)\b/i;
+
+/**
+ * Pure Full-System Diagnostic Scorecard evaluator (used by Doctor / Bridge / automated tests).
+ * Produces structured PASS / WARN / FAIL checks covering Cameras, Printers, Ports/Services, and Central Auth.
+ */
+export function evaluateDiagnosticScorecard({
+  cameraMode = 'webrtc',
+  configuredPrinterName = '',
+  webcams = [],
+  imagingDevices = [],
+  dslrWebserverReachable = false,
+  dslrCameras = [],
+  printers = [],
+  spoolerRunning = true,
+  stuckPrintJobs = 0,
+  processes = [],
+  sshdRunning = false,
+  port22Listening = false,
+  bridgeReachable = false,
+  remoteSshRunning = false,
+  remoteSshHost = null,
+  remoteSshUser = null,
+  centralReachable = false,
+  boothAuthOk = false,
+  versionMatch = true,
+  localVersion = null,
+  centralVersion = null,
+  scannedAt = new Date().toISOString(),
+} = {}) {
+  const checks = [];
+  const pushCheck = (id, category, status, title, detail, fixHint = '') => {
+    checks.push({ id, category, status, title, detail, fixHint });
+  };
+
+  const normWebcams = normalizeDeviceList(webcams).filter(
+    (d) => !d.status || d.status.toUpperCase() === 'OK',
+  );
+  const normImaging = normalizeDeviceList(imagingDevices).filter(
+    (d) => !d.status || d.status.toUpperCase() === 'OK',
+  );
+  const dslrUsbDevices = normImaging.filter((d) => DSLR_DEVICE_HINT_RE.test(d.name));
+  const normDslrCameras = (Array.isArray(dslrCameras) ? dslrCameras : [])
+    .map((s) => String(s || '').trim())
+    .filter((s) => s && s !== '-');
+  const conflicts = identifyCameraConflictProcesses(processes, cameraMode);
+
+  // 1. Cameras Inventory & Conflicts
+  const totalCameras = normWebcams.length + normImaging.length + normDslrCameras.length;
+  if (totalCameras === 0) {
+    pushCheck(
+      'cameras_inventory',
+      'cameras',
+      'fail',
+      'ไม่พบกล้องเชื่อมต่อกับเครื่องเลย',
+      'Webcam: 0 | DSLR/Imaging USB: 0 | digiCamControl: 0',
+      'เสียบสาย USB กล้องตรงพอร์ตหลังเมนบอร์ด, เปิดสวิตช์กล้อง, และเช็ก Windows Camera Privacy',
+    );
+  } else {
+    pushCheck(
+      'cameras_inventory',
+      'cameras',
+      'pass',
+      `ตรวจพบกล้องในระบบ (Webcam: ${normWebcams.length}, DSLR/Imaging USB: ${normImaging.length})`,
+      `Webcams: ${normWebcams.map((c) => c.name).join(', ') || '-'} | DSLR USB: ${dslrUsbDevices.map((c) => c.name).join(', ') || normImaging.map((c) => c.name).join(', ') || '-'}`,
+    );
+  }
+
+  if (conflicts.length > 0) {
+    const desc = conflicts
+      .map((c) => `${c.appLabel || c.processName}${c.pid ? ` (PID ${c.pid})` : ''}`)
+      .join(', ');
+    pushCheck(
+      'camera_conflicts',
+      'cameras',
+      'fail',
+      `พบโปรแกรมแย่งพอร์ตกล้องกำลังเปิดอยู่ (${conflicts.length} โปรเซส)`,
+      desc,
+      `ปิดโปรแกรม ${conflicts.map((c) => c.processName).join(', ')} (Task Manager / System Tray) แล้วสแกนใหม่`,
+    );
+  } else {
+    pushCheck(
+      'camera_conflicts',
+      'cameras',
+      'pass',
+      'ไม่พบโปรแกรมแย่งพอร์ตกล้อง',
+      'ไม่พบ LumaBooth/dslrBooth/EOSUtility/Lightroom',
+    );
+  }
+
+  // Config mismatch check
+  const mode = String(cameraMode || 'webrtc').toLowerCase();
+  if (
+    mode === 'webrtc' &&
+    (dslrUsbDevices.length > 0 || (normWebcams.length === 0 && normImaging.length > 0))
+  ) {
+    pushCheck(
+      'camera_mode_mismatch',
+      'cameras',
+      'warn',
+      'โหมดกล้องไม่ตรงกับอุปกรณ์ (ตั้ง WebRTC แต่พบกล้อง DSLR USB)',
+      `พบ DSLR USB (${(dslrUsbDevices.length > 0 ? dslrUsbDevices : normImaging).map((d) => d.name).join(', ')}) ขณะที่โหมดกล้องตั้งเป็น webrtc`,
+      'เปลี่ยนโหมดกล้องใน Admin Dashboard เป็น "dslr" หรือ "hybrid" และเปิด digiCamControl พอร์ต 5513',
+    );
+  } else if (mode === 'dslr' && !dslrWebserverReachable) {
+    pushCheck(
+      'camera_mode_mismatch',
+      'cameras',
+      'fail',
+      'โหมดกล้องเป็น DSLR แต่ติดต่อ digiCamControl (5513) ไม่ได้',
+      'http://127.0.0.1:5513 ไม่ตอบสนอง',
+      'รัน Setup-OneClick.bat เพื่อติดตั้ง/เปิด digiCamControl Webserver พอร์ต 5513 อัตโนมัติ',
+    );
+  } else if (mode === 'dslr' && dslrWebserverReachable && normDslrCameras.length === 0) {
+    pushCheck(
+      'camera_mode_mismatch',
+      'cameras',
+      'warn',
+      'digiCamControl เปิดแล้ว แต่ยังไม่พบกล้อง DSLR เชื่อมต่ออยู่',
+      '/?slc=list&param1=cameras ว่าง',
+      'เปิดสวิตช์กล้อง, ตั้งโหมด USB เป็น PTP, ปิด Wi-Fi ในกล้อง และเสียบสาย USB ตรงพอร์ตหลังเครื่อง',
+    );
+  } else {
+    pushCheck(
+      'camera_mode_mismatch',
+      'cameras',
+      'pass',
+      `โหมดกล้อง (${mode}) สอดคล้องกับอุปกรณ์ที่เชื่อมต่อ`,
+      normDslrCameras.length > 0
+        ? `digiCamControl พบกล้อง: ${normDslrCameras.join(', ')}`
+        : `โหมด ${mode} พร้อมใช้งาน`,
+    );
+  }
+
+  // 2. Printers Inventory & Spooler
+  const normPrinters = normalizePrinterList(printers);
+  const physicalPrinters = normPrinters.filter((p) => !p.isVirtual);
+  const virtualPrinters = normPrinters.filter((p) => p.isVirtual);
+  const defaultPrinter = normPrinters.find((p) => p.isDefault) || null;
+  const totalStuckJobs = Math.max(
+    Number(stuckPrintJobs || 0) || 0,
+    normPrinters.reduce((acc, p) => acc + (Number(p.spoolerJobs) || 0), 0),
+  );
+
+  if (physicalPrinters.length === 0) {
+    pushCheck(
+      'printers_inventory',
+      'printers',
+      'warn',
+      'ไม่พบเครื่องพิมพ์จริง (พบเฉพาะ Virtual Printer หรือไม่มีปริ้นเตอร์)',
+      `ทั้งหมด ${normPrinters.length} (จริง 0, จำลอง ${virtualPrinters.length})`,
+      'เสียบสาย USB เครื่องพิมพ์และติดตั้งไดรเวอร์ (เช่น DNP DS-RX1 / HiTi) ใน Windows Settings → Printers',
+    );
+  } else if (
+    configuredPrinterName &&
+    !normPrinters.some((p) => p.name.toLowerCase() === String(configuredPrinterName).trim().toLowerCase())
+  ) {
+    pushCheck(
+      'printers_inventory',
+      'printers',
+      'fail',
+      `ไม่พบเครื่องพิมพ์ที่ตั้งค่าไว้ (${configuredPrinterName})`,
+      `เครื่องพิมพ์จริงที่พบ: ${physicalPrinters.map((p) => p.name).join(', ')}`,
+      'ตั้งชื่อ PRINTER_NAME ใน .env.agent หรือ Admin Dashboard ให้ตรงกับเครื่องพิมพ์ใน Windows',
+    );
+  } else {
+    pushCheck(
+      'printers_inventory',
+      'printers',
+      'pass',
+      `พบเครื่องพิมพ์จริง ${physicalPrinters.length} เครื่อง (ทั้งหมด ${normPrinters.length})`,
+      `Default: ${defaultPrinter ? defaultPrinter.name : 'ไม่ได้ตั้งค่า'} | จริง: ${physicalPrinters.map((p) => p.name).join(', ')}`,
+    );
+  }
+
+  if (!spoolerRunning) {
+    pushCheck(
+      'print_spooler',
+      'printers',
+      'fail',
+      'บริการ Windows Print Spooler หยุดทำงาน',
+      'Spooler service != Running',
+      'รันใน PowerShell (Admin): Start-Service Spooler',
+    );
+  } else if (totalStuckJobs > 0) {
+    pushCheck(
+      'print_spooler',
+      'printers',
+      'warn',
+      `พบคิวงานพิมพ์ค้างอยู่ ${totalStuckJobs} งาน`,
+      'Print Spooler ทำงานอยู่แต่มีงานค้างในคิว',
+      'เปิดคิวพิมพ์ใน Windows เพื่อเคลียร์งานค้าง หรือตรวจกระดาษ/หมึกที่เครื่องพิมพ์',
+    );
+  } else {
+    pushCheck(
+      'print_spooler',
+      'printers',
+      'pass',
+      'Windows Print Spooler ปกติ (ไม่มีงานค้าง)',
+      'Spooler: Running | Stuck jobs: 0',
+    );
+  }
+
+  // 3. Ports & Services Health
+  if (sshdRunning && port22Listening) {
+    pushCheck(
+      'sshd_port22',
+      'services',
+      'pass',
+      'OpenSSH Server (sshd) พร้อมใช้งาน (Port 22 LISTENING)',
+      '127.0.0.1:22 เปิดรับการเชื่อมต่อแล้ว',
+    );
+  } else {
+    pushCheck(
+      'sshd_port22',
+      'services',
+      'fail',
+      `OpenSSH Server (sshd) ยังไม่พร้อม (Running=${sshdRunning}, Port22=${port22Listening})`,
+      'พอร์ต 22 ไม่เปิด จะทำให้ Cloudflare Remote SSH ขึ้น HTTP 502',
+      'รัน Setup-OneClick.bat (Run as Administrator) เพื่อติดตั้ง/ซ่อม sshd และเปิด Firewall พอร์ต 22 อัตโนมัติ',
+    );
+  }
+
+  if (dslrWebserverReachable) {
+    pushCheck(
+      'digicamcontrol_5513',
+      'services',
+      'pass',
+      'digiCamControl Webserver (พอร์ต 5513) พร้อมใช้งาน',
+      normDslrCameras.length > 0 ? `กล้อง DSLR: ${normDslrCameras.join(', ')}` : 'HTTP 200 OK',
+    );
+  } else {
+    pushCheck(
+      'digicamcontrol_5513',
+      'services',
+      mode === 'dslr' ? 'fail' : 'warn',
+      'digiCamControl Webserver (พอร์ต 5513) ไม่ได้เปิดอยู่',
+      mode === 'dslr' ? 'จำเป็นสำหรับโหมด DSLR USB' : 'ปกติหากใช้กล้อง Webcam / Capture Card',
+      'รัน Setup-OneClick.bat เพื่อติดตั้งและเปิด digiCamControl พอร์ต 5513 อัตโนมัติ',
+    );
+  }
+
+  if (bridgeReachable) {
+    pushCheck(
+      'bridge_8181',
+      'services',
+      'pass',
+      'Booth Bridge (พอร์ต 8181) กำลังทำงานปกติ',
+      'http://127.0.0.1:8181/api/readiness ตอบกลับปกติ',
+    );
+  } else {
+    pushCheck(
+      'bridge_8181',
+      'services',
+      'warn',
+      'Booth Bridge (พอร์ต 8181) ยังไม่ได้เปิดอยู่',
+      'http://127.0.0.1:8181 ไม่ตอบสนอง',
+      'ดับเบิลคลิก Start-PhotoBooth.bat เพื่อเปิด Booth Bridge และหน้าจอ Kiosk',
+    );
+  }
+
+  const safeUser =
+    typeof remoteSshUser === 'string' && /^[a-zA-Z0-9._ -]{1,64}$/.test(remoteSshUser.trim())
+      ? remoteSshUser.trim()
+      : null;
+  const cleanHost =
+    typeof remoteSshHost === 'string'
+      ? remoteSshHost
+          .trim()
+          .replace(/^https?:\/\//i, '')
+          .replace(/\/.*$/, '')
+      : null;
+  const sshCommand = cleanHost
+    ? `ssh -o ProxyCommand="cloudflared access ssh --hostname ${cleanHost}" ${
+        safeUser
+          ? safeUser.includes(' ')
+            ? `-l "${safeUser}" ${cleanHost}`
+            : `${safeUser}@${cleanHost}`
+          : cleanHost
+      }`
+    : null;
+
+  if (remoteSshRunning && cleanHost) {
+    pushCheck(
+      'remote_ssh_tunnel',
+      'services',
+      'pass',
+      `PhotoBooth-RemoteSSH 24/7 ออนไลน์ (${cleanHost})`,
+      sshCommand || cleanHost,
+    );
+  } else {
+    pushCheck(
+      'remote_ssh_tunnel',
+      'services',
+      'fail',
+      'PhotoBooth-RemoteSSH 24/7 ยังไม่ออนไลน์',
+      'ไม่พบ live hostname จาก remote-ssh-state.json',
+      'รัน Setup-OneClick.bat (Run as Administrator) เพื่อลงทะเบียนและสตาร์ตงาน PhotoBooth-RemoteSSH',
+    );
+  }
+
+  // 4. Network & Central Auth
+  if (centralReachable && boothAuthOk) {
+    pushCheck(
+      'central_auth',
+      'network',
+      versionMatch ? 'pass' : 'warn',
+      versionMatch
+        ? 'เชื่อมต่อ Central Server และยืนยัน BOOTH_TOKEN สำเร็จ'
+        : `ยืนยันตัวตนสำเร็จ แต่เวอร์ชันไม่ตรงกัน (${localVersion} vs ${centralVersion})`,
+      versionMatch ? 'HTTPS + Auth ผ่าน' : 'แนะนำรัน Update-PhotoBooth.bat เพื่ออัปเดตให้ตรงกับเซิร์ฟเวอร์กลาง',
+      versionMatch ? '' : 'ดับเบิลคลิก Update-PhotoBooth.bat หรือสั่ง OTA Push จากหน้า Admin Dashboard',
+    );
+  } else {
+    pushCheck(
+      'central_auth',
+      'network',
+      'fail',
+      centralReachable ? 'ยืนยันตัวตน BOOTH_ID / BOOTH_TOKEN ไม่ผ่าน' : 'ไม่สามารถเชื่อมต่อ Central Server (HTTPS) ได้',
+      `centralReachable=${centralReachable}, boothAuthOk=${boothAuthOk}`,
+      'ตรวจสอบอินเทอร์เน็ตและค่า CENTRAL_API_URL / BOOTH_ID / BOOTH_TOKEN ใน .env.agent',
+    );
+  }
+
+  const summary = {
+    pass: checks.filter((c) => c.status === 'pass').length,
+    warn: checks.filter((c) => c.status === 'warn').length,
+    fail: checks.filter((c) => c.status === 'fail').length,
+  };
+
+  return {
+    scannedAt,
+    summary,
+    checks,
+    cameras: {
+      webcamCount: normWebcams.length,
+      dslrUsbCount: dslrUsbDevices.length,
+      imagingCount: normImaging.length,
+      dslrWebserverReachable: Boolean(dslrWebserverReachable),
+      dslrCameras: normDslrCameras,
+      conflicts,
+    },
+    printers: {
+      totalCount: normPrinters.length,
+      physicalCount: physicalPrinters.length,
+      virtualCount: virtualPrinters.length,
+      defaultPrinter: defaultPrinter ? defaultPrinter.name : null,
+      spoolerRunning: Boolean(spoolerRunning),
+      stuckJobs: totalStuckJobs,
+    },
+    services: {
+      sshdRunning: Boolean(sshdRunning),
+      port22Listening: Boolean(port22Listening),
+      digiCamControlReachable: Boolean(dslrWebserverReachable),
+      bridgeReachable: Boolean(bridgeReachable),
+      remoteSshRunning: Boolean(remoteSshRunning),
+      remoteSshHost: cleanHost,
+      remoteSshUser: safeUser,
+    },
+    network: {
+      centralReachable: Boolean(centralReachable),
+      boothAuthOk: Boolean(boothAuthOk),
+      versionMatch: Boolean(versionMatch),
+      localVersion,
+      centralVersion,
+    },
+    sshCommand,
+  };
+}
+
 function asArray(val) {
   if (!val) return [];
   return Array.isArray(val) ? val : [val];
@@ -347,7 +732,7 @@ async function probeWindowsHardware() {
     '$webcams = @(Get-PnpDevice -Class Camera | Where-Object { $_.Status -eq "OK" } | Select-Object @{n="name";e={$_.FriendlyName}},@{n="status";e={$_.Status}},@{n="instanceId";e={$_.InstanceId}});',
     '$imaging = @(Get-PnpDevice -Class Image,WPD | Where-Object { $_.Status -eq "OK" -and $_.FriendlyName -notmatch "Scanner|Fax|MTP USB Device$" } | Select-Object @{n="name";e={$_.FriendlyName}},@{n="status";e={$_.Status}},@{n="instanceId";e={$_.InstanceId}});',
     '$printers = @(Get-CimInstance Win32_Printer | Select-Object @{n="name";e={$_.Name}},@{n="isDefault";e={[bool]$_.Default}},@{n="workOffline";e={[bool]$_.WorkOffline}},@{n="spoolerJobs";e={0}});',
-    '$procs = @(Get-Process | Where-Object { $_.ProcessName -match "^(EOSUtility|CameraControl|digiCamControl|ImagingEdge|Remote|CaptureOne|Lightroom|obs|WindowsCamera|Zoom|cpthost|Teams|ms-teams|Skype|Webex|ManyCam|SnapCamera|XSplit|DroidCam|IriunWebcam)" } | Select-Object @{n="processName";e={$_.ProcessName}},@{n="pid";e={$_.Id}},@{n="title";e={$_.MainWindowTitle}});',
+    '$procs = @(Get-Process | Where-Object { $_.ProcessName -match "^(LumaBooth|dslrBooth|EOSUtility|CameraControl|digiCamControl|ImagingEdge|Remote|CaptureOne|Lightroom|obs|WindowsCamera|Zoom|cpthost|Teams|ms-teams|Skype|Webex|ManyCam|SnapCamera|XSplit|DroidCam|IriunWebcam)" } | Select-Object @{n="processName";e={$_.ProcessName}},@{n="pid";e={$_.Id}},@{n="title";e={$_.MainWindowTitle}});',
     '@{ webcams = $webcams; imagingDevices = $imaging; printers = $printers; processes = $procs } | ConvertTo-Json -Depth 4 -Compress',
   ].join(' ');
 

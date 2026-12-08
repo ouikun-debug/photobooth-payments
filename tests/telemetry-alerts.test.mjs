@@ -16,6 +16,7 @@ import {
   isVirtualPrinterName,
   identifyCameraConflictProcesses,
   analyzeHardwareSnapshot,
+  evaluateDiagnosticScorecard,
 } from '../src/bridge/diagnostics.mjs';
 
 const ADMIN_TOKEN = 'telemetry-test-admin-token-0123456789abcdef';
@@ -653,10 +654,205 @@ test('heartbeat persists sanitized hardwareInventory with RBAC isolation and cam
       .get();
     assert.equal(resolvedInc.status, 'resolved');
     assert.equal(resolvedInc.resolved_by, 'auto_recovery');
+
+    // 4. POST /api/booths/:id/diagnostics persists lastDiagnostics without clobbering cloudflareTunnel/hardwareInventory,
+    //    records doctor_audit_failed telemetry on FAIL, and enforces booth/tenant isolation
+    const remoteRes = await fetch(`${baseUrl}/api/booths/booth-hw-a/remote-access`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothTokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        running: true,
+        hostname: 'booth-a-ssh.trycloudflare.com',
+        windowsUsername: 'LHOB PHON',
+        mode: 'quick',
+      }),
+    });
+    assert.equal(remoteRes.status, 200);
+
+    // 4a. Unauthenticated & cross-booth token must be rejected
+    const diagUnauth = await fetch(`${baseUrl}/api/booths/booth-hw-a/diagnostics`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ summary: { pass: 1, warn: 0, fail: 0 } }),
+    });
+    assert.equal(diagUnauth.status, 401);
+
+    const diagWrongBooth = await fetch(`${baseUrl}/api/booths/booth-hw-b/diagnostics`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothTokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ summary: { pass: 1, warn: 0, fail: 0 } }),
+    });
+    assert.equal(diagWrongBooth.status, 401);
+
+    // 4b. Valid diagnostics scorecard with FAIL persists lastDiagnostics, keeps cloudflareTunnel & hardwareInventory, logs doctor_audit_failed
+    const failingScorecard = evaluateDiagnosticScorecard({
+      cameraMode: 'dslr',
+      webcams: [{ name: 'Integrated Webcam', status: 'OK' }],
+      imagingDevices: [{ name: 'Nikon D5600', status: 'OK' }],
+      dslrWebserverReachable: false,
+      dslrCameras: [],
+      printers: [
+        { name: 'DNP DS-RX1HS', isDefault: true, workOffline: false },
+        { name: 'Microsoft Print to PDF', isDefault: false, workOffline: false },
+      ],
+      spoolerRunning: true,
+      stuckPrintJobs: 2,
+      processes: [{ name: 'LumaBooth', pid: 4412 }],
+      sshdRunning: false,
+      port22Listening: false,
+      bridgeReachable: true,
+      remoteSshRunning: true,
+      remoteSshHost: 'booth-a-ssh.trycloudflare.com',
+      remoteSshUser: 'LHOB PHON',
+      centralReachable: true,
+      boothAuthOk: true,
+      versionMatch: true,
+      localVersion: '1.2.21',
+      centralVersion: '1.2.21',
+    });
+
+    const diagRes = await fetch(`${baseUrl}/api/booths/booth-hw-a/diagnostics`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothTokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...failingScorecard, source: 'provision_all' }),
+    });
+    assert.equal(diagRes.status, 200);
+    const diagBody = await diagRes.json();
+    assert.equal(diagBody.ok, true);
+    assert.ok(diagBody.summary.fail >= 1);
+
+    const ownerAAfterDiag = await (
+      await fetch(`${baseUrl}/api/admin/booths`, { headers: { Cookie: ownerACookie } })
+    ).json();
+    const listAfter = Array.isArray(ownerAAfterDiag) ? ownerAAfterDiag : ownerAAfterDiag.booths;
+    const boothAfter = listAfter.find((b) => b.id === 'booth-hw-a');
+    assert.ok(boothAfter.hardwareStatus.lastDiagnostics, 'lastDiagnostics should be persisted');
+    assert.equal(boothAfter.hardwareStatus.lastDiagnostics.source, 'provision_all');
+    assert.equal(boothAfter.hardwareStatus.lastDiagnostics.summary.fail, failingScorecard.summary.fail);
+    assert.equal(
+      boothAfter.hardwareStatus.cloudflareTunnel.remoteUrl,
+      'https://booth-a-ssh.trycloudflare.com',
+      'diagnostics POST must NOT clobber cloudflareTunnel',
+    );
+    assert.equal(
+      boothAfter.hardwareStatus.cloudflareTunnel.remoteSshUser,
+      'LHOB PHON',
+      'diagnostics POST must preserve cloudflareTunnel.remoteSshUser',
+    );
+    assert.equal(
+      boothAfter.hardwareStatus.hardwareInventory.cameras.webcamCount,
+      1,
+      'diagnostics POST must NOT clobber hardwareInventory',
+    );
+
+    const failEvent = db
+      .prepare(
+        `SELECT code, severity FROM booth_events WHERE booth_id = 'booth-hw-a' AND code = 'doctor_audit_failed'`,
+      )
+      .get();
+    assert.ok(failEvent, 'doctor_audit_failed telemetry event should be recorded when fail > 0');
+    assert.equal(failEvent.severity, 'error');
   } finally {
     app.closeRateLimiters();
     server.close();
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('evaluateDiagnosticScorecard audits cameras, DSLR PTP, conflicts (LumaBooth/dslrBooth), printers, ports 22/5513/8181, mismatch, and quoted SSH command', () => {
+  // 1. Healthy DSLR booth with username containing spaces ("LHOB PHON")
+  const healthy = evaluateDiagnosticScorecard({
+    cameraMode: 'dslr',
+    webcams: [{ name: 'Logitech C920', status: 'OK' }],
+    imagingDevices: [{ name: 'Nikon D5600', status: 'OK' }],
+    dslrWebserverReachable: true,
+    dslrCameras: ['Nikon D5600 (SN:12345)'],
+    printers: [
+      { name: 'DNP DS-RX1HS', isDefault: true, workOffline: false },
+      { name: 'Microsoft Print to PDF', isDefault: false, workOffline: false },
+      { name: 'OneNote (Desktop)', isDefault: false, workOffline: false },
+    ],
+    spoolerRunning: true,
+    stuckPrintJobs: 0,
+    processes: [],
+    sshdRunning: true,
+    port22Listening: true,
+    bridgeReachable: true,
+    remoteSshRunning: true,
+    remoteSshHost: 'demo-booth.trycloudflare.com',
+    remoteSshUser: 'LHOB PHON',
+    centralReachable: true,
+    boothAuthOk: true,
+    versionMatch: true,
+    localVersion: '1.2.21',
+    centralVersion: '1.2.21',
+  });
+
+  assert.equal(healthy.summary.fail, 0);
+  assert.equal(healthy.summary.warn, 0);
+  assert.ok(healthy.summary.pass >= 9);
+  assert.equal(healthy.cameras.webcamCount, 1);
+  assert.equal(healthy.cameras.dslrUsbCount, 1);
+  assert.equal(healthy.cameras.dslrCameras.length, 1);
+  assert.equal(healthy.printers.totalCount, 3);
+  assert.equal(healthy.printers.physicalCount, 1);
+  assert.equal(healthy.printers.virtualCount, 2);
+  assert.equal(healthy.printers.defaultPrinter, 'DNP DS-RX1HS');
+  assert.equal(
+    healthy.sshCommand,
+    'ssh -o ProxyCommand="cloudflared access ssh --hostname demo-booth.trycloudflare.com" -l "LHOB PHON" demo-booth.trycloudflare.com',
+  );
+
+  // 2. Broken/conflicted booth: DSLR attached in webrtc mode, LumaBooth + dslrBooth + ms-teams locking USB/webcam,
+  //    Spooler stopped + stuck jobs, sshd/port 22 down, version mismatch
+  const conflicted = evaluateDiagnosticScorecard({
+    cameraMode: 'webrtc',
+    webcams: [{ name: 'HD Webcam', status: 'OK' }],
+    imagingDevices: [{ name: 'Canon EOS R50', status: 'OK' }],
+    dslrWebserverReachable: false,
+    dslrCameras: [],
+    printers: [{ name: 'Microsoft Print to PDF', isDefault: true, workOffline: false }],
+    spoolerRunning: false,
+    stuckPrintJobs: 3,
+    processes: [
+      { name: 'LumaBooth', pid: 1001 },
+      { name: 'dslrBooth', pid: 1002 },
+      { name: 'ms-teams', pid: 1003 },
+    ],
+    sshdRunning: false,
+    port22Listening: false,
+    bridgeReachable: false,
+    remoteSshRunning: false,
+    remoteSshHost: '',
+    remoteSshUser: 'Booth User',
+    centralReachable: false,
+    boothAuthOk: false,
+    versionMatch: false,
+    localVersion: '1.2.20',
+    centralVersion: '1.2.21',
+  });
+
+  const byId = Object.fromEntries(conflicted.checks.map((c) => [c.id, c]));
+  assert.equal(byId.camera_conflicts.status, 'fail');
+  assert.match(byId.camera_conflicts.detail, /PID 1001/);
+  assert.match(byId.camera_conflicts.detail, /PID 1002/);
+  assert.match(byId.camera_conflicts.detail, /PID 1003/);
+  assert.equal(byId.camera_mode_mismatch.status, 'warn');
+  assert.equal(byId.printers_inventory.status, 'warn');
+  assert.equal(byId.print_spooler.status, 'fail');
+  assert.equal(byId.sshd_port22.status, 'fail');
+  assert.equal(byId.bridge_8181.status, 'warn');
+  assert.equal(byId.remote_ssh_tunnel.status, 'fail');
+  assert.equal(byId.central_auth.status, 'fail');
+  assert.equal(
+    conflicted.summary.pass + conflicted.summary.warn + conflicted.summary.fail,
+    conflicted.checks.length,
+  );
+  assert.ok(conflicted.summary.fail >= 5);
+  assert.ok(
+    conflicted.checks
+      .filter((c) => c.status !== 'pass')
+      .every((c) => typeof c.fixHint === 'string' && c.fixHint.length > 0),
+  );
 });

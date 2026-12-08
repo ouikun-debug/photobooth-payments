@@ -278,45 +278,63 @@ try {
   Remove-Item Env:\PB_BOOTH_TOKEN -ErrorAction SilentlyContinue
   Remove-Item Env:\PB_INSTALL_CODE -ErrorAction SilentlyContinue
 
-  # 6. Auto-setup: Auto-Start shortcut + install cloudflared + OpenSSH Server (sshd) + Firewall 22 + 24/7 PhotoBooth-RemoteSSH
+  # 6. True One-Click ProvisionAll: Node 22 + OpenSSH (sshd + Port 22 + Support Keys) + digiCamControl (5513) + 24/7 PhotoBooth-RemoteSSH + Power/USB tuning + Auto-Start + Full System Doctor
   $BootstrapPath = Join-Path $InstallDir "scripts\windows-bootstrap.ps1"
   $IsAdmin = $false
   try {
     $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   } catch {}
 
+  $HandoffFile = $null
   try {
     Set-Location $InstallDir
     $env:PB_AUTO_INSTALL = "1"
     if ($IsAdmin) {
-      Write-Host "  [INFO] Running as Administrator - installing Node.js, cloudflared, OpenSSH Server (sshd), Firewall port 22, and 24/7 Remote SSH..." -ForegroundColor Cyan
-      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BootstrapPath -Action InstallAutoStart -AutoInstall
+      Write-Host "  [INFO] Running as Administrator - executing One-Click ProvisionAll + Full System Doctor..." -ForegroundColor Cyan
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BootstrapPath -Action ProvisionAll -AutoInstall
     } else {
-      Write-Host "  [INFO] Requesting Administrator permission (UAC) to install OpenSSH Server (sshd), Firewall port 22, cloudflared, and 24/7 Remote SSH..." -ForegroundColor Cyan
+      Write-Host "  [INFO] Requesting Administrator permission (UAC) for One-Click ProvisionAll (sshd, Firewall 22, digiCamControl, cloudflared, 24/7 Remote SSH, USB tuning)..." -ForegroundColor Cyan
       $ElevatedOk = $false
       try {
+        # Write temporary secure env handoff file (deleted immediately after elevated bootstrap reads it)
+        $HandoffFile = Join-Path $env:TEMP ("pb-uac-handoff-" + [Guid]::NewGuid().ToString("N") + ".json")
+        $HandoffJson = (@{
+          PB_BOOTH_ID    = $BoothId
+          PB_BOOTH_TOKEN = $BoothToken
+          PB_INSTALL_DIR = $InstallDir
+          PB_CENTRAL_URL = $CentralUrl
+        } | ConvertTo-Json -Compress)
+        [System.IO.File]::WriteAllText($HandoffFile, $HandoffJson, $Utf8NoBom)
+        try {
+          & icacls.exe $HandoffFile /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" /grant "$($env:USERNAME):F" 2>$null | Out-Null
+        } catch {}
+
         $AdminProc = Start-Process -FilePath "powershell.exe" `
-          -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$BootstrapPath`"", "-Action", "InstallAutoStart", "-AutoInstall" `
+          -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$BootstrapPath`"", "-Action", "ProvisionAll", "-AutoInstall", "-HandoffFile", "`"$HandoffFile`"" `
           -WorkingDirectory $InstallDir `
           -Verb RunAs `
           -Wait `
           -PassThru
         if ($AdminProc -and $AdminProc.ExitCode -eq 0) {
           $ElevatedOk = $true
-          Write-Host "  [OK]   Elevated setup completed (OpenSSH Server + cloudflared + 24/7 Remote SSH + Auto-Start)" -ForegroundColor Green
+          Write-Host "  [OK]   One-Click elevated ProvisionAll completed (sshd + digiCamControl + 24/7 Remote SSH + Power/USB tuning + Doctor)" -ForegroundColor Green
         } else {
           $code = if ($AdminProc) { $AdminProc.ExitCode } else { -1 }
           Write-Host "  [WARN] Elevated setup exited with code $code - running fallback user-level setup..." -ForegroundColor Yellow
         }
       } catch {
-        Write-Host "  [WARN] UAC elevation was declined or unavailable ($($_.Exception.Message)) - sshd requires Admin; running user-level setup..." -ForegroundColor Yellow
+        Write-Host "  [WARN] UAC elevation was declined or unavailable ($($_.Exception.Message)) - sshd/firewall require Admin; running user-level setup..." -ForegroundColor Yellow
+      } finally {
+        if ($HandoffFile -and (Test-Path $HandoffFile)) {
+          Remove-Item $HandoffFile -Force -ErrorAction SilentlyContinue
+        }
       }
       if (-not $ElevatedOk) {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BootstrapPath -Action InstallAutoStart -AutoInstall
       }
     }
   } catch {
-    Write-Host "  [WARN] Auto-Start / RemoteSSH setup had a warning: $($_.Exception.Message)" -ForegroundColor Yellow
+    Write-Host "  [WARN] ProvisionAll / RemoteSSH setup had a warning: $($_.Exception.Message)" -ForegroundColor Yellow
   }
 
   # Print concise Remote SSH / sshd verification summary before launching Kiosk

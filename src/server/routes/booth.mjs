@@ -163,7 +163,7 @@ export function createBoothRouter({
       typeof body.sshdStatus === 'string' && body.sshdStatus.trim()
         ? body.sshdStatus.trim().slice(0, 32)
         : null;
-    const sshUser = sanitizeCfSshUser(body.sshUser ?? body.remoteSshUser);
+    const sshUser = sanitizeCfSshUser(body.sshUser ?? body.remoteSshUser ?? body.windowsUsername);
     const error =
       typeof body.error === 'string' && body.error.trim() ? body.error.trim().slice(0, 200) : null;
     const updatedAt =
@@ -467,6 +467,78 @@ export function createBoothRouter({
       if (outcome.incidentId) incidentsTouched += 1;
     }
     return res.status(202).json({ ok: true, accepted, incidentsTouched });
+  });
+
+  // --- Full-System Doctor / ProvisionAll Diagnostic Scorecard Ingestion ---
+  const saveDiagnosticsReport = db.transaction((boothId, report) => {
+    const row = db.prepare(`SELECT status_json FROM booths WHERE id = ?`).get(boothId);
+    const currentStatus = parseJsonSafe(row?.status_json || '{}', {}) || {};
+    const nextStatus = {
+      ...currentStatus,
+      lastDiagnostics: report,
+    };
+    db.prepare(`UPDATE booths SET status_json = ? WHERE id = ?`).run(JSON.stringify(nextStatus), boothId);
+    return report;
+  });
+
+  router.post('/diagnostics', (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawSummary = body.summary && typeof body.summary === 'object' ? body.summary : {};
+    const passCount = Math.max(0, Number(rawSummary.pass || 0) || 0);
+    const warnCount = Math.max(0, Number(rawSummary.warn || 0) || 0);
+    const failCount = Math.max(0, Number(rawSummary.fail || 0) || 0);
+    const rawChecks = Array.isArray(body.checks) ? body.checks.slice(0, 40) : [];
+    const checks = rawChecks.map((c) => ({
+      id: String(c?.id || 'check').slice(0, 64),
+      category: String(c?.category || 'general').slice(0, 32),
+      status: ['pass', 'warn', 'fail'].includes(String(c?.status || '').toLowerCase())
+        ? String(c.status).toLowerCase()
+        : 'warn',
+      title: String(c?.title || '').slice(0, 200),
+      detail: String(c?.detail || '').slice(0, 320),
+      fixHint: String(c?.fixHint || '').slice(0, 320),
+    }));
+
+    const report = {
+      scannedAt:
+        typeof body.scannedAt === 'string' && body.scannedAt.trim()
+          ? body.scannedAt.trim().slice(0, 40)
+          : nowIso(),
+      receivedAt: nowIso(),
+      source: String(body.source || 'doctor').slice(0, 32),
+      summary: { pass: passCount, warn: warnCount, fail: failCount },
+      checks,
+      cameras: body.cameras && typeof body.cameras === 'object' ? body.cameras : null,
+      printers: body.printers && typeof body.printers === 'object' ? body.printers : null,
+      services: body.services && typeof body.services === 'object' ? body.services : null,
+    };
+
+    saveDiagnosticsReport(req.booth.id, report);
+
+    if (alertEngine && failCount > 0) {
+      const failedTitles = checks
+        .filter((c) => c.status === 'fail')
+        .map((c) => c.title)
+        .filter(Boolean)
+        .slice(0, 4)
+        .join(' | ');
+      alertEngine.recordBoothEvent({
+        boothId: req.booth.id,
+        ownerId: req.booth.owner_id || null,
+        boothName: req.booth.name,
+        category: 'hardware',
+        severity: 'error',
+        code: 'doctor_audit_failed',
+        message: failedTitles || `Doctor audit reported ${failCount} failure(s)`,
+        metadata: { summary: report.summary },
+      });
+    }
+
+    return res.status(200).json({
+      ok: true,
+      serverTime: nowIso(),
+      summary: report.summary,
+    });
   });
 
   // --- Remote Booth Config + Categories + Frames ---

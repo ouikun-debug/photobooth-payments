@@ -166,22 +166,28 @@ ssh bsm "mkdir -p /root/backups && docker run --rm -v photobooth-payments_photob
 irm "https://photobooth.betweensunandmoon.coffee/install.ps1?code=PB-XXXX-XXXX" | iex
 ```
 
-สคริปต์จะทำงานให้อัตโนมัติครบทุกขั้นตอนโดยไม่ต้องกดยืนยันซ้ำ:
+สคริปต์จะทำงานให้อัตโนมัติครบทุกขั้นตอนแบบ **One-Click ProvisionAll (Idempotent — รันซ้ำได้ตลอด)** โดยไม่ต้องตั้งค่าเอง:
 1. ถามแค่ **ชื่อตู้ (Booth Name)** ช่องเดียว (หรือใช้ `.env.agent` เดิมอัตโนมัติหากเป็นการติดตั้งทับเครื่องเดิม) แล้วเรียก `POST /api/public/booths/provision` สร้าง `BOOTH_ID` + `BOOTH_TOKEN` (สิทธิ์เฉพาะเครื่องเดียว ไม่มีคีย์เซิร์ฟเวอร์)
-2. ดาวน์โหลดชุดติดตั้งล่าสุดจาก `https://photobooth.betweensunandmoon.coffee/api/booths/<id>/releases/...` พร้อมตรวจ **SHA-256 Checksum** ก่อนแตกไฟล์
-3. แตกไฟล์ลง `C:\photobooth-payments`, เรียก `Unblock-File`, และสร้าง `.env.agent` แบบ UTF-8 without BOM
-4. ลงทะเบียนงาน **`PhotoBooth-RemoteSSH`** (24/7 SSH Tunnel) และเปิด `Start-PhotoBooth.bat` (ติดตั้ง Node.js 22 LTS ให้อัตโนมัติถ้ายังไม่มี ผ่าน `winget` หรือ `.msi` ตรงจาก `nodejs.org`) ทันที
+2. ดาวน์โหลดชุดติดตั้งล่าสุดจาก `https://photobooth.betweensunandmoon.coffee/api/booths/<id>/releases/...` พร้อมตรวจ **SHA-256 Checksum**, แตกไฟล์ลง `C:\photobooth-payments`, เรียก `Unblock-File`, และเขียน `.env.agent` แบบ UTF-8 without BOM
+3. **ขอสิทธิ์ UAC (Administrator) อัตโนมัติครั้งเดียว** (ส่งผ่าน `PB_BOOTH_ID`/`PB_BOOTH_TOKEN`/`PB_INSTALL_DIR`/`PB_CENTRAL_URL` ผ่าน temporary `-HandoffFile` ที่ลบทิ้งทันทีหลังอ่าน) แล้วรัน `-Action ProvisionAll -AutoInstall` ครบ 6 ขั้นตอน:
+   - ติดตั้ง/ตรวจ **Node.js 22 LTS** + Bridge dependencies (`express`)
+   - ติดตั้ง/ซ่อม **OpenSSH Server (`sshd`)** + เปิด Firewall TCP `22` + เขียน **`SUPPORT_SSH_PUBLIC_KEYS`** (Public Key เท่านั้น) ลง `C:\ProgramData\ssh\administrators_authorized_keys` (ล็อกสิทธิ์ `icacls`) + ยืนยัน `127.0.0.1:22 LISTENING`
+   - ติดตั้ง **`digiCamControl`** (`dukus.digiCamControl` via `winget` หรือ direct installer), ตั้งค่า `C:\ProgramData\digiCamControl\settings.xml` (`UseWebserver=true`, `WebserverPort=5513`, `StartMinimized=true`), เปิด `/minimized` และตรวจ `http://127.0.0.1:5513/?slc=list&param1=cameras` (`HTTP 200`)
+   - ลงทะเบียน **`PhotoBooth-RemoteSSH`** (`ONSTART`, `SYSTEM`, `RestartCount=999`) เปิด 24/7 Cloudflare SSH Tunnel แยกอิสระจาก Kiosk/Bridge
+   - ปรับแต่ง **Windows Kiosk Stability Tuning**: ตั้ง Power Plan เป็น **High Performance**, ปิด Sleep/Hibernate/Disk spin-down บน AC, และ **ปิด USB Selective Suspend** (AC/DC) ป้องกันกล้อง DSLR/ปริ้นเตอร์หลุด + ลงทะเบียน Kiosk Auto-Start
+   - รัน **Full-System Diagnostic Engine (`Invoke-Doctor`)** อัตโนมัติ แสดง Scorecard `[PASS]/[WARN]/[FAIL]` ภาษาไทยพร้อมวิธีแก้ และส่งรายงาน JSON ขึ้น `POST /api/booths/:id/diagnostics`
 
 ### 4.2 ไฟล์ One-Click ที่มีในโฟลเดอร์เครื่องตู้ Windows
 
 | ไฟล์ | หน้าที่ |
 |---|---|
+| **`Setup-OneClick.bat`** | **ติดตั้ง/ซ่อมระบบครบวงจร 1 คลิก (`-Action ProvisionAll`)** — ขอสิทธิ์ UAC อัตโนมัติ, ตรวจ Node 22 + `.env.agent`, ซ่อม `sshd` + Firewall 22 + Support SSH Keys, ติดตั้ง/เปิด `digiCamControl` พอร์ต `5513`, ลงทะเบียน `PhotoBooth-RemoteSSH` 24/7, ปิด Sleep/USB Selective Suspend, ตั้ง Kiosk Auto-Start และรัน Doctor Scorecard ปิดท้าย (Idempotent รันซ้ำได้ตลอด) |
 | **`Start-PhotoBooth.bat`** | **ดับเบิลคลิกเปิดตู้** — ตรวจ/ติดตั้ง Node.js 22, Wizard ตั้งค่าครั้งแรก, เช็กเวอร์ชัน, ปิดโปรเซสค้างพอร์ต `8181`, สตาร์ต Bridge พร้อม Watchdog รีสตาร์ตเอง และเปิด Chrome/Edge เต็มจอ `--kiosk` |
 | **`Update-PhotoBooth.bat`** | **อัปเดตผ่าน Domain OTA (SHA-256 + Auto-Rollback)** — ดึงเวอร์ชันล่าสุดจากโดเมนด้วย `BOOTH_TOKEN` (ห้ามอัปเดตระหว่างลูกค้ากำลังถ่าย), แบ็กอัปเวอร์ชันเดิมลง `data\backup-prev\`, สลับไฟล์โดยไม่แตะ `.env.agent`/`data\bridge\`, ทดสอบสตาร์ต 15 วิ ถ้าพังจะ **Rollback กลับเวอร์ชันเดิมอัตโนมัติ** (รองรับ Git/USB ZIP เป็นโหมดสำรอง) |
 | **`Setup-CustomerCloudflare.bat`** | **ผูก Cloudflare Tunnel ของลูกค้าเอง (Zero-Trust Isolation)** — ติดตั้ง `cloudflared` และลงทะเบียนเป็น Windows Service ด้วย Tunnel Token จาก **บัญชี Cloudflare ของลูกค้าเองเท่านั้น** ไม่มีสิทธิ์และไม่ยุ่งกับบัญชี `betweensunandmoon.coffee` ของเรา |
-| **`Doctor-PhotoBooth.bat`** | **ตรวจสุขภาพเครื่องตู้ 1 คลิก** — เช็ก Windows edition/build, Arch, Node.js, Git, Chrome/Edge, `.env.agent`, ยิงทดสอบ `BOOTH_TOKEN`, เทียบเวอร์ชัน, ตรวจกล้อง USB, ปริ้นเตอร์ และ digiCamControl |
-| **`Install-AutoStart.bat`** | สร้างหรือยกเลิกทางลัดใน `shell:startup` ให้เปิด Kiosk อัตโนมัติทุกครั้งที่เปิดเครื่อง Windows |
-| **`Stop-PhotoBooth.bat`** | ปิดหน้าจอ Kiosk และหยุด Booth Bridge อย่างปลอดภัยในคลิกเดียว |
+| **`Doctor-PhotoBooth.bat`** | **ตรวจสุขภาพเครื่องตู้เต็มระบบ 1 คลิก (`Full System Diagnostic Scorecard`)** — ตรวจนับกล้อง Webcam + DSLR USB PTP + digiCamControl `5513`, จับโปรเซสแย่งกล้อง (`LumaBooth`/`dslrBooth`/`EOSUtility`/`Lightroom`/`CaptureOne`/`ms-teams`) พร้อม PID, จับ Config Mismatch, นับเครื่องพิมพ์จริง/จำลอง + Default + Print Spooler + คิวค้าง, ตรวจพอร์ต `22`/`5513`/`8181` + `PhotoBooth-RemoteSSH`, ตรวจ Central Auth/Version + คำสั่ง SSH, พิมพ์สรุป `PASS | WARN | FAIL` พร้อมวิธีแก้ 1 บรรทัด และส่ง JSON ขึ้นเซิร์ฟเวอร์กลาง (`POST /api/booths/:id/diagnostics`) |
+| **`Install-AutoStart.bat`** | สร้างหรือยกเลิกทางลัดใน `shell:startup` (หรือ `CommonStartup` เมื่อเป็น Admin) ให้เปิด Kiosk อัตโนมัติทุกครั้งที่เปิดเครื่อง Windows |
+| **`Stop-PhotoBooth.bat`** | ปิดหน้าจอ Kiosk และหยุด Booth Bridge อย่างปลอดภัยในคลิกเดียว (ไม่แตะและไม่ตัด `PhotoBooth-RemoteSSH` 24/7) |
 
 ---
 

@@ -60,6 +60,7 @@ const versionInfo = {
 
 // 4. Copy ONLY Windows Booth files (never copy .env, server code, SQLite, or secrets)
 const filesToCopy = [
+  'Setup-OneClick.bat',
   'Start-PhotoBooth.bat',
   'Update-PhotoBooth.bat',
   'Doctor-PhotoBooth.bat',
