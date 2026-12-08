@@ -35,7 +35,9 @@ $LogDir   = Join-Path $RepoRoot "logs"
 $LogFile  = Join-Path $LogDir "remote-ssh-tunnel.log"
 $MaxLogBytes = 2097152 # 2 MB rotation threshold
 $BackoffSeconds = @(5, 15, 30)
-$KeepaliveIntervalSec = 120
+# Poll Central every 30s (even while reconnecting) so pendingRemoteCommand / stale OTA recovery stay responsive.
+$KeepaliveIntervalSec = 30
+$OtaLockStaleSeconds = 600
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $OpenSshHealPath = Join-Path $PSScriptRoot "openssh-heal.ps1"
@@ -123,6 +125,8 @@ function Normalize-Hostname([string]$Raw) {
 
 function Find-CloudflaredExe {
   $candidates = @(
+    # Prefer dedicated RemoteSSH binary so Bridge/OTA can replace bin\cloudflared.exe without locking this process.
+    (Join-Path $RepoRoot "bin\cloudflared-remote-ssh.exe"),
     (Join-Path $RepoRoot "bin\cloudflared.exe"),
     (Join-Path $env:ProgramFiles "cloudflared\cloudflared.exe"),
     (Join-Path ${env:ProgramFiles(x86)} "cloudflared\cloudflared.exe"),
@@ -561,6 +565,72 @@ function Send-RemoteCommandResult {
   }
 }
 
+function Test-LocalPortListening([int]$Port) {
+  try {
+    $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop
+    if ($conns) { return $true }
+  } catch {
+    try {
+      $lines = netstat -ano | Select-String ":$Port\s+.*LISTENING"
+      if ($lines) { return $true }
+    } catch {}
+  }
+  return $false
+}
+
+function Start-KioskFromWatchdog {
+  $startBat = Join-Path $RepoRoot "Start-PhotoBooth.bat"
+  $bootstrap = Join-Path $RepoRoot "scripts\windows-bootstrap.ps1"
+  if (Test-Path $startBat) {
+    Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$startBat`"" -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
+    return $true
+  }
+  if (Test-Path $bootstrap) {
+    Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$bootstrap`"", "-Action", "Start" -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
+    return $true
+  }
+  throw "Start-PhotoBooth.bat / windows-bootstrap.ps1 missing"
+}
+
+function Invoke-StaleOtaLockRecovery {
+  param(
+    [hashtable]$EnvMap,
+    [string]$DataDir
+  )
+  $lockPath = Join-Path $DataDir "ota-lock.json"
+  if (-not (Test-Path $lockPath)) { return $false }
+  try {
+    $lock = Get-Content $lockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $updatedAt = $null
+    if ($lock.updatedAt) {
+      try { $updatedAt = [DateTime]::Parse([string]$lock.updatedAt).ToUniversalTime() } catch {}
+    }
+    if (-not $updatedAt) {
+      try { $updatedAt = (Get-Item $lockPath).LastWriteTimeUtc } catch {}
+    }
+    if (-not $updatedAt) { return $false }
+    $ageSec = ((Get-Date).ToUniversalTime() - $updatedAt).TotalSeconds
+    if ($ageSec -lt $OtaLockStaleSeconds) { return $false }
+
+    $port = 8181
+    if ($EnvMap["LOCAL_PORT"]) {
+      try { $port = [int]$EnvMap["LOCAL_PORT"] } catch { $port = 8181 }
+    }
+    if (Test-LocalPortListening $port) {
+      Write-WatchdogLog "INFO" "ota-lock stale (${ageSec}s) but port $port listening — leaving lock for Bridge"
+      return $false
+    }
+
+    Write-WatchdogLog "WARN" "ota-lock stale (${ageSec}s) and port $port closed — starting Start-PhotoBooth.bat (OTA stale-recovered)"
+    Start-KioskFromWatchdog | Out-Null
+    try { Remove-Item $lockPath -Force -ErrorAction SilentlyContinue } catch {}
+    return $true
+  } catch {
+    Write-WatchdogLog "WARN" "ota-lock stale recovery failed: $($_.Exception.Message)"
+    return $false
+  }
+}
+
 function Invoke-WatchdogPendingRemoteCommand {
   param(
     [hashtable]$EnvMap,
@@ -597,15 +667,7 @@ function Invoke-WatchdogPendingRemoteCommand {
     }
 
     if ($cmd -eq "restart_kiosk") {
-      $startBat = Join-Path $RepoRoot "Start-PhotoBooth.bat"
-      $bootstrap = Join-Path $RepoRoot "scripts\windows-bootstrap.ps1"
-      if (Test-Path $startBat) {
-        Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$startBat`"" -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
-      } elseif (Test-Path $bootstrap) {
-        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$bootstrap`"", "-Action", "Start" -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
-      } else {
-        throw "Start-PhotoBooth.bat / windows-bootstrap.ps1 missing"
-      }
+      Start-KioskFromWatchdog | Out-Null
       Send-RemoteCommandResult -EnvMap $EnvMap -CommandId $cmdId -Status "succeeded" -Ok:$true `
         -Summary "Started Booth Bridge/Kiosk from PhotoBooth-RemoteSSH (Bridge was stale)" `
         -Details @{ via = "remote_ssh_watchdog"; preservedRemoteSsh = $true }
@@ -741,6 +803,19 @@ while ($true) {
     continue
   }
 
+  # Ensure dedicated RemoteSSH binary exists (do not share locked handles with Bridge web tunnel).
+  try {
+    $remoteCf = Join-Path $RepoRoot "bin\cloudflared-remote-ssh.exe"
+    if ($cfExe -notlike "*cloudflared-remote-ssh*" -and (Test-Path $cfExe)) {
+      if (-not (Test-Path $remoteCf)) {
+        Ensure-Dir (Join-Path $RepoRoot "bin")
+        Copy-Item -Path $cfExe -Destination $remoteCf -Force
+        Unblock-File -Path $remoteCf -ErrorAction SilentlyContinue
+      }
+      if (Test-Path $remoteCf) { $cfExe = $remoteCf }
+    }
+  } catch {}
+
   $sshToken = if ($envMap["CF_SSH_TUNNEL_TOKEN"]) { $envMap["CF_SSH_TUNNEL_TOKEN"].Trim() } else { "" }
   $isNamed = [bool]$sshToken
   $mode = if ($isNamed) { "named" } else { "quick" }
@@ -871,24 +946,30 @@ while ($true) {
         }
       }
 
-      # Periodic keepalive refresh (updates sshd status, sshUser, support SSH keys, state timestamp, and Central report)
-      if ($isConnected -and ((Get-Date) - $lastReportAt).TotalSeconds -ge $KeepaliveIntervalSec) {
+      # Periodic keepalive / command poll (every 30s) even before tunnel reports connected,
+      # so pendingRemoteCommand and stale ota-lock recovery stay available during reconnect.
+      if (((Get-Date) - $lastReportAt).TotalSeconds -ge $KeepaliveIntervalSec) {
         $sshdInfo = Ensure-SshdRunning
         $sshdStatus = $sshdInfo.status
         $sshdError = $sshdInfo.error
+        $sshdMode = if ($sshdInfo.sshdMode) { [string]$sshdInfo.sshdMode } else { $sshdMode }
         $sshUser = Find-WindowsSshUser $envMap
-        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
-        Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
+        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $isConnected -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
+        Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $isConnected -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
         $lastReportAt = Get-Date
+        try { Invoke-StaleOtaLockRecovery -EnvMap $envMap -DataDir $dataDir | Out-Null } catch {}
 
         # Safe self-reload after OTA if script changed on disk AND Port 22 is closed (zero active SSH sessions)
-        if ($scriptMtimeUtc -and $PSCommandPath -and (Test-Path $PSCommandPath) -and -not (Test-LocalSshPort22)) {
+        if ($scriptMtimeUtc -and $PSCommandPath -and (Test-Path $PSCommandPath)) {
           try {
             $curMtime = (Get-Item $PSCommandPath).LastWriteTimeUtc
             if ($curMtime -ne $scriptMtimeUtc) {
-              Write-WatchdogLog "INFO" "Detected updated remote-ssh-tunnel.ps1 while Port 22 is closed - exiting for Scheduled Task reload"
-              try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-              exit 0
+              if (-not (Test-LocalSshPort22)) {
+                Write-WatchdogLog "INFO" "Detected updated remote-ssh-tunnel.ps1 while Port 22 is closed - exiting for Scheduled Task reload"
+                try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+                exit 0
+              }
+              Write-WatchdogLog "INFO" "deferred_reload: updated remote-ssh-tunnel.ps1 on disk but Port 22 is open — keeping SSH session alive"
             }
           } catch {}
         }
@@ -922,6 +1003,12 @@ while ($true) {
       if ($proc) { $proc.Dispose() }
     } catch {}
   }
+
+  # While reconnecting, keep polling Central for pendingRemoteCommand / stale OTA recovery.
+  try { Invoke-StaleOtaLockRecovery -EnvMap $envMap -DataDir $dataDir | Out-Null } catch {}
+  try {
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage "reconnecting" -SshdMode $sshdMode
+  } catch {}
 
   $idx = [Math]::Min([Math]::Max($failCount - 1, 0), $BackoffSeconds.Length - 1)
   $delaySec = $BackoffSeconds[$idx]

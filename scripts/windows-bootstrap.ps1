@@ -51,7 +51,13 @@ try {
   } catch {}
 }
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+# Prefer PHOTOBOOTH_REPO_ROOT so OTA can spawn a TEMP copy of this script without resolving
+# RepoRoot from $PSScriptRoot\.. (which would point at %TEMP%\..).
+if ($env:PHOTOBOOTH_REPO_ROOT -and (Test-Path $env:PHOTOBOOTH_REPO_ROOT)) {
+  $RepoRoot = (Resolve-Path $env:PHOTOBOOTH_REPO_ROOT).Path
+} else {
+  $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+}
 Set-Location $RepoRoot
 
 $EnvFile = if ($env:ENV_AGENT_PATH) { $env:ENV_AGENT_PATH } else { Join-Path $RepoRoot ".env.agent" }
@@ -59,6 +65,7 @@ $BridgeDir = Join-Path $RepoRoot "src\bridge"
 $KioskDistDir = Join-Path $RepoRoot "dist\kiosk"
 $VersionFile = Join-Path $RepoRoot "version.json"
 $DefaultCentralUrl = "https://photobooth.betweensunandmoon.coffee"
+$script:OtaPreferCentral = $false
 
 # --- Helper Functions ---
 
@@ -561,7 +568,112 @@ function Get-ProtectedRemoteSshPids([string]$DataDir) {
       if ($st.cloudflaredPid -and [int]$st.cloudflaredPid -gt 0) { $protected += [int]$st.cloudflaredPid }
     } catch {}
   }
+  # Defense in depth: also protect any live process whose command line is clearly the RemoteSSH watchdog
+  # or its dedicated cloudflared binary / ssh://localhost:22 quick tunnel (state file may be stale).
+  try {
+    $filter = "Name = 'powershell.exe' OR Name = 'pwsh.exe' OR Name = 'cloudflared.exe' OR Name = 'cloudflared-remote-ssh.exe'"
+    $procs = Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+      $cmd = [string]$p.CommandLine
+      if (-not $cmd) { continue }
+      if (
+        ($cmd -like "*remote-ssh-tunnel.ps1*") -or
+        ($cmd -like "*cloudflared-remote-ssh*") -or
+        ($cmd -like "*ssh://127.0.0.1:22*") -or
+        ($cmd -like "*ssh://localhost:22*")
+      ) {
+        if ($p.ProcessId -and [int]$p.ProcessId -gt 0) { $protected += [int]$p.ProcessId }
+      }
+    }
+  } catch {}
   return ($protected | Select-Object -Unique)
+}
+
+function Get-OtaLockPath([string]$DataDir) {
+  return (Join-Path $DataDir "ota-lock.json")
+}
+
+function Get-KioskLauncherPidPath([string]$DataDir) {
+  return (Join-Path $DataDir "kiosk-launcher.pid")
+}
+
+function Write-OtaLock {
+  param(
+    [string]$DataDir,
+    [string]$ReleaseId = "",
+    [string]$Version = "",
+    [int]$Progress = 0,
+    [string]$Phase = ""
+  )
+  if (-not $DataDir) { return }
+  try {
+    if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
+    $obj = [ordered]@{
+      releaseId = $ReleaseId
+      version   = $Version
+      progress  = $Progress
+      phase     = $Phase
+      updaterPid = $PID
+      updatedAt = (Get-Date).ToUniversalTime().ToString("o")
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Get-OtaLockPath $DataDir), ($obj | ConvertTo-Json -Compress), $utf8NoBom)
+  } catch {}
+}
+
+function Clear-OtaLock([string]$DataDir) {
+  if (-not $DataDir) { return }
+  try {
+    $p = Get-OtaLockPath $DataDir
+    if (Test-Path $p) { Remove-Item $p -Force -ErrorAction SilentlyContinue }
+  } catch {}
+}
+
+function Test-OtaLockPresent([string]$DataDir) {
+  if (-not $DataDir) { return $false }
+  return (Test-Path (Get-OtaLockPath $DataDir))
+}
+
+function Write-KioskLauncherPid([string]$DataDir) {
+  if (-not $DataDir) { return }
+  try {
+    if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Get-KioskLauncherPidPath $DataDir), "$PID", $utf8NoBom)
+  } catch {}
+}
+
+function Clear-KioskLauncherPid([string]$DataDir) {
+  if (-not $DataDir) { return }
+  try {
+    $p = Get-KioskLauncherPidPath $DataDir
+    if (Test-Path $p) { Remove-Item $p -Force -ErrorAction SilentlyContinue }
+  } catch {}
+}
+
+function Stop-KioskLauncherForOta([string]$DataDir) {
+  # Stop the Start-PhotoBooth / Invoke-StartKiosk PowerShell watchdog so it cannot respawn Bridge
+  # during Backup-CurrentRuntime / file swap (root cause of OTA stuck at 78%).
+  if (-not $DataDir) { return }
+  $pidPath = Get-KioskLauncherPidPath $DataDir
+  $launcherPid = 0
+  if (Test-Path $pidPath) {
+    try {
+      $raw = (Get-Content $pidPath -Raw -ErrorAction SilentlyContinue).Trim()
+      if ($raw -match '^\d+$') { $launcherPid = [int]$raw }
+    } catch {}
+  }
+  if ($launcherPid -gt 0 -and $launcherPid -ne $PID) {
+    try {
+      $proc = Get-Process -Id $launcherPid -ErrorAction SilentlyContinue
+      if ($proc) {
+        Write-Info "หยุด Kiosk launcher watchdog (PID $launcherPid) ก่อนสำรอง/ติดตั้ง OTA..."
+        Stop-Process -Id $launcherPid -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 400
+      }
+    } catch {}
+  }
+  Clear-KioskLauncherPid $DataDir
 }
 
 function Invoke-StopAll {
@@ -635,12 +747,28 @@ function Find-CloudflaredExe {
   return $null
 }
 
+function Sync-CloudflaredRemoteSshBinary([string]$SourcePath) {
+  # Dedicated RemoteSSH binary so OTA/Bridge never share a locked cloudflared.exe handle with the SSH watchdog.
+  if (-not $SourcePath -or -not (Test-Path $SourcePath)) { return }
+  try {
+    $binDir = Join-Path $RepoRoot "bin"
+    if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
+    $remoteCf = Join-Path $binDir "cloudflared-remote-ssh.exe"
+    if ($SourcePath -ieq $remoteCf) { return }
+    Copy-Item -Path $SourcePath -Destination $remoteCf -Force -ErrorAction SilentlyContinue
+    Unblock-File -Path $remoteCf -ErrorAction SilentlyContinue
+  } catch {}
+}
+
 function Copy-CloudflaredToLocalBin([string]$SourcePath) {
   if (-not $SourcePath -or -not (Test-Path $SourcePath)) { return $SourcePath }
   # If cloudflared lives under C:\Users\<user> (e.g. WinGet Links), mirror a real binary copy into <RepoRoot>\bin\cloudflared.exe
   # so NT AUTHORITY\SYSTEM (PhotoBooth-RemoteSSH) can always execute it reliably.
   $localCf = Join-Path $RepoRoot "bin\cloudflared.exe"
-  if ($SourcePath -ieq $localCf) { return $SourcePath }
+  if ($SourcePath -ieq $localCf) {
+    Sync-CloudflaredRemoteSshBinary $localCf
+    return $SourcePath
+  }
   if ($SourcePath -match "^[A-Za-z]:\\Users\\") {
     try {
       $binDir = Join-Path $RepoRoot "bin"
@@ -649,12 +777,14 @@ function Copy-CloudflaredToLocalBin([string]$SourcePath) {
       Unblock-File -Path $localCf -ErrorAction SilentlyContinue
       $fi = Get-Item $localCf -ErrorAction SilentlyContinue
       if ($fi -and $fi.Length -gt 1000000) {
+        Sync-CloudflaredRemoteSshBinary $localCf
         return $localCf
       }
       # Discard invalid 0-byte App Execution Alias stub
       Remove-Item $localCf -Force -ErrorAction SilentlyContinue
     } catch {}
   }
+  Sync-CloudflaredRemoteSshBinary $SourcePath
   return $SourcePath
 }
 
@@ -722,6 +852,7 @@ function Ensure-CloudflaredInstalled {
     Invoke-WebRequest -Uri $exeUrl -OutFile "$localCf.tmp" -UseBasicParsing -TimeoutSec 180
     Unblock-File -Path "$localCf.tmp" -ErrorAction SilentlyContinue
     Move-Item -Path "$localCf.tmp" -Destination $localCf -Force
+    Sync-CloudflaredRemoteSshBinary $localCf
     Write-Ok "ติดตั้ง cloudflared สำเร็จที่: $localCf"
     return $localCf
   } catch {
@@ -731,12 +862,19 @@ function Ensure-CloudflaredInstalled {
 }
 
 # --- OpenSSH single healer (SSOT) ---
+# Fall back to <RepoRoot>\scripts when this file is a TEMP OTA copy (PSScriptRoot = %TEMP%).
 $OpenSshHealPath = Join-Path $PSScriptRoot "openssh-heal.ps1"
+if (-not (Test-Path $OpenSshHealPath)) {
+  $OpenSshHealPath = Join-Path $RepoRoot "scripts\openssh-heal.ps1"
+}
 if (-not (Test-Path $OpenSshHealPath)) {
   throw "Missing OpenSSH healer: $OpenSshHealPath"
 }
 . $OpenSshHealPath
 $OpenSshPolicyPath = Join-Path $PSScriptRoot "lib\openssh-policy.ps1"
+if (-not (Test-Path $OpenSshPolicyPath)) {
+  $OpenSshPolicyPath = Join-Path $RepoRoot "scripts\lib\openssh-policy.ps1"
+}
 if (Test-Path $OpenSshPolicyPath) {
   . $OpenSshPolicyPath
 }
@@ -1772,19 +1910,44 @@ function Invoke-Update {
   $statusUrl = if ($hasCentralCreds) { "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/status" } else { "" }
   $manifestUrl = if ($hasCentralCreds) { "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/releases/latest" } else { "" }
 
+  function Write-OtaProgressLog([string]$Line) {
+    try {
+      $logDir = Split-Path $OtaLogFile -Parent
+      if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+      $ts = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss")
+      $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+      [System.IO.File]::AppendAllText($OtaLogFile, "[$ts] $Line`r`n", $utf8NoBom)
+    } catch {}
+  }
+
   function Send-OtaProgress([string]$Status, [string]$ReleaseId = "", [string]$Version = "", [string]$ErrMsg = "", [int]$Progress = -1, [string]$Message = "") {
     $obj = @{ status = $Status; releaseId = $ReleaseId; version = $Version; error = $ErrMsg }
     if ($Progress -ge 0) { $obj["progress"] = $Progress }
     if ($Message) { $obj["message"] = $Message }
     $payload = $obj | ConvertTo-Json -Compress
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
-    try {
-      Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/local/ota/progress" -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 2 | Out-Null
-    } catch {}
-    if ($statusUrl) {
+    $sendLocal = {
+      try {
+        Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/local/ota/progress" -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 2 | Out-Null
+      } catch {
+        Write-OtaProgressLog "local ota/progress failed (progress=$Progress): $($_.Exception.Message)"
+      }
+    }
+    $sendCentral = {
+      if (-not $statusUrl) { return }
       try {
         Invoke-RestMethod -Method Post -Uri $statusUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 8 | Out-Null
-      } catch {}
+      } catch {
+        Write-OtaProgressLog "central releases/status failed (progress=$Progress): $($_.Exception.Message)"
+      }
+    }
+    # After Bridge is stopped, prefer Central so Admin never freezes at the last local-only tick.
+    if ($script:OtaPreferCentral) {
+      & $sendCentral
+      & $sendLocal
+    } else {
+      & $sendLocal
+      & $sendCentral
     }
   }
 
@@ -1946,45 +2109,59 @@ function Invoke-Update {
           }
         }
 
+        $otaDataDir = Resolve-BridgeDataDir $envMap
+        Write-OtaLock -DataDir $otaDataDir -ReleaseId $rel.id -Version $rel.version -Progress 78 -Phase "pre_stop"
+        Stop-KioskLauncherForOta $otaDataDir
+        $script:OtaPreferCentral = $true
         Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 78 -Message "กำลังสำรองเวอร์ชันเดิม & ปิดโปรแกรมชั่วคราว..."
         Invoke-StopAll
         $stoppedRuntime = $true
+        Write-OtaLock -DataDir $otaDataDir -ReleaseId $rel.id -Version $rel.version -Progress 79 -Phase "backup"
+        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 79 -Message "กำลังสำรองไฟล์เวอร์ชันเดิม..."
         Backup-CurrentRuntime $backupDir
         $backedUp = $true
+        Write-OtaLock -DataDir $otaDataDir -ReleaseId $rel.id -Version $rel.version -Progress 82 -Phase "backup_done"
+        Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 82 -Message "สำรองเวอร์ชันเดิมเสร็จแล้ว · กำลังเตรียมติดตั้ง..."
 
+        Write-OtaLock -DataDir $otaDataDir -ReleaseId $rel.id -Version $rel.version -Progress 84 -Phase "install"
         Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 84 -Message "กำลังติดตั้งไฟล์เวอร์ชันใหม่ v$($rel.version)..."
         Write-Info "กำลังสลับไฟล์เป็นเวอร์ชัน v$($rel.version) (คง .env.agent และ data/ ไว้ครบถ้วน)..."
         $excludeNames = @(".env.agent", "data", "logs", "bin")
         Get-ChildItem $srcRoot -Force | Where-Object { $excludeNames -notcontains $_.Name } | ForEach-Object {
           $dest = Join-Path $RepoRoot $_.Name
           if ($_.PSIsContainer) {
-            if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
-            Copy-Item $_.FullName $dest -Recurse -Force
+            if ($_.Name -eq "scripts") {
+              # File-by-file so PhotoBooth-RemoteSSH can keep running remote-ssh-tunnel.ps1 and self-reload later.
+              if (-not (Test-Path $dest)) { New-Item -ItemType Directory -Path $dest -Force | Out-Null }
+              Get-ChildItem $_.FullName -Recurse -File -Force | ForEach-Object {
+                $fullRel = $_.FullName.Substring($srcRoot.Length).TrimStart('\')
+                $scriptDest = Join-Path $RepoRoot $fullRel
+                $scriptDestDir = Split-Path $scriptDest -Parent
+                if (-not (Test-Path $scriptDestDir)) { New-Item -ItemType Directory -Path $scriptDestDir -Force | Out-Null }
+                Copy-Item $_.FullName $scriptDest -Force
+              }
+            } else {
+              if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+              Copy-Item $_.FullName $dest -Recurse -Force
+            }
           } else {
             Copy-Item $_.FullName $dest -Force
           }
         }
+        # Ensure dedicated RemoteSSH cloudflared binary exists after install (bin\ is preserved).
+        $preservedCf = Join-Path $RepoRoot "bin\cloudflared.exe"
+        if (Test-Path $preservedCf) { Sync-CloudflaredRemoteSshBinary $preservedCf }
         Get-ChildItem $RepoRoot -Recurse -File -Include *.bat,*.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
-
-        # Safe OTA refresh of PhotoBooth-RemoteSSH ONLY when Port 22 is closed (zero active SSH sessions)
-        if (-not (Test-LocalSshPort22)) {
-          try {
-            $sshTask = Get-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
-            if ($sshTask) {
-              Stop-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
-              Start-Sleep -Milliseconds 800
-              Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
-              Write-Info "Refreshed PhotoBooth-RemoteSSH watchdog to apply updated remote-ssh-tunnel.ps1 (Port 22 was closed)"
-            }
-          } catch {}
-        }
+        # NEVER Stop-ScheduledTask PhotoBooth-RemoteSSH mid-OTA — watchdog self-reloads when Port 22 is free.
 
         Send-OtaProgress -Status "restarting" -ReleaseId $rel.id -Version $rel.version -Progress 90 -Message "กำลังรีสตาร์ตโปรแกรม & ทดสอบสุขภาพ (15 วินาที)..."
         Write-Info "กำลังทดสอบสตาร์ตเวอร์ชันใหม่ (Health Verification 15 วินาที)..."
+        Write-OtaLock -DataDir $otaDataDir -ReleaseId $rel.id -Version $rel.version -Progress 90 -Phase "healthcheck"
         if (-not (Test-BridgeStartupHealth -Port $port)) {
           Write-Err "เวอร์ชันใหม่ไม่สามารถสตาร์ตได้อย่างสมบูรณ์!"
           Restore-RuntimeBackup $backupDir
           Send-OtaProgress -Status "rolled_back" -ReleaseId $rel.id -Version $rel.version -ErrMsg "Health verification 15s failed; restored previous runtime" -Progress 0 -Message "เวอร์ชันใหม่สตาร์ตไม่ผ่าน · ระบบ Rollback กลับเวอร์ชันเดิมแล้ว"
+          Clear-OtaLock $otaDataDir
           if ($NonInteractive) {
             Write-Warn "กำลังเปิด Kiosk เวอร์ชันเดิมกลับขึ้นมาอัตโนมัติหลัง Rollback..."
             Invoke-StartKiosk
@@ -2001,6 +2178,7 @@ function Invoke-Update {
         } catch {}
 
         Write-Ok "อัปเดตผ่าน Domain OTA เป็น v$($rel.version) สำเร็จพร้อมใช้งาน!"
+        Clear-OtaLock $otaDataDir
         if ($NonInteractive) {
           Invoke-StartKiosk
         }
@@ -2013,6 +2191,7 @@ function Invoke-Update {
         } else {
           Send-OtaProgress -Status "failed" -ReleaseId $rel.id -Version $rel.version -ErrMsg $errDetail -Progress 0 -Message "อัปเดตล้มเหลว: $errDetail"
         }
+        try { Clear-OtaLock (Resolve-BridgeDataDir $envMap) } catch {}
         if ($NonInteractive) {
           if ($stoppedRuntime) {
             Write-Warn "กำลังเปิด Kiosk กลับขึ้นมาอัตโนมัติหลังยกเลิกการอัปเดต..."
@@ -2919,6 +3098,7 @@ function Invoke-StartKiosk {
   # Unblock scripts in case extracted from downloaded ZIP
   Get-ChildItem $RepoRoot -File -Include *.bat -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
   Get-ChildItem $PSScriptRoot -File -Include *.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+  Get-ChildItem (Join-Path $RepoRoot "scripts") -File -Include *.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
   if (-not (Ensure-Node22)) { exit 1 }
 
@@ -2929,6 +3109,12 @@ function Invoke-StartKiosk {
   Ensure-BridgeAndKioskReady
 
   $envMap = Parse-EnvFile $EnvFile
+  $dataDir = Resolve-BridgeDataDir $envMap
+  if (Test-OtaLockPresent $dataDir) {
+    Write-Warn "พบ ota-lock.json — ข้ามการสตาร์ต Kiosk ระหว่าง OTA กำลังสำรอง/ติดตั้ง (กัน watchdog รีสปอน Bridge)"
+    return
+  }
+  Write-KioskLauncherPid $dataDir
   Ensure-DigiCamControlRunning $envMap
   Ensure-CloudflareTunnelService $envMap
   $port = if ($envMap["LOCAL_PORT"]) { [int]$envMap["LOCAL_PORT"] } else { 8181 }
@@ -2941,6 +3127,7 @@ function Invoke-StartKiosk {
   if (-not $browserPath) {
     Write-Err "ไม่พบ Google Chrome หรือ Microsoft Edge บนเครื่องนี้"
     Write-Info "กรุณาติดตั้ง Chrome ที่ https://www.google.com/chrome/ หรือระบุ BROWSER_PATH ใน .env.agent"
+    Clear-KioskLauncherPid $dataDir
     exit 1
   }
 
@@ -2967,6 +3154,7 @@ function Invoke-StartKiosk {
     if ($bridgeProc.HasExited) {
       Write-Err "Booth Bridge หยุดทำงานทันที (exit $($bridgeProc.ExitCode)) — ตรวจสอบ logs\bridge-stderr.log:"
       if (Test-Path $errLog) { Get-Content $errLog -Tail 20 }
+      Clear-KioskLauncherPid $dataDir
       exit 1
     }
     try {
@@ -3005,9 +3193,18 @@ function Invoke-StartKiosk {
 
   # Watchdog loop: track ALL kiosk-browser-profile browser processes (not only initial launcher PID)
   # so Chrome/Edge multi-process handoff never prematurely kills Booth Bridge!
+  # CRITICAL: never respawn Bridge while ota-lock.json exists (OTA mid backup/install).
   while (((Get-Date) - $launchedAt).TotalSeconds -lt 6 -or (Test-KioskBrowserRunning -PrimaryProc $browserProc)) {
     Start-Sleep -Seconds 2
+    if (Test-OtaLockPresent $dataDir) {
+      Write-Warn "พบ ota-lock.json ระหว่าง watchdog — หยุดรีสปอน Bridge และออกจาก launcher เพื่อให้อัปเดตเดินต่อ"
+      break
+    }
     if ($bridgeProc.HasExited) {
+      if (Test-OtaLockPresent $dataDir) {
+        Write-Warn "Bridge หยุดระหว่าง OTA lock — ไม่รีสตาร์ตอัตโนมัติ"
+        break
+      }
       Write-Warn "ตรวจพบ Booth Bridge หยุดทำงานกะทันหัน — กำลังรีสตาร์ตอัตโนมัติ..."
       $bridgeProc = Start-Process -FilePath $nodeExe `
         -ArgumentList "--env-file=.env.agent", "src/bridge/index.mjs" `
@@ -3020,9 +3217,10 @@ function Invoke-StartKiosk {
   }
 
   Write-Info "ปิดหน้าจอ Kiosk แล้ว — กำลังหยุด Booth Bridge..."
-  if (-not $bridgeProc.HasExited) {
+  if (-not (Test-OtaLockPresent $dataDir) -and $bridgeProc -and -not $bridgeProc.HasExited) {
     Stop-Process -Id $bridgeProc.Id -Force -ErrorAction SilentlyContinue
   }
+  Clear-KioskLauncherPid $dataDir
   Write-Ok "ปิดระบบเรียบร้อย"
 }
 

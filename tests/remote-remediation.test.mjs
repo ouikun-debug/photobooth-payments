@@ -480,16 +480,21 @@ test('windows-bootstrap.ps1 OpenSSH MSI-1603 guard, StartPending recovery, dupli
   assert.match(bootstrapSrc, /"RepairSsh"[\s\S]*?Invoke-RepairSsh/);
   assert.match(bootstrapSrc, /"RestartKiosk"\s*\{\s*Invoke-RestartKiosk\s*\}/);
 
-  // 6. SYSTEM delegation via repair-ssh.trigger + LocalSystem service account + safe OTA RemoteSSH refresh when port 22 closed
+  // 6. SYSTEM delegation via repair-ssh.trigger + LocalSystem service account; OTA must NEVER restart PhotoBooth-RemoteSSH mid-update
   assert.match(
     bootstrapSrc,
     /function Invoke-RepairSsh[\s\S]*?repair-ssh\.trigger[\s\S]*?repair-ssh-result\.json/,
   );
   assert.match(healSrc, /sc\.exe config sshd[\s\S]*?obj= LocalSystem/);
-  assert.match(
-    bootstrapSrc,
-    /if \(-not \(Test-LocalSshPort22\)\)[\s\S]*?Stop-ScheduledTask -TaskName "PhotoBooth-RemoteSSH"[\s\S]*?Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH"/,
-  );
+  {
+    const updateStart = bootstrapSrc.indexOf('function Invoke-Update');
+    const updateEnd = bootstrapSrc.indexOf('function Invoke-SetupCustomerCloudflare', updateStart);
+    const updateBody = bootstrapSrc.slice(updateStart, updateEnd > 0 ? updateEnd : undefined);
+    assert.ok(
+      !/Stop-ScheduledTask\s+-TaskName\s+"PhotoBooth-RemoteSSH"/i.test(updateBody),
+      'Invoke-Update must NEVER Stop-ScheduledTask PhotoBooth-RemoteSSH mid-OTA',
+    );
+  }
 });
 
 test('remote-ssh-tunnel.ps1 SYSTEM self-heal, InnerException diagnostics, trigger handoff, and Admin UI live polling invariants', () => {
@@ -515,6 +520,13 @@ test('remote-ssh-tunnel.ps1 SYSTEM self-heal, InnerException diagnostics, trigge
   );
   assert.match(tunnelSrc, /if \(-not \$isAdmin\)[\s\S]*?Setup-OneClick\.bat/);
   assert.match(tunnelSrc, /-not \(Test-LocalSshPort22\)[\s\S]*?Detected updated remote-ssh-tunnel\.ps1/);
+  assert.match(tunnelSrc, /deferred_reload/);
+  assert.match(tunnelSrc, /\$KeepaliveIntervalSec = 30/);
+  assert.match(
+    tunnelSrc,
+    /function Invoke-StaleOtaLockRecovery[\s\S]*?ota-lock\.json[\s\S]*?\$OtaLockStaleSeconds/,
+  );
+  assert.match(tunnelSrc, /cloudflared-remote-ssh\.exe/);
   assert.match(tunnelSrc, /sshdMode/);
 
   // RemoteRemediationBar must NOT freeze on stale queued localCmd via createdAt >= comparison, and must auto-poll while pending

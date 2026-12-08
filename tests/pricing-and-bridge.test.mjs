@@ -18,6 +18,7 @@ import {
   OTA_DEFERRED_EXIT_CODE,
   computeBackoffMs,
   createWindowsOtaRunner,
+  prepareOtaUpdaterScript,
   resolveWindowsPowerShell,
 } from '../src/bridge/ota-runner.mjs';
 import {
@@ -708,6 +709,22 @@ test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and 
     assert.equal(spawnedCalls[0].opts.env.PHOTOBOOTH_NODE_EXE, 'C:\\custom-node\\v22\\node.exe');
     assert.equal(spawnedCalls[0].opts.env.ENV_AGENT_PATH, path.join(tmpDir, '.env.agent'));
     assert.equal(spawnedCalls[0].opts.env.PHOTOBOOTH_NON_INTERACTIVE, '1');
+    assert.equal(
+      spawnedCalls[0].opts.env.PHOTOBOOTH_REPO_ROOT,
+      tmpDir,
+      'TEMP updater must receive PHOTOBOOTH_REPO_ROOT so RepoRoot is not %TEMP%\\..',
+    );
+    const fileArgIdx = spawnedCalls[0].args.indexOf('-File');
+    assert.ok(fileArgIdx >= 0);
+    assert.match(
+      spawnedCalls[0].args[fileArgIdx + 1],
+      /pb-ota-update-.*\.ps1$/,
+      'OTA updater must spawn from a TEMP copy, not scripts\\windows-bootstrap.ps1 in-place',
+    );
+    assert.ok(
+      !spawnedCalls[0].args[fileArgIdx + 1].includes(path.join('scripts', 'windows-bootstrap.ps1')),
+      'must not -File the in-repo bootstrap during OTA',
+    );
     assert.ok(Array.isArray(spawnedCalls[0].opts.stdio), 'stdio must redirect to ota-updater.log fd');
     assert.equal(spawnedCalls[0].opts.stdio[0], 'ignore');
     assert.equal(typeof spawnedCalls[0].opts.stdio[1], 'number');
@@ -1155,6 +1172,61 @@ test('Kiosk global inactivity utility and App.tsx wire countdown modal, liveview
 
   // CaptureStudio dispatches shutter activity notifications
   assert.match(captureSrc, /notifyKioskActivity\(\)/);
+});
+
+test('OTA unstick + always-on SSH: TEMP spawn, ota-lock before stop, progress 79/82/84, no mid-OTA RemoteSSH restart', () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const psSrc = fs.readFileSync(path.join(repoRoot, 'scripts/windows-bootstrap.ps1'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(repoRoot, 'src/bridge/ota-runner.mjs'), 'utf8');
+  const tunnelSrc = fs.readFileSync(path.join(repoRoot, 'scripts/remote-ssh-tunnel.ps1'), 'utf8');
+
+  assert.match(runnerSrc, /prepareOtaUpdaterScript/);
+  assert.match(runnerSrc, /PHOTOBOOTH_REPO_ROOT/);
+  assert.match(runnerSrc, /pb-ota-update-/);
+
+  const preparedTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-ota-prep-'));
+  try {
+    fs.mkdirSync(path.join(preparedTmp, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(preparedTmp, 'scripts', 'windows-bootstrap.ps1'), '# stub\n', 'utf8');
+    const prepared = prepareOtaUpdaterScript({
+      repoRoot: preparedTmp,
+      tmpDir: preparedTmp,
+      randomId: () => 'testid',
+    });
+    assert.equal(prepared.ok, true);
+    assert.equal(prepared.tempPath, path.join(preparedTmp, 'pb-ota-update-testid.ps1'));
+    assert.ok(fs.existsSync(prepared.tempPath));
+  } finally {
+    fs.rmSync(preparedTmp, { recursive: true, force: true });
+  }
+
+  assert.match(psSrc, /PHOTOBOOTH_REPO_ROOT/);
+  assert.match(psSrc, /function Write-OtaLock[\s\S]*?ota-lock\.json/);
+  assert.match(psSrc, /function Get-KioskLauncherPidPath[\s\S]*?kiosk-launcher\.pid/);
+  assert.match(psSrc, /function Stop-KioskLauncherForOta[\s\S]*?Get-KioskLauncherPidPath/);
+  assert.match(psSrc, /Write-OtaLock[\s\S]*?Stop-KioskLauncherForOta[\s\S]*?Progress 78/);
+  assert.match(psSrc, /Progress 79[\s\S]*?Backup-CurrentRuntime[\s\S]*?Progress 82[\s\S]*?Progress 84/);
+  assert.match(psSrc, /\$script:OtaPreferCentral = \$true/);
+  assert.match(psSrc, /Test-OtaLockPresent \$dataDir[\s\S]*?ข้ามการสตาร์ต Kiosk/);
+  assert.match(psSrc, /Test-OtaLockPresent \$dataDir[\s\S]*?ไม่รีสตาร์ตอัตโนมัติ/);
+  assert.match(psSrc, /cloudflared-remote-ssh\.exe/);
+  assert.match(psSrc, /function Sync-CloudflaredRemoteSshBinary/);
+  assert.match(psSrc, /remote-ssh-tunnel\.ps1/);
+  assert.match(psSrc, /Get-ProtectedRemoteSshPids[\s\S]*?ssh:\/\/127\.0\.0\.1:22/);
+
+  const updateStart = psSrc.indexOf('function Invoke-Update');
+  const updateEnd = psSrc.indexOf('# Mode 2 (Fallback)', updateStart);
+  const updateBody = psSrc.slice(updateStart, updateEnd > 0 ? updateEnd : undefined);
+  assert.ok(
+    !/Stop-ScheduledTask\s+-TaskName\s+"PhotoBooth-RemoteSSH"/i.test(updateBody),
+    'Invoke-Update must not restart PhotoBooth-RemoteSSH mid-OTA',
+  );
+  assert.match(updateBody, /Name -eq "scripts"[\s\S]*?Copy-Item \$_\.FullName \$scriptDest -Force/);
+
+  assert.match(tunnelSrc, /\$KeepaliveIntervalSec = 30/);
+  assert.match(tunnelSrc, /Invoke-StaleOtaLockRecovery/);
+  assert.match(tunnelSrc, /deferred_reload/);
+  assert.match(tunnelSrc, /cloudflared-remote-ssh\.exe/);
 });
 
 test('estimateOtaEtaSeconds and customer-facing OtaUpdatingModal provide live progress bar, ETA, and loopback feed', () => {

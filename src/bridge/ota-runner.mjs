@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
 
@@ -55,6 +56,37 @@ export function computeBackoffMs(consecutiveFailures, schedule = DEFAULT_BACKOFF
 }
 
 /**
+ * Copy windows-bootstrap.ps1 to %TEMP% so Invoke-Update never self-overwrites the -File
+ * script while installing into <RepoRoot>\scripts\. Caller must pass PHOTOBOOTH_REPO_ROOT
+ * so the TEMP copy still resolves the real booth install directory.
+ */
+export function prepareOtaUpdaterScript({
+  repoRoot,
+  existsSync = fs.existsSync,
+  copyFileSync = fs.copyFileSync,
+  mkdirSync = fs.mkdirSync,
+  tmpDir = process.env.TEMP || process.env.TMPDIR || os.tmpdir(),
+  randomId = () => `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`,
+} = {}) {
+  const sourcePath = path.join(repoRoot, 'scripts', 'windows-bootstrap.ps1');
+  if (!existsSync(sourcePath)) {
+    return { ok: false, error: 'bootstrap_script_missing', sourcePath };
+  }
+  try {
+    mkdirSync(tmpDir, { recursive: true });
+  } catch {
+    // temp dir may already exist
+  }
+  const tempPath = path.join(tmpDir, `pb-ota-update-${randomId()}.ps1`);
+  try {
+    copyFileSync(sourcePath, tempPath);
+  } catch (err) {
+    return { ok: false, error: `bootstrap_temp_copy_failed: ${err.message}`, sourcePath, tempPath };
+  }
+  return { ok: true, sourcePath, tempPath };
+}
+
+/**
  * Manages spawning scripts/windows-bootstrap.ps1 -Action Update -NonInteractive
  * with persistent log capture (logs/ota-updater.log), crash/exit reporting, and
  * exponential backoff so failing updaters never loop silently every 2 minutes.
@@ -66,6 +98,10 @@ export function createWindowsOtaRunner({
   platform = process.platform,
   spawnImpl = nodeSpawn,
   existsSync = fs.existsSync,
+  copyFileSync = fs.copyFileSync,
+  mkdirSync = fs.mkdirSync,
+  unlinkSync = fs.unlinkSync,
+  tmpDir = process.env.TEMP || process.env.TMPDIR || os.tmpdir(),
   now = () => Date.now(),
   inFlightTimeoutMs = 180_000,
   backoffScheduleMs = DEFAULT_BACKOFF_SCHEDULE_MS,
@@ -129,10 +165,17 @@ export function createWindowsOtaRunner({
       return { ok: false, error: 'ota_auto_apply_supported_on_windows_only' };
     }
 
-    const scriptPath = path.join(repoRoot, 'scripts', 'windows-bootstrap.ps1');
-    if (!existsSync(scriptPath)) {
-      return { ok: false, error: 'bootstrap_script_missing' };
+    const prepared = prepareOtaUpdaterScript({
+      repoRoot,
+      existsSync,
+      copyFileSync,
+      mkdirSync,
+      tmpDir,
+    });
+    if (!prepared.ok) {
+      return { ok: false, error: prepared.error || 'bootstrap_script_missing' };
     }
+    const scriptPath = prepared.tempPath;
 
     if (targetReleaseId && targetReleaseId !== lastTargetReleaseId) {
       resetBackoff();
@@ -159,7 +202,7 @@ export function createWindowsOtaRunner({
     let logFd = null;
     try {
       fs.mkdirSync(path.dirname(logPath), { recursive: true });
-      const header = `\n=== OTA Update Attempt ${new Date(currentTime).toISOString()} (target=${targetReleaseId || 'latest'}, manual=${manual}) ===\n`;
+      const header = `\n=== OTA Update Attempt ${new Date(currentTime).toISOString()} (target=${targetReleaseId || 'latest'}, manual=${manual}, script=${scriptPath}) ===\n`;
       fs.appendFileSync(logPath, header, 'utf8');
       logFd = fs.openSync(logPath, 'a');
     } catch {
@@ -184,6 +227,8 @@ export function createWindowsOtaRunner({
       ...(nodeExecPath ? { PHOTOBOOTH_NODE_EXE: nodeExecPath } : {}),
       ...(envFilePath ? { ENV_AGENT_PATH: envFilePath } : {}),
       PHOTOBOOTH_NON_INTERACTIVE: '1',
+      // TEMP -File copy must not resolve RepoRoot from $PSScriptRoot\..
+      PHOTOBOOTH_REPO_ROOT: repoRoot,
     };
 
     inFlight = true;
@@ -211,6 +256,11 @@ export function createWindowsOtaRunner({
           // ignore
         }
       }
+      try {
+        unlinkSync(scriptPath);
+      } catch {
+        // ignore
+      }
       recordFailure({
         targetReleaseId,
         errorMessage: `Failed to spawn PowerShell OTA updater: ${err.message}`,
@@ -227,10 +277,19 @@ export function createWindowsOtaRunner({
       }
     }
 
+    const cleanupTempScript = () => {
+      try {
+        unlinkSync(scriptPath);
+      } catch {
+        // ignore — file may still be locked briefly on Windows
+      }
+    };
+
     let settled = false;
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
+      cleanupTempScript();
       recordFailure({
         targetReleaseId,
         errorMessage: `PowerShell spawn error: ${err.message}`,
@@ -240,6 +299,7 @@ export function createWindowsOtaRunner({
     child.on('exit', (code, signal) => {
       if (settled) return;
       settled = true;
+      cleanupTempScript();
       // Note: On a successful OTA update, Invoke-StopAll kills this Node bridge process
       // before the PowerShell updater finishes. If we are still alive when PowerShell exits,
       // the updater exited without replacing this Bridge runtime.
