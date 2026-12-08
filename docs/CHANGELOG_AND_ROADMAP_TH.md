@@ -16,7 +16,7 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.37` Live (`94f81ea`+)** | Central + OTA stable เผยแพร่แล้ว — DSLR Live View UX + Dashboard Update/SSH |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.37` Live (`90b2bc8`)** | Central + OTA stable เผยแพร่แล้ว — DSLR Live View UX + Dashboard Update/SSH |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.37` |
 | **Automated Test Suite** | 🟢 **`88` tests** | รวม cloak watcher / onFirstFrame gate / full-bleed canvas + `/update.ps1` + `/ssh.ps1` + Dockerfile COPY |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
@@ -28,10 +28,10 @@
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
 
-### 2026-12-08 — `v1.2.37` Live on production + OTA published (`94f81ea` / `50b824fc-…`)
+### 2026-12-08 — `v1.2.37` Live on production + OTA published (`90b2bc8` / `50b824fc-…`)
 **หัวข้อ:** Deploy Central `v1.2.37` และเผยแพร่ Windows Booth OTA stable — DSLR Live View UX + Update/SSH one-liners
-- **Health**: `version=1.2.37`, `commit=94f81ea` (+ Dockerfile follow-up สำหรับ `/update.ps1` `/ssh.ps1`)
-- **OTA**: `id=50b824fc-9ae3-46df-8083-9fb2792a27cb`, channel `stable`, sha256 `72a0fcd7…`
+- **Health**: `version=1.2.37`, `commit=90b2bc8` (รวม Dockerfile `COPY` สำหรับ `/update.ps1` `/ssh.ps1`)
+- **OTA**: `id=50b824fc-9ae3-46df-8083-9fb2792a27cb`, channel `stable`, sha256 `72a0fcd7…` (bundle จาก `94f81ea`; Kiosk/Bridge ไม่เปลี่ยนใน Dockerfile follow-up)
 
 ### 2026-12-08 — `v1.2.37` DSLR Live View UX (LobFon field bugs) + Update/SSH one-liners
 **หัวข้อ:** แก้ 3 บั๊ก Live View บนตู้ LobFon (Nikon D5000 + digiCamControl 2.1.6.0) — หน้าต่าง digiCam โผล่ทับ Kiosk, พื้นน้ำเงินครึ่งล่าง viewfinder, นับถอยหลังก่อนมีเฟรม + หน้าจอขาวหลังชัตเตอร์; รวม Dashboard Update/SSH one-liners
