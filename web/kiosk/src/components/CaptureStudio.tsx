@@ -20,6 +20,18 @@ interface CaptureStudioProps {
 /** Max wait for first DSLR Live View frame before starting countdown (booth never stalls forever). */
 export const DSLR_FIRST_FRAME_MAX_WAIT_MS = 4000;
 
+/** Brief hold on the finishing overlay before handing off to review. */
+export const CAPTURE_FINISHING_HOLD_MS = 300;
+
+export type CaptureProcessingPhase = 'idle' | 'saving' | 'finishing';
+
+/** Guest-facing copy for capture processing overlays (exported for tests). */
+export function captureProcessingLabel(phase: CaptureProcessingPhase): string | null {
+  if (phase === 'saving') return 'กำลังบันทึกช็อต…';
+  if (phase === 'finishing') return 'กำลังเตรียมหน้ารีวิว…';
+  return null;
+}
+
 export function shouldUseDslrLiveView({
   cameraMode,
   webcamCount,
@@ -69,6 +81,7 @@ export function CaptureStudio({
   const [statusText, setStatusText] = useState('จัดท่าให้เป๊ะ แล้วมองกล้องเลย ✨');
   const [error, setError] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
+  const [processingPhase, setProcessingPhase] = useState<CaptureProcessingPhase>('idle');
 
   const photosRef = useRef<string[]>([...existingPhotos]);
   const runningRef = useRef(false);
@@ -288,8 +301,10 @@ export function CaptureStudio({
         }
         setCountdown(null);
 
-        // White flash (GPU opacity) while Live View canvas keeps last frame underneath — zero cream blank.
+        // Short white flash + saving spinner while DSLR/WebRTC capture resolves (flash CSS uses forwards so it stays transparent).
         setFlash(true);
+        setProcessingPhase('saving');
+        setStatusText(captureProcessingLabel('saving') || 'กำลังบันทึกช็อต…');
         notifyKioskActivity();
         playShutterSound(soundEnabled);
         const photoDataUrl = await grabSingleFrame();
@@ -300,6 +315,7 @@ export function CaptureStudio({
         // Cross-fade: flash out → hold captured preview ~700ms while LV resumes under the hood.
         await new Promise((r) => setTimeout(r, 150));
         setFlash(false);
+        setProcessingPhase('idle');
         setShotPreview(photoDataUrl);
         setStatusText(slotIdx === 0 ? 'เก็บช็อตที่ 1 แล้ว ✓' : `เก็บช็อตที่ ${slotIdx + 1} แล้ว ✓`);
         await new Promise((r) => setTimeout(r, 700));
@@ -311,12 +327,16 @@ export function CaptureStudio({
         }
       }
 
+      setProcessingPhase('finishing');
+      setStatusText(captureProcessingLabel('finishing') || 'กำลังเตรียมหน้ารีวิว…');
+      await new Promise((r) => setTimeout(r, CAPTURE_FINISHING_HOLD_MS));
       onComplete([...photosRef.current]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ถ่ายรูปไม่สำเร็จ กรุณาลองใหม่');
       runningRef.current = false;
       setCapturing(false);
       setFlash(false);
+      setProcessingPhase('idle');
       setShotPreview(null);
     }
   }, [devices.length, grabSingleFrame, onComplete, retakeIndex, soundEnabled, studioConfig, totalShots]);
@@ -342,6 +362,8 @@ export function CaptureStudio({
     <video ref={videoRef} playsInline muted className="studio-video" />
   );
 
+  const processingLabel = captureProcessingLabel(processingPhase);
+
   const stageOverlays = (
     <>
       {countdown !== null && (
@@ -358,6 +380,12 @@ export function CaptureStudio({
         />
       )}
       {flash && <div className="flash-overlay" />}
+      {processingLabel && (
+        <div className="capture-processing-overlay" role="status" aria-live="polite">
+          <div className="capture-processing-spinner" aria-hidden />
+          <p>{processingLabel}</p>
+        </div>
+      )}
     </>
   );
 

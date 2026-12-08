@@ -530,6 +530,46 @@ export function migrateDatabase(db) {
 
     runMigrationV9();
   }
+
+  if (currentVersion < 10) {
+    const runMigrationV10 = db.transaction(() => {
+      if (tableExists(db, 'orders') && !hasColumn(db, 'orders', 'payment_provider')) {
+        db.exec(`ALTER TABLE orders ADD COLUMN payment_provider TEXT NOT NULL DEFAULT 'stripe'`);
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS beam_events (
+          id TEXT PRIMARY KEY,
+          type TEXT NOT NULL,
+          outcome TEXT NOT NULL DEFAULT 'processed',
+          received_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_beam_events_received
+          ON beam_events(received_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_orders_payment_provider
+          ON orders(payment_provider, payment_status, created_at);
+      `);
+
+      db.prepare(`INSERT OR IGNORE INTO global_settings (key, value_json, updated_at) VALUES (?, ?, ?)`).run(
+        'payment_provider',
+        JSON.stringify({
+          provider: 'stripe',
+          beamMerchantId: '',
+          beamApiKey: '',
+          beamWebhookSecret: '',
+          beamApiBaseUrl: 'https://api.beamcheckout.com',
+          updatedAt: null,
+          updatedBy: null,
+        }),
+        nowIso(),
+      );
+
+      db.pragma('user_version = 10');
+    });
+
+    runMigrationV10();
+  }
 }
 
 export const DEFAULT_EMERGENCY_MAINTENANCE = {
@@ -638,4 +678,88 @@ export function saveGlobalBoothConfig(db, config) {
     `INSERT INTO global_settings (key, value_json, updated_at) VALUES ('booth_config', ?, ?)
      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
   ).run(JSON.stringify(config), nowIso());
+}
+
+export function getStoredPaymentProviderConfig(db) {
+  const row = db.prepare(`SELECT value_json FROM global_settings WHERE key = 'payment_provider'`).get();
+  if (!row) {
+    return {
+      provider: 'stripe',
+      beamMerchantId: '',
+      beamApiKey: '',
+      beamWebhookSecret: '',
+      beamApiBaseUrl: 'https://api.beamcheckout.com',
+      updatedAt: null,
+      updatedBy: null,
+    };
+  }
+  try {
+    const parsed = JSON.parse(row.value_json);
+    return {
+      provider: parsed?.provider === 'beam' ? 'beam' : 'stripe',
+      beamMerchantId: typeof parsed?.beamMerchantId === 'string' ? parsed.beamMerchantId : '',
+      beamApiKey: typeof parsed?.beamApiKey === 'string' ? parsed.beamApiKey : '',
+      beamWebhookSecret: typeof parsed?.beamWebhookSecret === 'string' ? parsed.beamWebhookSecret : '',
+      beamApiBaseUrl:
+        typeof parsed?.beamApiBaseUrl === 'string' && parsed.beamApiBaseUrl.trim()
+          ? parsed.beamApiBaseUrl.trim()
+          : 'https://api.beamcheckout.com',
+      updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : null,
+      updatedBy: typeof parsed?.updatedBy === 'string' ? parsed.updatedBy : null,
+    };
+  } catch {
+    return {
+      provider: 'stripe',
+      beamMerchantId: '',
+      beamApiKey: '',
+      beamWebhookSecret: '',
+      beamApiBaseUrl: 'https://api.beamcheckout.com',
+      updatedAt: null,
+      updatedBy: null,
+    };
+  }
+}
+
+/**
+ * Persist payment provider switch + Beam credentials.
+ * Empty string patches for secrets mean "keep existing"; use clearBeamApiKey / clearBeamWebhookSecret to wipe.
+ */
+export function savePaymentProviderConfig(db, patch, updatedBy = 'superadmin') {
+  const current = getStoredPaymentProviderConfig(db);
+  const nextProvider =
+    patch?.provider === 'beam' ? 'beam' : patch?.provider === 'stripe' ? 'stripe' : current.provider;
+
+  let beamApiKey = current.beamApiKey;
+  if (patch?.clearBeamApiKey) beamApiKey = '';
+  else if (typeof patch?.beamApiKey === 'string' && patch.beamApiKey.trim()) {
+    beamApiKey = patch.beamApiKey.trim().slice(0, 512);
+  }
+
+  let beamWebhookSecret = current.beamWebhookSecret;
+  if (patch?.clearBeamWebhookSecret) beamWebhookSecret = '';
+  else if (typeof patch?.beamWebhookSecret === 'string' && patch.beamWebhookSecret.trim()) {
+    beamWebhookSecret = patch.beamWebhookSecret.trim().slice(0, 512);
+  }
+
+  const next = {
+    provider: nextProvider,
+    beamMerchantId:
+      typeof patch?.beamMerchantId === 'string'
+        ? patch.beamMerchantId.trim().slice(0, 120)
+        : current.beamMerchantId,
+    beamApiKey,
+    beamWebhookSecret,
+    beamApiBaseUrl:
+      typeof patch?.beamApiBaseUrl === 'string' && patch.beamApiBaseUrl.trim()
+        ? patch.beamApiBaseUrl.trim().slice(0, 220)
+        : current.beamApiBaseUrl,
+    updatedAt: nowIso(),
+    updatedBy: String(updatedBy || 'superadmin').slice(0, 80),
+  };
+
+  db.prepare(
+    `INSERT INTO global_settings (key, value_json, updated_at) VALUES ('payment_provider', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+  ).run(JSON.stringify(next), next.updatedAt);
+  return next;
 }

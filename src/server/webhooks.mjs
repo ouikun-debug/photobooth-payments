@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import express from 'express';
-import { nowIso } from './db.mjs';
+import { beamChargeMatchesOrder, resolvePaymentProviderConfig, verifyBeamWebhookSignature } from './beam.mjs';
+import { getStoredPaymentProviderConfig, nowIso } from './db.mjs';
 
 export function mountStripeWebhook(app, { db, stripe, webhookSecret, alertEngine = null }) {
   const findEvent = db.prepare(`SELECT id FROM stripe_events WHERE id = ?`);
@@ -192,4 +194,157 @@ export function mountStripeWebhook(app, { db, stripe, webhookSecret, alertEngine
       return res.status(500).json({ error: 'webhook_processing_failed' });
     }
   });
+}
+
+/**
+ * Beam Checkout webhook (Charges QR PromptPay).
+ * Must mount with express.raw before express.json — signature is HMAC over raw body.
+ */
+export function mountBeamWebhook(app, { db, beamEnv = {}, alertEngine = null }) {
+  const findEvent = db.prepare(`SELECT id FROM beam_events WHERE id = ?`);
+  const insertEvent = db.prepare(
+    `INSERT INTO beam_events (id, type, outcome, received_at) VALUES (?, ?, ?, ?)`,
+  );
+  const updateEventOutcome = db.prepare(`UPDATE beam_events SET outcome = ? WHERE id = ?`);
+  const findOrderById = db.prepare(`SELECT * FROM orders WHERE id = ?`);
+  const findOrderByCharge = db.prepare(`SELECT * FROM orders WHERE payment_intent_id = ?`);
+
+  const markPaid = db.prepare(`
+    UPDATE orders
+    SET payment_status = 'paid',
+        fulfillment_status = 'ready',
+        payment_intent_id = COALESCE(payment_intent_id, ?),
+        paid_at = ?,
+        error = NULL
+    WHERE id = ? AND payment_status = 'pending'
+  `);
+
+  const flagPaidAfterCancel = db.prepare(`
+    UPDATE orders
+    SET payment_status = 'paid_after_cancel',
+        payment_intent_id = COALESCE(payment_intent_id, ?),
+        paid_at = COALESCE(paid_at, ?),
+        error = 'Payment succeeded after order was expired or canceled; manual review required'
+    WHERE id = ? AND payment_status IN ('expired', 'failed')
+  `);
+
+  const markTerminalFailure = db.prepare(`
+    UPDATE orders
+    SET payment_status = ?,
+        fulfillment_status = 'not_started',
+        error = COALESCE(?, error)
+    WHERE id = ? AND payment_status = 'pending'
+  `);
+
+  app.post('/webhooks/beam', express.raw({ type: 'application/json', limit: '256kb' }), (req, res) => {
+    const resolved = resolvePaymentProviderConfig(getStoredPaymentProviderConfig(db), beamEnv);
+    if (!resolved.beamWebhookSecret) {
+      return res.status(503).json({ error: 'beam_webhook_not_configured' });
+    }
+
+    const signature = req.get('x-beam-signature') || '';
+    if (!verifyBeamWebhookSignature(req.body, signature, resolved.beamWebhookSecret)) {
+      return res.status(400).json({ error: 'invalid_beam_signature' });
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body || ''));
+    } catch {
+      return res.status(400).json({ error: 'invalid_beam_json' });
+    }
+
+    const eventType = String(req.get('x-beam-event') || '').trim() || 'unknown';
+    const chargeId = typeof payload?.chargeId === 'string' ? payload.chargeId : '';
+    const referenceId = typeof payload?.referenceId === 'string' ? payload.referenceId.trim() : '';
+    const eventId = `${eventType}:${chargeId || referenceId || cryptoRandomFallback(req.body)}`;
+
+    const processEvent = db.transaction(() => {
+      if (findEvent.get(eventId)) {
+        return { duplicate: true };
+      }
+      insertEvent.run(eventId, eventType, 'processed', nowIso());
+
+      if (eventType === 'charge.succeeded') {
+        const order =
+          (referenceId && findOrderById.get(referenceId)) ||
+          (chargeId && findOrderByCharge.get(chargeId)) ||
+          null;
+        if (!order) {
+          throw new Error(`Order not found yet for Beam charge ${chargeId || referenceId}`);
+        }
+        if (order.payment_provider && order.payment_provider !== 'beam') {
+          throw new Error(`Order ${order.id} is not a Beam payment`);
+        }
+        if (!beamChargeMatchesOrder(payload, order)) {
+          throw new Error(
+            `Beam charge ${chargeId} amount/currency/reference mismatch with order ${order.id}`,
+          );
+        }
+
+        const result = markPaid.run(chargeId || null, nowIso(), order.id);
+        if (result.changes === 0 && order.payment_status !== 'paid') {
+          const flagged = flagPaidAfterCancel.run(chargeId || null, nowIso(), order.id);
+          updateEventOutcome.run('paid_after_cancel', eventId);
+          console.error('ALERT: Beam charge succeeded after order was no longer pending', {
+            orderId: order.id,
+            previousStatus: order.payment_status,
+            chargeId,
+            flagged: flagged.changes > 0,
+          });
+          if (alertEngine) {
+            alertEngine.recordBoothEvent({
+              boothId: order.booth_id,
+              category: 'payment',
+              severity: 'critical',
+              code: 'paid_after_cancel',
+              orderId: order.id,
+              message: `ออเดอร์ ${order.id.slice(0, 8)} ถูกจ่ายเงิน ${Math.round(order.amount / 100)} บาท หลังหมดเวลา/ยกเลิก (Beam) กรุณาตรวจสอบคืนเงิน`,
+              metadata: {
+                previousStatus: order.payment_status,
+                chargeId,
+                amountSatang: order.amount,
+                provider: 'beam',
+              },
+            });
+          }
+        }
+        return { duplicate: false };
+      }
+
+      if (eventType === 'charge.failed') {
+        const order =
+          (referenceId && findOrderById.get(referenceId)) ||
+          (chargeId && findOrderByCharge.get(chargeId)) ||
+          null;
+        if (!order) {
+          updateEventOutcome.run('order_not_found', eventId);
+          return { duplicate: false };
+        }
+        const errMsg = payload?.failureCode ? String(payload.failureCode).slice(0, 500) : null;
+        markTerminalFailure.run('failed', errMsg, order.id);
+        return { duplicate: false };
+      }
+
+      updateEventOutcome.run('ignored_event_type', eventId);
+      return { duplicate: false };
+    });
+
+    try {
+      const outcome = processEvent();
+      return res.json({ received: true, duplicate: outcome.duplicate });
+    } catch (error) {
+      console.error('Beam webhook processing failed:', {
+        eventId,
+        type: eventType,
+        error: error.message,
+      });
+      return res.status(500).json({ error: 'webhook_processing_failed' });
+    }
+  });
+}
+
+function cryptoRandomFallback(rawBody) {
+  const buf = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody || ''), 'utf8');
+  return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
 }

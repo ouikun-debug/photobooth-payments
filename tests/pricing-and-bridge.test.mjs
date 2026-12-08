@@ -1145,6 +1145,40 @@ test('CaptureStudio hybrid mode auto-falls back to real-time DSLR Live View with
   );
 });
 
+test('CaptureStudio shows saving/finishing processing overlays and flash CSS keeps opacity at 0 after shutter', () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const src = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/components/CaptureStudio.tsx'), 'utf8');
+  const reviewSrc = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/lobfon/LobfonReview.tsx'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/styles.css'), 'utf8');
+
+  assert.match(src, /export function captureProcessingLabel/);
+  assert.match(src, /export const CAPTURE_FINISHING_HOLD_MS\s*=\s*300/);
+  assert.match(src, /setProcessingPhase\('saving'\)/);
+  assert.match(src, /setProcessingPhase\('finishing'\)/);
+  assert.match(src, /capture-processing-overlay/);
+  assert.match(src, /กำลังบันทึกช็อต…/);
+  assert.match(src, /กำลังเตรียมหน้ารีวิว…/);
+  assert.match(src, /CAPTURE_FINISHING_HOLD_MS/);
+  // Flash must stay transparent after the short shutter animation while capture awaits
+  assert.match(cssSrc, /\.flash-overlay\s*\{[\s\S]*?animation:\s*shutterFlash\s+160ms\s+ease-out\s+forwards/);
+  assert.match(cssSrc, /\.capture-processing-overlay\s*\{/);
+  assert.match(cssSrc, /@keyframes\s+captureProcessingSpin/);
+  // Review strip shows a real spinner while composite builds
+  assert.match(reviewSrc, /lf-strip-spinner/);
+  assert.match(reviewSrc, /กำลังสร้างตัวอย่าง…/);
+  assert.match(cssSrc, /\.lf-strip-spinner\s*\{/);
+
+  // Pure label helper contract (mirrored from CaptureStudio export for Node tests without a TSX loader)
+  function captureProcessingLabel(phase) {
+    if (phase === 'saving') return 'กำลังบันทึกช็อต…';
+    if (phase === 'finishing') return 'กำลังเตรียมหน้ารีวิว…';
+    return null;
+  }
+  assert.equal(captureProcessingLabel('saving'), 'กำลังบันทึกช็อต…');
+  assert.equal(captureProcessingLabel('finishing'), 'กำลังเตรียมหน้ารีวิว…');
+  assert.equal(captureProcessingLabel('idle'), null);
+});
+
 test('OTA eligibility enforces recent-activity wait, 5-min stale-idle fallback, 15-min abandoned-session fallback, and immediate emergency override', () => {
   const baseNow = 1_700_000_000_000;
   assert.equal(DEFAULT_OTA_STALE_IDLE_MS, 5 * 60 * 1000);

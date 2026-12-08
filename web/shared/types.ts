@@ -330,6 +330,26 @@ export interface EmergencyMaintenanceState {
   updatedBy: string | null;
 }
 
+export type PromptPayProvider = 'stripe' | 'beam';
+
+export interface MaskedSecretState {
+  configured: boolean;
+  last4: string | null;
+}
+
+/** Super-admin payment provider settings (secrets are masked). */
+export interface PaymentProviderConfigPublic {
+  provider: PromptPayProvider;
+  beamMerchantId: string;
+  beamApiBaseUrl: string;
+  beamApiKey: MaskedSecretState;
+  beamWebhookSecret: MaskedSecretState;
+  beamReady: boolean;
+  webhookReady: boolean;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
 export type RemoteCommandType = 'close_camera_conflicts' | 'repair_ssh' | 'restart_kiosk';
 
 export interface RemoteCommandRecord {
@@ -442,6 +462,7 @@ export interface CreateOrderResponse {
   paymentMethod: 'promptpay' | 'voucher_free' | 'ticket';
   paymentStatus: 'pending' | 'paid';
   fulfillmentStatus: 'waiting_payment' | 'ready';
+  paymentProvider?: 'stripe' | 'beam' | 'none';
   paymentIntentId?: string;
   pricing: PricingBreakdown;
   qr?: {

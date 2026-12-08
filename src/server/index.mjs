@@ -25,8 +25,27 @@ const stripeKey = process.env.STRIPE_SECRET_KEY || '';
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
 const adminToken = process.env.ADMIN_TOKEN || '';
 const trustCloudflare = process.env.TRUST_CLOUDFLARE !== 'false';
+const paymentProviderEnv = String(process.env.PAYMENT_PROVIDER || 'stripe')
+  .trim()
+  .toLowerCase();
+const beamEnv = {
+  PAYMENT_PROVIDER: paymentProviderEnv,
+  BEAM_MERCHANT_ID: process.env.BEAM_MERCHANT_ID || '',
+  BEAM_API_KEY: process.env.BEAM_API_KEY || '',
+  BEAM_WEBHOOK_SECRET: process.env.BEAM_WEBHOOK_SECRET || '',
+  BEAM_API_BASE_URL: process.env.BEAM_API_BASE_URL || '',
+};
 
-if (!stripeKey || !webhookSecret || !adminToken || !publicBaseUrl) {
+if (!adminToken || !publicBaseUrl) {
+  throw new Error('Set ADMIN_TOKEN and PUBLIC_BASE_URL.');
+}
+if (paymentProviderEnv === 'beam') {
+  if (!beamEnv.BEAM_MERCHANT_ID || !beamEnv.BEAM_API_KEY || !beamEnv.BEAM_WEBHOOK_SECRET) {
+    throw new Error(
+      'PAYMENT_PROVIDER=beam requires BEAM_MERCHANT_ID, BEAM_API_KEY, and BEAM_WEBHOOK_SECRET (or configure them in Admin after boot with Stripe keys present).',
+    );
+  }
+} else if (!stripeKey || !webhookSecret) {
   throw new Error('Set STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, ADMIN_TOKEN, and PUBLIC_BASE_URL.');
 }
 if (isProd) {
@@ -56,11 +75,13 @@ const stripeHttpAgent = new https.Agent({
   maxSockets: 20,
   family: 4,
 });
-const stripe = new Stripe(stripeKey, {
-  httpAgent: stripeHttpAgent,
-  timeout: 12_000,
-  maxNetworkRetries: 1,
-});
+const stripe = stripeKey
+  ? new Stripe(stripeKey, {
+      httpAgent: stripeHttpAgent,
+      timeout: 12_000,
+      maxNetworkRetries: 1,
+    })
+  : null;
 const mailer = createMailer({
   smtpUrl: process.env.SMTP_URL,
   resendApiKey: process.env.RESEND_API_KEY,
@@ -86,6 +107,7 @@ const app = createApp({
     backupIntervalHours,
     defaultPromptPayEmail: process.env.PROMPTPAY_RECEIPT_EMAIL || 'kiosk@photobooth.local',
     supportSshPublicKeys: process.env.SUPPORT_SSH_PUBLIC_KEYS || '',
+    beamEnv,
   },
 });
 
@@ -97,6 +119,7 @@ const cleanup = createCleanupWorker({
   alertEngine,
   maxMediaBytes: Math.round(maxMediaGb * 1024 * 1024 * 1024),
   backupIntervalHours,
+  beamEnv,
 });
 cleanup.start();
 // Run an initial background sweep & scheduled backup check 15s after startup

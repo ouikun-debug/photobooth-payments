@@ -34,3 +34,7 @@ Produces `native/camera-daemon/bin/pb-camera-daemon.exe` (gitignored `*.exe`). T
 ## Nikon `S-SDKD5000-011BF-ALLIN/`
 
 Reference / field validation only (MAID Type0003 docs + x64 samples). **Do not** redistribute or bind those binaries in this daemon — bitness and license differ from the digiCamControl x86 host path.
+
+## Nikon Image SDK `SDK-252/` (NkImg)
+
+Not used. That tree is Nikon’s **Image** SDK (NEF/color processing), not USB Live View/capture. Runtime tether stays on digiCamControl `Devices.dll`. Keep local copies gitignored — do not pack into OTA.

@@ -44,7 +44,10 @@ export function LobfonReview({
         {previewComposite ? (
           <img src={previewComposite} alt="Preview" className="lf-strip-img" />
         ) : (
-          <div className="lf-strip-placeholder">กำลังสร้างตัวอย่าง…</div>
+          <div className="lf-strip-placeholder" role="status" aria-live="polite">
+            <div className="lf-strip-spinner" aria-hidden />
+            <span>กำลังสร้างตัวอย่าง…</span>
+          </div>
         )}
       </aside>
 

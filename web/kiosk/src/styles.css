@@ -1223,12 +1223,22 @@ input {
   border-radius: 8px;
   border: 2px dashed var(--lf-primary);
   display: grid;
-  place-items: center;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
   text-align: center;
   padding: 12px;
   color: var(--lf-primary);
   font-weight: 700;
   background: rgba(255, 255, 255, 0.45);
+}
+.lf-strip-spinner {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 3px solid rgba(26, 86, 219, 0.25);
+  border-top-color: var(--lf-primary);
+  animation: captureProcessingSpin 0.75s linear infinite;
 }
 .lf-review-main {
   display: flex;
@@ -2256,7 +2266,8 @@ input {
   z-index: 5;
   background: #ffffff;
   pointer-events: none;
-  animation: shutterFlash 160ms ease-out;
+  /* forwards keeps opacity at 0 after 160ms so the white div does not snap opaque while DSLR capture awaits */
+  animation: shutterFlash 160ms ease-out forwards;
   will-change: opacity;
 }
 @keyframes shutterFlash {
@@ -2265,6 +2276,41 @@ input {
   }
   100% {
     opacity: 0;
+  }
+}
+
+.capture-processing-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  padding: 24px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.95);
+  background: rgba(11, 13, 18, 0.55);
+  pointer-events: none;
+}
+.capture-processing-overlay p {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.45);
+}
+.capture-processing-spinner {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.28);
+  border-top-color: #fff;
+  animation: captureProcessingSpin 0.75s linear infinite;
+}
+@keyframes captureProcessingSpin {
+  to {
+    transform: rotate(360deg);
   }
 }
 

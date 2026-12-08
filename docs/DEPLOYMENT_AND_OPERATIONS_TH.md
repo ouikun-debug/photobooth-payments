@@ -53,6 +53,7 @@
 | **โดเมนหลัก (Admin Dashboard)** | `https://photobooth.betweensunandmoon.coffee/` | หน้าเว็บหลังบ้านจัดการยอดขาย, บูธ, ธีม, กรอบ, คูปอง และบัตรคิว (เข้า `/admin` จะ redirect มา `/` อัตโนมัติ) |
 | **Healthcheck** | `https://photobooth.betweensunandmoon.coffee/health` | ตรวจสถานะเซิร์ฟเวอร์และการเชื่อมต่อ SQLite (`{"ok":true,"db":"ok"}`) |
 | **Stripe Webhook Endpoint** | `https://photobooth.betweensunandmoon.coffee/webhooks/stripe` | รับ Event ยืนยันการจ่ายเงิน PromptPay และคืนเงินจาก Stripe (ต้องลงทะเบียนใน Stripe Dashboard) |
+| **Beam Webhook Endpoint** | `https://photobooth.betweensunandmoon.coffee/webhooks/beam` | รับ `charge.succeeded` / `charge.failed` จาก Beam Lighthouse เมื่อสลับ provider เป็น Beam (ตรวจ `X-Beam-Signature`) |
 | **หน้าดาวน์โหลดรูปลูกค้า** | `https://photobooth.betweensunandmoon.coffee/d/<downloadToken>` | Branded Download Portal ที่ลูกค้าสแกน QR จากตู้เพื่อโหลดรูปกรอบ รูปเดี่ยว GIF หรือส่งเข้าอีเมล |
 | **API สำหรับเครื่องตู้บูธ** | `https://photobooth.betweensunandmoon.coffee/api/booths/<boothId>/*` | ใช้ใน `CENTRAL_API_URL` ของเครื่อง Windows เพื่อดึงคอนฟิก สร้างออเดอร์ และอัปโหลดรูป |
 | **API สำหรับ Admin** | `https://photobooth.betweensunandmoon.coffee/api/admin/*` | ตรวจสอบสิทธิ์ด้วย `HttpOnly; Secure; SameSite=Strict` Cookie หรือ `Bearer ADMIN_TOKEN` |
@@ -66,6 +67,22 @@
 > - **`photobooth.betweensunandmoon.coffee` → `127.0.0.1:8080` (`photobooth-payments-payments-1`)**
 >
 > ทั้งหมดวิ่งผ่าน Nginx ตัวเดียวกันคือ **`bsm-costing-nginx-1`** ที่ใช้ Cloudflare Origin CA Wildcard Cert (`*.betweensunandmoon.coffee`) **จึงห้ามรัน Caddy (`--profile vps`) บนเครื่อง `bsm`** เพื่อไม่ให้ชนพอร์ต `80`/`443`
+
+---
+
+## 2a. Beam Checkout QR PromptPay (ช่องทางทางเลือก)
+
+1. ใน Admin (Super Admin) → แท็บ **Releases / OTA** → การ์ด **ช่องทาง PromptPay (Stripe / Beam)** ใส่:
+   - Beam Merchant ID
+   - API Key
+   - Webhook HMAC key (base64 จาก Lighthouse)
+   - Environment: Production หรือ Playground
+2. ใน [Beam Lighthouse](https://lighthouse.beamcheckout.com/) → Developers → Webhooks ลงทะเบียน URL  
+   `https://photobooth.betweensunandmoon.coffee/webhooks/beam`  
+   และสมัครอย่างน้อย `charge.succeeded`, `charge.failed`
+3. กดบันทึกแล้วเลือกผู้ให้บริการ **Beam** — มีผลกับออเดอร์ PromptPay ใหม่ทั้งระบบทันที (ออเดอร์ Stripe เก่ายัง reconcile ผ่าน Stripe ตามเดิม)
+4. Env fallback (ถ้ายังไม่ใส่ใน Dashboard): `BEAM_MERCHANT_ID`, `BEAM_API_KEY`, `BEAM_WEBHOOK_SECRET`, `BEAM_API_BASE_URL`, `PAYMENT_PROVIDER=beam`  
+   **ห้าม** ใส่กุญแจ Beam ใน booth `.env.agent` หรือ frontend bundle
 
 ---
 

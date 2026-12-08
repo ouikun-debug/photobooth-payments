@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CloudUpload,
   Copy,
+  CreditCard,
   Download,
   PauseCircle,
   PlayCircle,
@@ -22,6 +23,8 @@ import type {
   BoothHardwareStatus,
   BoothOtaStatus,
   EmergencyMaintenanceState,
+  PaymentProviderConfigPublic,
+  PromptPayProvider,
 } from '../../../shared/types';
 
 /** Published-release table shows only the newest N rows (API still returns full history for rollback selects). */
@@ -209,6 +212,12 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
   const [maintenance, setMaintenance] = useState<EmergencyMaintenanceState | null>(null);
   const [maintMessage, setMaintMessage] = useState('ระบบชำระเงินกำลังปรับปรุงชั่วคราว กรุณารอสักครู่');
   const [pausePaymentsOnly, setPausePaymentsOnly] = useState(true);
+  const [paymentProvider, setPaymentProvider] = useState<PaymentProviderConfigPublic | null>(null);
+  const [payProviderDraft, setPayProviderDraft] = useState<PromptPayProvider>('stripe');
+  const [beamMerchantId, setBeamMerchantId] = useState('');
+  const [beamApiKeyInput, setBeamApiKeyInput] = useState('');
+  const [beamWebhookSecretInput, setBeamWebhookSecretInput] = useState('');
+  const [beamApiBaseUrl, setBeamApiBaseUrl] = useState('https://api.beamcheckout.com');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -239,36 +248,94 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
   const [releaseNotes, setReleaseNotes] = useState('');
   const [zipFile, setZipFile] = useState<File | null>(null);
 
-  const loadAll = useCallback(async (silent = false) => {
-    if (!silent) {
-      setLoading(true);
-      setError(null);
-    }
-    try {
-      const [relRes, boothList, maintRes] = await Promise.all([
-        adminApi<ReleasesResponse>('/api/admin/releases'),
-        adminApi<BoothFleetRow[]>('/api/admin/booths'),
-        adminApi<EmergencyMaintenanceState>('/api/admin/emergency-maintenance'),
-      ]);
-      setData(relRes);
-      setBooths(boothList);
-      setMaintenance(maintRes);
+  const loadAll = useCallback(
+    async (silent = false) => {
       if (!silent) {
-        if (maintRes?.message) setMaintMessage(maintRes.message);
-        setPausePaymentsOnly(maintRes?.pausePaymentsOnly !== false);
+        setLoading(true);
+        setError(null);
       }
-    } catch (err) {
-      if (!silent) {
-        setError(err instanceof Error ? err.message : 'โหลดข้อมูล Release ไม่สำเร็จ');
+      try {
+        const [relRes, boothList, maintRes, payRes] = await Promise.all([
+          adminApi<ReleasesResponse>('/api/admin/releases'),
+          adminApi<BoothFleetRow[]>('/api/admin/booths'),
+          adminApi<EmergencyMaintenanceState>('/api/admin/emergency-maintenance'),
+          isSuperAdmin
+            ? adminApi<PaymentProviderConfigPublic>('/api/admin/payment-provider')
+            : Promise.resolve(null),
+        ]);
+        setData(relRes);
+        setBooths(boothList);
+        setMaintenance(maintRes);
+        if (payRes) {
+          setPaymentProvider(payRes);
+          if (!silent) {
+            setPayProviderDraft(payRes.provider);
+            setBeamMerchantId(payRes.beamMerchantId || '');
+            setBeamApiBaseUrl(payRes.beamApiBaseUrl || 'https://api.beamcheckout.com');
+            setBeamApiKeyInput('');
+            setBeamWebhookSecretInput('');
+          }
+        }
+        if (!silent) {
+          if (maintRes?.message) setMaintMessage(maintRes.message);
+          setPausePaymentsOnly(maintRes?.pausePaymentsOnly !== false);
+        }
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'โหลดข้อมูล Release ไม่สำเร็จ');
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, []);
+    },
+    [isSuperAdmin],
+  );
 
   useEffect(() => {
     void loadAll(false);
   }, [loadAll]);
+
+  async function handleSavePaymentProvider() {
+    if (
+      payProviderDraft === 'beam' &&
+      !window.confirm(
+        'ยืนยันสลับ PromptPay ทั้งระบบไปใช้ Beam Checkout? ออเดอร์ใหม่จะสร้าง QR ผ่าน Beam (ออเดอร์เก่าของ Stripe ยัง poll/webhook เดิม)',
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const body: Record<string, unknown> = {
+        provider: payProviderDraft,
+        beamMerchantId: beamMerchantId.trim(),
+        beamApiBaseUrl,
+      };
+      if (beamApiKeyInput.trim()) body.beamApiKey = beamApiKeyInput.trim();
+      if (beamWebhookSecretInput.trim()) body.beamWebhookSecret = beamWebhookSecretInput.trim();
+      const res = await adminApi<PaymentProviderConfigPublic>('/api/admin/payment-provider', {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      });
+      setPaymentProvider(res);
+      setPayProviderDraft(res.provider);
+      setBeamMerchantId(res.beamMerchantId || '');
+      setBeamApiBaseUrl(res.beamApiBaseUrl || 'https://api.beamcheckout.com');
+      setBeamApiKeyInput('');
+      setBeamWebhookSecretInput('');
+      setNotice(
+        res.provider === 'beam'
+          ? 'บันทึกแล้ว — ระบบใช้ Beam QR PromptPay ทั้งระบบ (ตั้ง webhook URL เป็น /webhooks/beam ใน Lighthouse)'
+          : 'บันทึกแล้ว — ระบบใช้ Stripe PromptPay ตามเดิม',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'บันทึกช่องทางชำระเงินไม่สำเร็จ');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   // Live auto-refresh every 2.5 seconds whenever any booth has an active OTA update in progress
   const hasActiveOta = booths.some(isBoothOtaActive);
@@ -576,6 +643,113 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
               <PlayCircle size={14} /> กลับมาเปิดรับชำระเงินทันที
             </button>
           )}
+        </div>
+      )}
+
+      {isSuperAdmin && (
+        <div className="card stack">
+          <div className="between" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <CreditCard size={18} /> ช่องทาง PromptPay (Stripe / Beam)
+              </h2>
+              <p className="muted" style={{ margin: '4px 0 0' }}>
+                สลับผู้ให้บริการ QR ทั้งระบบ และใส่ Beam Merchant ID + API Key + Webhook HMAC key จาก Lighthouse
+                (กุญแจไม่ถูกส่งกลับมาเต็ม ๆ หลังบันทึก — เก็บเฉพาะบนเซิร์ฟเวอร์)
+              </p>
+            </div>
+            <span className={`badge ${paymentProvider?.provider === 'beam' ? 'ok' : 'warn'}`}>
+              ปัจจุบัน: {paymentProvider?.provider === 'beam' ? 'Beam' : 'Stripe'}
+            </span>
+          </div>
+
+          <div className="grid-2">
+            <div className="field">
+              <label htmlFor="pay-provider">ผู้ให้บริการ</label>
+              <select
+                id="pay-provider"
+                value={payProviderDraft}
+                onChange={(e) => setPayProviderDraft(e.target.value as PromptPayProvider)}
+              >
+                <option value="stripe">Stripe PromptPay</option>
+                <option value="beam">Beam Checkout QR PromptPay</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="beam-base-url">Beam API environment</label>
+              <select
+                id="beam-base-url"
+                value={beamApiBaseUrl}
+                onChange={(e) => setBeamApiBaseUrl(e.target.value)}
+              >
+                <option value="https://api.beamcheckout.com">Production (api.beamcheckout.com)</option>
+                <option value="https://playground.api.beamcheckout.com">
+                  Playground (playground.api.beamcheckout.com)
+                </option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="beam-merchant-id">Beam Merchant ID</label>
+              <input
+                id="beam-merchant-id"
+                value={beamMerchantId}
+                onChange={(e) => setBeamMerchantId(e.target.value)}
+                placeholder="m_…"
+                autoComplete="off"
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="beam-api-key">
+                Beam API Key
+                {paymentProvider?.beamApiKey?.configured
+                  ? ` (ตั้งแล้ว ···${paymentProvider.beamApiKey.last4 || ''})`
+                  : ' (ยังไม่ตั้ง)'}
+              </label>
+              <input
+                id="beam-api-key"
+                type="password"
+                value={beamApiKeyInput}
+                onChange={(e) => setBeamApiKeyInput(e.target.value)}
+                placeholder={paymentProvider?.beamApiKey?.configured ? 'เว้นว่างไว้ถ้าไม่เปลี่ยน' : 'วาง API Key'}
+                autoComplete="new-password"
+              />
+            </div>
+            <div className="field" style={{ gridColumn: '1 / -1' }}>
+              <label htmlFor="beam-webhook-secret">
+                Beam Webhook HMAC key (base64 จาก Lighthouse)
+                {paymentProvider?.beamWebhookSecret?.configured
+                  ? ` (ตั้งแล้ว ···${paymentProvider.beamWebhookSecret.last4 || ''})`
+                  : ' (ยังไม่ตั้ง)'}
+              </label>
+              <input
+                id="beam-webhook-secret"
+                type="password"
+                value={beamWebhookSecretInput}
+                onChange={(e) => setBeamWebhookSecretInput(e.target.value)}
+                placeholder={
+                  paymentProvider?.beamWebhookSecret?.configured ? 'เว้นว่างไว้ถ้าไม่เปลี่ยน' : 'วาง HMAC key'
+                }
+                autoComplete="new-password"
+              />
+              <p className="muted" style={{ margin: '6px 0 0', fontSize: 13 }}>
+                ลงทะเบียน webhook ใน Lighthouse ชี้มาที่ <code>/webhooks/beam</code> แล้วสมัครเหตุการณ์{' '}
+                <code>charge.succeeded</code> / <code>charge.failed</code>
+              </p>
+            </div>
+          </div>
+
+          <div className="between" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+              สถานะ Beam: API {paymentProvider?.beamReady ? 'พร้อม' : 'ยังไม่ครบ'} · Webhook{' '}
+              {paymentProvider?.webhookReady ? 'พร้อม' : 'ยังไม่ครบ'}
+              {paymentProvider?.updatedAt
+                ? ` · อัปเดตล่าสุด ${formatDateTimeTh(paymentProvider.updatedAt)}`
+                : ''}
+            </p>
+            <button type="button" disabled={busy} onClick={() => void handleSavePaymentProvider()}>
+              บันทึกช่องทางชำระเงิน
+            </button>
+          </div>
         </div>
       )}
 

@@ -220,7 +220,7 @@ test('Central remote remediation API enforces whitelist (400), confirmation (400
 
   try {
     // Verify SQLite migration v8 created booth_remote_commands
-    assert.equal(db.pragma('user_version', { simple: true }), 9);
+    assert.equal(db.pragma('user_version', { simple: true }), 10);
 
     // Register Owner A (booth-a) and Owner B (booth-b) for strict multi-tenant isolation checks
     const codeA = await (

@@ -3,7 +3,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import express from 'express';
 import { createAdminSessionManager, createBoothAuth, createRateLimiter, getClientIp } from './auth.mjs';
-import { mountStripeWebhook } from './webhooks.mjs';
+import { mountBeamWebhook, mountStripeWebhook } from './webhooks.mjs';
 import { createAdminRouter } from './routes/admin.mjs';
 import { createOwnersRouter } from './routes/owners.mjs';
 import { createStorageAdminRouter } from './routes/storage-admin.mjs';
@@ -53,11 +53,16 @@ export function createApp({
     next();
   });
 
-  // Stripe webhook MUST be mounted before express.json() so signature verifies raw bytes
+  // Payment webhooks MUST be mounted before express.json() so signatures verify raw bytes
   mountStripeWebhook(app, {
     db,
     stripe,
     webhookSecret: config.webhookSecret,
+    alertEngine: resolvedAlertEngine,
+  });
+  mountBeamWebhook(app, {
+    db,
+    beamEnv: config.beamEnv || {},
     alertEngine: resolvedAlertEngine,
   });
 
@@ -174,6 +179,7 @@ export function createApp({
       publicBaseUrl,
       defaultPromptPayEmail: config.defaultPromptPayEmail,
       supportSshPublicKeys: config.supportSshPublicKeys,
+      beamEnv: config.beamEnv || {},
     }),
   );
 
@@ -186,6 +192,7 @@ export function createApp({
     alertEngine: resolvedAlertEngine,
     releasesDir: config.releasesDir,
     publicBaseUrl,
+    beamEnv: config.beamEnv || {},
   });
 
   // Serve built React Admin SPA from dist/admin (never expose kiosk on central server)

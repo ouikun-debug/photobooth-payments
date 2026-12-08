@@ -19,6 +19,9 @@ native/camera-daemon/bin/
 # Nikon Module SDK (MAID Type0003) — reference / field validation only; do NOT redistribute in OTA
 S-SDKD5000-011BF-ALLIN/
 
+# Nikon Image SDK (NkImg / SDK-252) — NEF/image processing samples only; NOT camera tether; do NOT redistribute in OTA
+SDK-252/
+
 # Binary archives & installers (never commit large binaries to Git)
 *.zip
 *.msi

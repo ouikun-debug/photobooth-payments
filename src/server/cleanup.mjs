@@ -1,4 +1,5 @@
-import { nowIso } from './db.mjs';
+import { beamChargeMatchesOrder, createBeamClient, resolvePaymentProviderConfig } from './beam.mjs';
+import { getStoredPaymentProviderConfig, nowIso } from './db.mjs';
 
 function clearSessionRowFiles(db, mediaStore, row) {
   let filesDeleted = 0;
@@ -231,6 +232,7 @@ export function createCleanupWorker({
   intervalMs = 60 * 1000,
   pendingMaxAgeMs = 20 * 60 * 1000,
   orphanSweepIntervalMs = 60 * 60 * 1000,
+  beamEnv = {},
 }) {
   let running = false;
   let lastOrphanSweepMs = 0;
@@ -283,18 +285,27 @@ export function createCleanupWorker({
         }
       }
 
-      // 4. Reconcile stale pending PromptPay orders
+      // 4. Reconcile stale pending PromptPay orders (Stripe or Beam)
       const cutoff = new Date(Date.now() - pendingMaxAgeMs).toISOString();
       const staleOrders = db
         .prepare(
-          `SELECT id, payment_intent_id FROM orders
+          `SELECT id, payment_intent_id, payment_provider, amount, currency FROM orders
            WHERE payment_status = 'pending' AND payment_method = 'promptpay' AND created_at <= ?
            LIMIT 25`,
         )
         .all(cutoff);
 
+      const beamCfg = resolvePaymentProviderConfig(getStoredPaymentProviderConfig(db), beamEnv);
+      const beamClient = beamCfg.beamReady
+        ? createBeamClient({
+            merchantId: beamCfg.beamMerchantId,
+            apiKey: beamCfg.beamApiKey,
+            apiBaseUrl: beamCfg.beamApiBaseUrl,
+          })
+        : null;
+
       for (const order of staleOrders) {
-        if (!order.payment_intent_id || !stripe?.paymentIntents) {
+        if (!order.payment_intent_id) {
           db.prepare(
             `UPDATE orders SET payment_status = 'expired', fulfillment_status = 'not_started'
              WHERE id = ? AND payment_status = 'pending'`,
@@ -302,6 +313,37 @@ export function createCleanupWorker({
           continue;
         }
         try {
+          if (order.payment_provider === 'beam') {
+            if (!beamClient) {
+              db.prepare(
+                `UPDATE orders SET payment_status = 'expired', fulfillment_status = 'not_started'
+                 WHERE id = ? AND payment_status = 'pending'`,
+              ).run(order.id);
+              continue;
+            }
+            const charge = await beamClient.getCharge(order.payment_intent_id);
+            const status = String(charge?.status || '').toUpperCase();
+            if (status === 'SUCCEEDED' && beamChargeMatchesOrder(charge, order)) {
+              db.prepare(
+                `UPDATE orders SET payment_status = 'paid', fulfillment_status = 'ready', paid_at = ?
+                 WHERE id = ? AND payment_status = 'pending'`,
+              ).run(nowIso(), order.id);
+            } else {
+              db.prepare(
+                `UPDATE orders SET payment_status = 'expired', fulfillment_status = 'not_started'
+                 WHERE id = ? AND payment_status = 'pending'`,
+              ).run(order.id);
+            }
+            continue;
+          }
+
+          if (!stripe?.paymentIntents) {
+            db.prepare(
+              `UPDATE orders SET payment_status = 'expired', fulfillment_status = 'not_started'
+               WHERE id = ? AND payment_status = 'pending'`,
+            ).run(order.id);
+            continue;
+          }
           const pi = await stripe.paymentIntents.retrieve(order.payment_intent_id);
           if (pi.status === 'succeeded') {
             db.prepare(

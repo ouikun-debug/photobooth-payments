@@ -10,23 +10,55 @@
 
 ## 1. สถานะระบบปัจจุบัน (Current System Status)
 
-อัปเดตล่าสุด: **8 ธันวาคม 2026 (UTC+7)**
+อัปเดตล่าสุด: **9 ธันวาคม 2026 (UTC+7)**
 
 | รายการ | สถานะปัจจุบัน | รายละเอียด |
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.38` Live** | `commit=042ff97` — SSH ฝังเครื่อง + OTA SSH survival + headless DSLR + Releases preview=3 |
-| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.38` |
-| **Automated Test Suite** | 🟢 **`v1.2.38` on Production** | SSH machine-embed + DSLR re-probe failover + OTA survival + Releases preview |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.39` releasing** | Beam QR + capture loading spinner + ignore `SDK-252/` — อัปเดต commit หลัง deploy |
+| **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
+| **Automated Test Suite** | 🟢 **`v1.2.39`** | Beam HMAC/order/webhook/Admin + capture processing overlay (101 tests) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.38` Published (`d7279507-…`)** | sha256 `0d8b6c40…` (bundle `042ff97`) |
-| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` Live** | Chrome/stepper + `.lf-*-v2` screens 01–10 ตาม Figma |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.39` publishing** | รวม Kiosk capture loading; หลัง publish อัปเดต id/sha ใน changelog |
+| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` + capture loading in 1.2.39** | Chrome/stepper + `.lf-*-v2`; spinner หลังชัตเตอร์/ก่อนรีวิว |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-09 — `v1.2.39` Beam PromptPay + capture loading + ignore SDK-252 (releasing)
+**หัวข้อ:** รวม Beam QR (Admin API keys), แก้จอขาวหลังชัตเตอร์ + spinner, gitignore Nikon Image SDK
+- **Central:** migration v10, `/webhooks/beam`, Admin payment-provider card
+- **Kiosk OTA:** CaptureStudio saving/finishing overlay + flash `forwards`
+- **Ops:** `SDK-252/` gitignored (NkImg ไม่ใช่ camera tether)
+- **Database Migration:** `PRAGMA user_version = 10`
+
+### 2026-12-09 — Ignore Nikon Image SDK `SDK-252/` (ไม่ใช้ใน runtime)
+**บทบาท:** Software Manager — กัน commit/OTA ของ NkImg SDK โดยไม่ตั้งใจ
+- **`SDK-252/`**: Nikon Image SDK (NEF/สี) — ไม่ใช่ camera tether; ไม่ช่วย LV/ชัตเตอร์; gitignore คู่กับ `S-SDKD5000-…`
+- **Docs:** `native/camera-daemon/README.md`, `docs/kiosk-and-hardware.md`, ไฟล์นี้
+- **Database Migration:** ไม่มี
+- **Deploy:** ไม่ต้อง
+
+### 2026-12-09 — Beam Checkout QR PromptPay (ช่องทางใหม่ + ใส่ API key ใน Admin)
+**บทบาท:** Senior Dev + Software Manager + UX — เพิ่มผู้ให้บริการ PromptPay ทางเลือก โดยไม่ทำลาย Stripe path
+- **Provider:** Global `stripe` | `beam` ใน `global_settings.payment_provider` + Admin Super Admin หน้า Releases
+- **Beam:** Charges API `QR_PROMPT_PAY` (satang), inline QR เหมือนเดิม; webhook `/webhooks/beam` + HMAC; `payment_provider` / `beam_events` migration **v10**
+- **Secrets:** Merchant ID + API Key + Webhook HMAC ใส่ใน Dashboard ได้ — GET คืนค่าแบบ mask เท่านั้น; env เป็น fallback
+- **Touched:** `src/server/beam.mjs`, `db.mjs`, `webhooks.mjs`, `booth.mjs`, `cleanup.mjs`, `app.mjs`, `index.mjs`, `routes/releases.mjs`, `web/admin/.../ReleasesTab.tsx`, `tests/beam-payments.test.mjs`, docs
+- **Database Migration:** `PRAGMA user_version = 10`
+- **Deploy:** Central only (+ ตั้ง webhook Lighthouse → `https://<domain>/webhooks/beam`); ไม่ต้อง OTA ตู้
+
+### 2026-12-09 — Kiosk capture loading UX (จอขาวหลังชัตเตอร์ + spinner)
+**บทบาท:** Senior Dev + UX/UI — แก้จอขาวค้างระหว่างรอ DSLR บันทึก และให้แขกเห็นว่ากำลังประมวลผล
+- **Root cause:** `.flash-overlay` อนิเมชัน 160ms ไม่มี `forwards` → opacity กระโดดกลับเป็นทึบทั้งช่วง `grabSingleFrame`
+- **Fix:** `animation-fill-mode: forwards`; overlay `saving` / `finishing` ใน `CaptureStudio`; spinner ใน `LobfonReview` strip ตอนรอ composite
+- **digiCam note:** หน้าต่าง digiCam ก่อนถ่ายรอบแรก = bootstrap fallback เมื่อ daemon `:5514` ไม่ healthy (ไม่ใช่ Nikon S-SDK โดยตรง); Bridge ไม่ spawn digiCam — ดู `docs/kiosk-and-hardware.md`
+- **Touched:** `web/kiosk/src/components/CaptureStudio.tsx`, `web/kiosk/src/lobfon/LobfonReview.tsx`, `web/kiosk/src/styles.css`, `tests/pricing-and-bridge.test.mjs`, `docs/kiosk-and-hardware.md`, ไฟล์นี้
+- **Database Migration:** ไม่มี
+- **Deploy:** ต้อง Windows Booth OTA (Kiosk SPA) — ยังไม่ commit/push จนกว่าผู้ใช้ยืนยัน
 
 ### 2026-12-09 — Admin Dashboard dark mode
 **บทบาท:** Senior Dev + UX/UI — เพิ่มโหมดมืดให้หน้า Admin ใช้จริงได้โดยไม่ทำลายแบรนด์ LobFon
@@ -660,6 +692,8 @@
 - [x] **Lobfon Figma layout rebuild (pixel-closer)**: chrome stepper + `.lf-*-v2` screens ตาม mock 01–10 (`v1.2.34`)
 - [x] **Hide digiCamControl Live View Win32 window during capture**: OS hide after `LiveViewWnd_Show` without stopping `/liveview.jpg` (`v1.2.34`)
 - [x] **LobFon DSLR Live View UX field bugs**: burst cloak watcher + off-screen/TOOLWINDOW, full-bleed dark stage canvas, gate countdown on first frame + freeze/flash/preview (`v1.2.37`)
+- [x] **Capture loading UX (flash forwards + saving/finishing spinner + review strip spinner)**: ไม่ให้จอขาวค้างระหว่าง `grabSingleFrame` (local, รอ OTA)
+- [x] **Beam Checkout QR PromptPay + Admin API key form (global stripe|beam)**: Charges `QR_PROMPT_PAY` + `/webhooks/beam` + migration v10 (local, รอ deploy Central)
 - [x] **Headless `pb-camera-daemon` (Devices.dll) + digiCam `:5513` auto fallback**: zero WPF windows for Nikon/Canon; `S-SDKD5000` reference-only (`v1.2.38` local)
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ
 - [x] **OTA Unstick + Always-On SSH (`v1.2.35`)**: TEMP updater, ota-lock, no mid-OTA RemoteSSH restart, 30s command poll, 10m stale lock recovery — live + OTA published

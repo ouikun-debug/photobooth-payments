@@ -3,8 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import { getEmergencyMaintenance, nowIso, saveEmergencyMaintenance } from '../db.mjs';
+import {
+  normalizeBeamApiBaseUrl,
+  resolvePaymentProviderConfig,
+  toPublicPaymentProviderConfig,
+} from '../beam.mjs';
+import {
+  getEmergencyMaintenance,
+  getStoredPaymentProviderConfig,
+  nowIso,
+  saveEmergencyMaintenance,
+  savePaymentProviderConfig,
+} from '../db.mjs';
 import { sha256 } from '../auth.mjs';
+import { writeAdminAudit } from '../audit-log.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -94,7 +106,16 @@ function formatReleaseRow(row) {
 
 export function mountReleaseRoutes(
   app,
-  { db, adminAuth, boothAuth, loginLimiter = null, alertEngine = null, releasesDir, publicBaseUrl },
+  {
+    db,
+    adminAuth,
+    boothAuth,
+    loginLimiter = null,
+    alertEngine = null,
+    releasesDir,
+    publicBaseUrl,
+    beamEnv = {},
+  },
 ) {
   const resolvedDir = path.resolve(releasesDir || './data/releases');
   fs.mkdirSync(resolvedDir, { recursive: true });
@@ -633,6 +654,88 @@ export function mountReleaseRoutes(
   adminRel.put('/emergency-maintenance', adminAuth.requireSuperAdmin, (req, res) => {
     const next = saveEmergencyMaintenance(db, req.body || {}, req.actor.label || 'superadmin');
     return res.json(next);
+  });
+
+  // --- Global PromptPay provider (Stripe | Beam) + Beam API credentials (Super Admin) ---
+  adminRel.get('/payment-provider', adminAuth.requireSuperAdmin, (_req, res) => {
+    const resolved = resolvePaymentProviderConfig(getStoredPaymentProviderConfig(db), beamEnv);
+    return res.json(toPublicPaymentProviderConfig(resolved));
+  });
+
+  adminRel.put('/payment-provider', adminAuth.requireSuperAdmin, (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (body.provider !== undefined && body.provider !== 'stripe' && body.provider !== 'beam') {
+      return res.status(400).json({ error: 'invalid_provider' });
+    }
+    if (body.provider === 'beam') {
+      const preview = resolvePaymentProviderConfig(
+        {
+          ...getStoredPaymentProviderConfig(db),
+          provider: 'beam',
+          beamMerchantId:
+            typeof body.beamMerchantId === 'string'
+              ? body.beamMerchantId
+              : getStoredPaymentProviderConfig(db).beamMerchantId,
+          beamApiKey:
+            typeof body.beamApiKey === 'string' && body.beamApiKey.trim()
+              ? body.beamApiKey
+              : getStoredPaymentProviderConfig(db).beamApiKey,
+          beamWebhookSecret:
+            typeof body.beamWebhookSecret === 'string' && body.beamWebhookSecret.trim()
+              ? body.beamWebhookSecret
+              : getStoredPaymentProviderConfig(db).beamWebhookSecret,
+        },
+        beamEnv,
+      );
+      if (!preview.beamReady) {
+        return res.status(400).json({
+          error: 'beam_credentials_required',
+          message: 'ต้องมี Beam Merchant ID และ API Key ก่อนสลับไปใช้ Beam',
+        });
+      }
+      if (!preview.webhookReady) {
+        return res.status(400).json({
+          error: 'beam_webhook_secret_required',
+          message: 'ต้องมี Beam Webhook HMAC key (จาก Lighthouse) ก่อนสลับไปใช้ Beam',
+        });
+      }
+    }
+
+    const stored = savePaymentProviderConfig(
+      db,
+      {
+        provider: body.provider,
+        beamMerchantId: body.beamMerchantId,
+        beamApiKey: body.beamApiKey,
+        beamWebhookSecret: body.beamWebhookSecret,
+        beamApiBaseUrl:
+          body.beamApiBaseUrl !== undefined ? normalizeBeamApiBaseUrl(body.beamApiBaseUrl) : undefined,
+        clearBeamApiKey: Boolean(body.clearBeamApiKey),
+        clearBeamWebhookSecret: Boolean(body.clearBeamWebhookSecret),
+      },
+      req.actor.label || 'superadmin',
+    );
+
+    try {
+      writeAdminAudit(db, {
+        actor: req.actor,
+        action: 'payment_provider.update',
+        resourceType: 'payment_provider',
+        resourceId: 'global',
+        details: {
+          provider: stored.provider,
+          beamMerchantId: stored.beamMerchantId || null,
+          beamApiBaseUrl: stored.beamApiBaseUrl,
+          apiKeyUpdated: Boolean(body.beamApiKey && String(body.beamApiKey).trim()),
+          webhookSecretUpdated: Boolean(body.beamWebhookSecret && String(body.beamWebhookSecret).trim()),
+        },
+      });
+    } catch {
+      // audit must not block config save
+    }
+
+    const resolved = resolvePaymentProviderConfig(stored, beamEnv);
+    return res.json(toPublicPaymentProviderConfig(resolved));
   });
 
   adminRel.put('/booths/:id/maintenance', adminAuth.requireAuth, (req, res) => {

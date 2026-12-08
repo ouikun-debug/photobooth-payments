@@ -2,7 +2,18 @@ import crypto from 'node:crypto';
 import express from 'express';
 import QRCode from 'qrcode';
 import { mergeBoothConfig, sanitizeSshPublicKeys } from '../defaults.mjs';
-import { getGlobalBoothConfig, nowIso, resolveBoothMaintenance } from '../db.mjs';
+import {
+  beamChargeMatchesOrder,
+  createBeamClient,
+  extractBeamQrPayload,
+  resolvePaymentProviderConfig,
+} from '../beam.mjs';
+import {
+  getGlobalBoothConfig,
+  getStoredPaymentProviderConfig,
+  nowIso,
+  resolveBoothMaintenance,
+} from '../db.mjs';
 import { calculateOrderPricing, validateTicketUsability, validateVoucherUsability } from '../pricing.mjs';
 import { sha256 } from '../auth.mjs';
 import { writeBoothStatus } from '../booth-status.mjs';
@@ -99,9 +110,25 @@ export function createBoothRouter({
   publicBaseUrl,
   defaultPromptPayEmail = 'kiosk@photobooth.local',
   supportSshPublicKeys = '',
+  beamEnv = {},
 }) {
   const router = express.Router({ mergeParams: true });
   const envSupportSshKeys = sanitizeSshPublicKeys(supportSshPublicKeys);
+
+  function getPaymentConfig() {
+    return resolvePaymentProviderConfig(getStoredPaymentProviderConfig(db), beamEnv);
+  }
+
+  function getBeamClientOrNull() {
+    const cfg = getPaymentConfig();
+    if (!cfg.beamReady) return null;
+    return createBeamClient({
+      merchantId: cfg.beamMerchantId,
+      apiKey: cfg.beamApiKey,
+      apiBaseUrl: cfg.beamApiBaseUrl,
+      fetchImpl: typeof beamEnv.fetchImpl === 'function' ? beamEnv.fetchImpl : globalThis.fetch,
+    });
+  }
 
   function resolveSupportSshPublicKeysForBooth(boothRow) {
     const globalCfg = getGlobalBoothConfig(db);
@@ -927,6 +954,7 @@ export function createBoothRouter({
     const orderId = crypto.randomUUID();
     const createdAt = nowIso();
     const maintenance = resolveBoothMaintenance(db, req.booth);
+    const payCfg = getPaymentConfig();
 
     // Atomic transaction for validation + reservation/redemption + order creation
     const createOrderTx = db.transaction(() => {
@@ -952,12 +980,21 @@ export function createBoothRouter({
 
       const pricing = calculateOrderPricing({ category, extraPrints, voucher, ticket });
 
-      // Enforce central/booth emergency maintenance pause before mutating vouchers/tickets or calling Stripe
+      // Enforce central/booth emergency maintenance pause before mutating vouchers/tickets or calling Stripe/Beam
       if (maintenance.paused && (!maintenance.pausePaymentsOnly || pricing.paymentMethod === 'promptpay')) {
         throw Object.assign(new Error('payments_paused'), {
           status: 503,
           messageText: maintenance.message,
         });
+      }
+
+      const isInstantPaid = pricing.finalAmount === 0;
+      const paymentProvider = isInstantPaid ? 'none' : payCfg.provider === 'beam' ? 'beam' : 'stripe';
+      if (paymentProvider === 'beam' && !payCfg.beamReady) {
+        throw Object.assign(new Error('beam_not_configured'), { status: 503 });
+      }
+      if (paymentProvider === 'stripe' && typeof stripe?.paymentIntents?.create !== 'function') {
+        throw Object.assign(new Error('stripe_not_configured'), { status: 503 });
       }
 
       // Atomically claim voucher usage (guarded against concurrent exhaustion)
@@ -984,13 +1021,12 @@ export function createBoothRouter({
         if (resT.changes === 0) throw Object.assign(new Error('ticket_already_redeemed'), { status: 409 });
       }
 
-      const isInstantPaid = pricing.finalAmount === 0;
       db.prepare(
         `INSERT INTO orders
            (id, booth_id, category_id, frame_id, base_amount, extra_prints, extra_print_amount,
             discount_amount, amount, currency, payment_method, voucher_id, ticket_id,
-            payment_status, fulfillment_status, created_at, paid_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'thb', ?, ?, ?, ?, ?, ?, ?)`,
+            payment_status, fulfillment_status, created_at, paid_at, payment_provider)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'thb', ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         orderId,
         req.booth.id,
@@ -1008,9 +1044,10 @@ export function createBoothRouter({
         isInstantPaid ? 'ready' : 'waiting_payment',
         createdAt,
         isInstantPaid ? createdAt : null,
+        paymentProvider,
       );
 
-      return { pricing, voucherId: voucher?.id || null, isInstantPaid };
+      return { pricing, voucherId: voucher?.id || null, isInstantPaid, paymentProvider };
     });
 
     let txResult;
@@ -1023,9 +1060,15 @@ export function createBoothRouter({
           message: err.messageText || maintenance.message,
         });
       }
+      if (
+        err?.status === 503 &&
+        (err.message === 'beam_not_configured' || err.message === 'stripe_not_configured')
+      ) {
+        return res.status(503).json({ error: err.message });
+      }
       throw err;
     }
-    const { pricing, voucherId, isInstantPaid } = txResult;
+    const { pricing, voucherId, isInstantPaid, paymentProvider } = txResult;
 
     if (isInstantPaid) {
       return res.status(201).json({
@@ -1033,8 +1076,76 @@ export function createBoothRouter({
         paymentMethod: pricing.paymentMethod,
         paymentStatus: 'paid',
         fulfillmentStatus: 'ready',
+        paymentProvider: 'none',
         pricing,
       });
+    }
+
+    const failPaymentSetup = (error, label) => {
+      db.transaction(() => {
+        db.prepare(
+          `UPDATE orders SET payment_status = 'failed', fulfillment_status = 'not_started', error = ? WHERE id = ?`,
+        ).run(String(error.message || label).slice(0, 500), orderId);
+        if (voucherId) {
+          db.prepare(`UPDATE vouchers SET used_count = MAX(0, used_count - 1) WHERE id = ?`).run(voucherId);
+        }
+      })();
+      console.error(`${label} failed:`, { orderId, error: error.message });
+      return res.status(502).json({ error: 'payment_setup_failed' });
+    };
+
+    // Beam Checkout QR PromptPay charge (inline QR, same kiosk contract as Stripe)
+    if (paymentProvider === 'beam') {
+      try {
+        const beam = getBeamClientOrNull();
+        if (!beam) return failPaymentSetup(new Error('beam_not_configured'), 'Beam charge');
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+        const charge = await beam.createQrPromptPayCharge({
+          amountSatang: pricing.finalAmount,
+          referenceId: orderId,
+          returnUrl: publicBaseUrl || 'https://photobooth.local/paid',
+          expiryTimeIso: expiresAt,
+          idempotencyKey: `pb-order-${orderId}`,
+        });
+        const qrPayload = extractBeamQrPayload(charge);
+        if (!qrPayload.chargeId || charge.actionRequired !== 'ENCODED_IMAGE') {
+          throw new Error(`beam_unexpected_action:${charge.actionRequired || 'none'}`);
+        }
+        db.prepare(`UPDATE orders SET payment_intent_id = ? WHERE id = ?`).run(qrPayload.chargeId, orderId);
+
+        let localQrDataUrl = qrPayload.imageUrlPng;
+        if (!localQrDataUrl && qrPayload.data) {
+          try {
+            localQrDataUrl = await QRCode.toDataURL(qrPayload.data, {
+              width: 360,
+              margin: 2,
+              errorCorrectionLevel: 'M',
+            });
+          } catch {
+            localQrDataUrl = null;
+          }
+        }
+
+        return res.status(201).json({
+          orderId,
+          paymentMethod: 'promptpay',
+          paymentStatus: 'pending',
+          fulfillmentStatus: 'waiting_payment',
+          paymentProvider: 'beam',
+          paymentIntentId: qrPayload.chargeId,
+          pricing,
+          qr: {
+            imageUrlPng: localQrDataUrl,
+            imageUrlSvg: null,
+            remoteImageUrlPng: null,
+            data: qrPayload.data,
+            hostedInstructionsUrl: null,
+          },
+          expiresAt: qrPayload.expiresAt || expiresAt,
+        });
+      } catch (error) {
+        return failPaymentSetup(error, 'Beam charge');
+      }
     }
 
     // Create & confirm Stripe PromptPay PaymentIntent for inline QR display
@@ -1084,6 +1195,7 @@ export function createBoothRouter({
         paymentMethod: 'promptpay',
         paymentStatus: 'pending',
         fulfillmentStatus: 'waiting_payment',
+        paymentProvider: 'stripe',
         paymentIntentId: pi.id,
         pricing,
         qr: {
@@ -1096,21 +1208,11 @@ export function createBoothRouter({
         expiresAt,
       });
     } catch (error) {
-      // Roll back order to failed and release voucher usage if Stripe creation failed
-      db.transaction(() => {
-        db.prepare(
-          `UPDATE orders SET payment_status = 'failed', fulfillment_status = 'not_started', error = ? WHERE id = ?`,
-        ).run(String(error.message || 'stripe_error').slice(0, 500), orderId);
-        if (voucherId) {
-          db.prepare(`UPDATE vouchers SET used_count = MAX(0, used_count - 1) WHERE id = ?`).run(voucherId);
-        }
-      })();
-      console.error('Stripe PaymentIntent creation failed:', { orderId, error: error.message });
-      return res.status(502).json({ error: 'payment_setup_failed' });
+      return failPaymentSetup(error, 'Stripe PaymentIntent');
     }
   });
 
-  // Throttled, deduplicated server-side Stripe reconciliation for pending PromptPay orders
+  // Throttled, deduplicated server-side reconciliation for pending PromptPay orders (Stripe or Beam)
   const lastStripeSyncAt = new Map();
   const stripeSyncInFlight = new Map();
 
@@ -1119,11 +1221,14 @@ export function createBoothRouter({
       !order ||
       order.payment_status !== 'pending' ||
       order.payment_method !== 'promptpay' ||
-      !order.payment_intent_id ||
-      typeof stripe?.paymentIntents?.retrieve !== 'function'
+      !order.payment_intent_id
     ) {
       return;
     }
+    const provider = order.payment_provider === 'beam' ? 'beam' : 'stripe';
+    if (provider === 'stripe' && typeof stripe?.paymentIntents?.retrieve !== 'function') return;
+    if (provider === 'beam' && !getBeamClientOrNull()) return;
+
     const minIntervalMs = force ? 1000 : 2000;
     const now = Date.now();
     const lastAt = lastStripeSyncAt.get(order.id) || 0;
@@ -1142,6 +1247,48 @@ export function createBoothRouter({
 
     const run = (async () => {
       try {
+        if (provider === 'beam') {
+          const beam = getBeamClientOrNull();
+          if (!beam) return;
+          const charge = await beam.getCharge(order.payment_intent_id);
+          if (!charge) return;
+          const status = String(charge.status || '').toUpperCase();
+          if (status === 'SUCCEEDED') {
+            if (!beamChargeMatchesOrder(charge, order)) {
+              console.error('Beam sync mismatch for pending order', {
+                orderId: order.id,
+                chargeId: charge.chargeId || order.payment_intent_id,
+              });
+              return;
+            }
+            db.prepare(
+              `UPDATE orders
+               SET payment_status = 'paid',
+                   fulfillment_status = 'ready',
+                   paid_at = COALESCE(paid_at, ?),
+                   error = NULL
+               WHERE id = ? AND payment_status = 'pending'`,
+            ).run(nowIso(), order.id);
+            lastStripeSyncAt.delete(order.id);
+          } else if (status === 'FAILED' || status === 'EXPIRED' || status === 'CANCELED') {
+            db.transaction(() => {
+              const info = db
+                .prepare(
+                  `UPDATE orders SET payment_status = 'expired', fulfillment_status = 'not_started'
+                   WHERE id = ? AND payment_status = 'pending'`,
+                )
+                .run(order.id);
+              if (info.changes > 0 && order.voucher_id) {
+                db.prepare(`UPDATE vouchers SET used_count = MAX(0, used_count - 1) WHERE id = ?`).run(
+                  order.voucher_id,
+                );
+              }
+            })();
+            lastStripeSyncAt.delete(order.id);
+          }
+          return;
+        }
+
         const pi = await stripe.paymentIntents.retrieve(order.payment_intent_id);
         if (!pi) return;
 
@@ -1184,7 +1331,7 @@ export function createBoothRouter({
           lastStripeSyncAt.delete(order.id);
         }
       } catch {
-        // Keep returning DB state smoothly on transient Stripe errors
+        // Keep returning DB state smoothly on transient provider errors
       } finally {
         stripeSyncInFlight.delete(order.id);
       }
@@ -1198,7 +1345,7 @@ export function createBoothRouter({
     `SELECT o.id, o.booth_id, o.category_id, o.frame_id, o.base_amount, o.extra_prints,
        o.extra_print_amount, o.discount_amount, o.amount, o.currency, o.payment_method,
        o.payment_status, o.fulfillment_status, o.payment_intent_id, o.voucher_id,
-       o.created_at, o.paid_at, o.started_at, o.completed_at, o.error,
+       o.payment_provider, o.created_at, o.paid_at, o.started_at, o.completed_at, o.error,
        s.id AS session_id, s.download_token
      FROM orders o
      LEFT JOIN sessions s ON s.order_id = o.id
@@ -1252,6 +1399,32 @@ export function createBoothRouter({
     };
 
     if (!order.payment_intent_id) {
+      releaseOrder();
+      return res.json({ ok: true, payment_status: 'expired' });
+    }
+
+    // Beam QR charges expire via expiryTime — cancel locally after checking live status
+    if (order.payment_provider === 'beam') {
+      try {
+        const beam = getBeamClientOrNull();
+        if (beam) {
+          const charge = await beam.getCharge(order.payment_intent_id);
+          const status = String(charge?.status || '').toUpperCase();
+          if (status === 'SUCCEEDED' && beamChargeMatchesOrder(charge, order)) {
+            db.prepare(
+              `UPDATE orders
+               SET payment_status = 'paid',
+                   fulfillment_status = 'ready',
+                   paid_at = COALESCE(paid_at, ?),
+                   error = NULL
+               WHERE id = ? AND payment_status = 'pending'`,
+            ).run(nowIso(), order.id);
+            return res.status(409).json({ error: 'order_already_paid' });
+          }
+        }
+      } catch {
+        // Still expire locally if Beam is unreachable — webhook will paid_after_cancel if needed
+      }
       releaseOrder();
       return res.json({ ok: true, payment_status: 'expired' });
     }

@@ -7,7 +7,7 @@
 The platform is split into two deployment tiers:
 
 1. **Central Service (VPS + Docker Compose + Caddy behind Cloudflare HTTPS)**
-   - Express 5 API + SQLite (`better-sqlite3`, WAL mode) + Stripe PromptPay PaymentIntents & signed Webhooks
+   - Express 5 API + SQLite (`better-sqlite3`, WAL mode) + PromptPay QR via **Stripe PaymentIntents** or **Beam Checkout Charges** (`QR_PROMPT_PAY`), selected globally (`payment_provider` setting) + signed webhooks
    - Multi-booth Admin Dashboard (`web/admin/`, React + Vite + TypeScript -> `dist/admin/`)
    - Self-hosted media store (`/app/data/media`) + Branded Guest Download Portal (`/d/:downloadToken`)
    - Email delivery service (SMTP / Resend) and scheduled media retention & pending-order cleanup
@@ -61,7 +61,9 @@ All monetary amounts are stored as integer THB **satang** (`100 THB = 10000`). A
 - `frames`: `id`, `category_id`, `name`, `overlay_path`, `thumbnail_path`, `canvas_width`, `canvas_height`, `slots_json`, `booth_ids_json`, `enabled`, `sort_order`, `created_at`
 - `vouchers`: `id`, `code` (UNIQUE uppercase), `discount_type` (`free` | `fixed` | `percent`), `discount_value`, `max_uses`, `used_count`, `valid_from`, `valid_until`, `enabled`, `created_at`
 - `tickets`: `id`, `code` (UNIQUE), `category_id` (nullable = any), `extra_prints`, `note`, `status` (`unused` | `redeemed` | `revoked`), `redeemed_order_id`, `redeemed_at`, `expires_at`, `created_at`
-- `orders`: `id`, `booth_id`, `category_id`, `frame_id`, `base_amount`, `extra_prints`, `extra_print_amount`, `discount_amount`, `amount`, `currency` (`thb`), `payment_method` (`promptpay` | `voucher_free` | `ticket`), `voucher_id`, `ticket_id`, `payment_intent_id` (UNIQUE), `payment_status` (`pending` | `paid` | `failed` | `expired` | `refunded` | `paid_after_cancel`), `fulfillment_status` (`waiting_payment` | `ready` | `capturing` | `completed` | `failed` | `not_started`), `created_at`, `paid_at`, `started_at`, `completed_at`, `error`
+- `orders`: `id`, `booth_id`, `category_id`, `frame_id`, `base_amount`, `extra_prints`, `extra_print_amount`, `discount_amount`, `amount`, `currency` (`thb`), `payment_method` (`promptpay` | `voucher_free` | `ticket`), `payment_provider` (`stripe` | `beam` | `none`, migration **v10**), `voucher_id`, `ticket_id`, `payment_intent_id` (UNIQUE — Stripe PI id **or** Beam `chargeId`), `payment_status` (`pending` | `paid` | `failed` | `expired` | `refunded` | `paid_after_cancel`), `fulfillment_status` (`waiting_payment` | `ready` | `capturing` | `completed` | `failed` | `not_started`), `created_at`, `paid_at`, `started_at`, `completed_at`, `error`
+- `beam_events`: webhook idempotency for Beam (`id` = `eventType:chargeId`, migration **v10**)
+- `global_settings.payment_provider`: `{ provider, beamMerchantId, beamApiKey, beamWebhookSecret, beamApiBaseUrl, updatedAt, updatedBy }` — Admin Super Admin only; GET never returns plaintext secrets
 - `sessions`: `id`, `order_id` (UNIQUE), `booth_id`, `frame_id`, `download_token` (UNIQUE 128-bit base64url), `composite_path`, `gif_path`, `photos_json`, `print_copies`, `print_status`, `filter_used`, `created_at`, `completed_at`, `expires_at`
 - `email_deliveries`: `id`, `session_id`, `recipient_email`, `status`, `error`, `sent_at`
 - `stripe_events`: `id` (UNIQUE), `type`, `outcome`, `received_at`
@@ -71,13 +73,13 @@ All monetary amounts are stored as integer THB **satang** (`100 THB = 10000`). A
 ## Payment & Fulfillment State Machine
 
 ### 3 Payment Methods
-1. **PromptPay QR (Inline)**:
+1. **PromptPay QR (Inline)** — global provider `stripe` (default) or `beam` via Admin `/api/admin/payment-provider`:
    - Booth calls `POST /api/booths/:boothId/orders` with `{ frameId, extraPrints, voucherCode? }`.
-   - Server computes final `amount` (`>= 1000` satang) and creates a server-confirmed Stripe `PaymentIntent` (`payment_method_types: ['promptpay']`, `confirm: true`) returning `next_action.promptpay_display_qr_code` (`image_url_png`, `image_url_svg`, `data`, `hosted_instructions_url`).
-   - Guest scans QR directly on the kiosk screen.
-   - Stripe sends signed webhook `payment_intent.succeeded` -> server verifies signature, event idempotency, amount, currency, and metadata -> transitions order `pending -> paid` and `waiting_payment -> ready`.
-   - If the order was already `expired`/`failed` when `payment_intent.succeeded` arrives (`changes === 0`), server marks `payment_status = 'paid_after_cancel'` for operator reconciliation instead of dropping the event.
-   - Cancellation (`DELETE /api/booths/:boothId/orders/:orderId`) calls `stripe.paymentIntents.cancel(...)` and checks Stripe state to avoid canceling an already-paid intent.
+   - Server computes final `amount` (`>= 1000` satang) then creates a provider charge and returns the same Kiosk QR contract (`qr.imageUrlPng` / `qr.data`) — never `window.open`.
+   - **Stripe:** confirmed `PaymentIntent` (`payment_method_types: ['promptpay']`) → webhook `POST /webhooks/stripe`.
+   - **Beam:** `POST /api/v1/charges` with `QR_PROMPT_PAY` → `ENCODED_IMAGE` → webhook `POST /webhooks/beam` (`X-Beam-Signature` HMAC-SHA256 over raw body).
+   - Paid webhooks verify amount/currency/(metadata|referenceId) → `pending -> paid`, `waiting_payment -> ready`. If already `expired`/`failed`, mark `paid_after_cancel`.
+   - Cancel: Stripe `paymentIntents.cancel`; Beam expires locally after live status check (QR TTL via `expiryTime`).
 2. **100% Free Voucher**:
    - Atomically increments `vouchers.used_count` (verifying `enabled = 1`, date window, and `used_count < max_uses`) and creates an order directly in `payment_status = 'paid'`, `fulfillment_status = 'ready'`, `payment_method = 'voucher_free'`.
 3. **Cashier Ticket QR**:
