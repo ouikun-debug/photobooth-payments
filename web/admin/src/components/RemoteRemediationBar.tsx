@@ -10,8 +10,10 @@ import {
   X,
 } from 'lucide-react';
 import { adminApi } from '../api';
+import { formatLastSshdHealSummary, getCfTunnelDisplayErrors } from '../../../shared/cfTunnelDisplay';
 import { formatDateTimeTh } from '../../../shared/format';
 import type {
+  CloudflareTunnelStatus,
   DiagnosticScorecardReport,
   RemoteCommandRecord,
   RemoteCommandType,
@@ -120,6 +122,7 @@ export function RemoteRemediationBar({
   boothName,
   latestCommand,
   lastDiagnostics,
+  cloudflareTunnel,
   onCommandQueued,
   onCommandCompleted,
 }: {
@@ -127,6 +130,7 @@ export function RemoteRemediationBar({
   boothName: string;
   latestCommand?: RemoteCommandRecord | null;
   lastDiagnostics?: DiagnosticScorecardReport | null;
+  cloudflareTunnel?: CloudflareTunnelStatus | null;
   onCommandQueued?: (cmd: RemoteCommandRecord) => void;
   onCommandCompleted?: (cmd: RemoteCommandRecord) => void;
 }) {
@@ -208,6 +212,8 @@ export function RemoteRemediationBar({
   }
 
   const diagSummary = lastDiagnostics?.summary;
+  const cfErrors = getCfTunnelDisplayErrors(cloudflareTunnel);
+  const healSummary = formatLastSshdHealSummary(cfErrors.lastSshdHeal);
 
   return (
     <div
@@ -243,6 +249,40 @@ export function RemoteRemediationBar({
           </span>
         )}
       </div>
+
+      {(cfErrors.tunnelError || cfErrors.sshdError || healSummary) && (
+        <div
+          style={{
+            fontSize: 11,
+            color: '#7c2d12',
+            background: '#fff7ed',
+            border: '1px solid #fed7aa',
+            borderRadius: 8,
+            padding: '6px 8px',
+            display: 'grid',
+            gap: 3,
+          }}
+        >
+          {cfErrors.tunnelError && (
+            <div style={{ wordBreak: 'break-word' }}>
+              <strong>tunnelError:</strong> {cfErrors.tunnelError}
+            </div>
+          )}
+          {cfErrors.sshdError && (
+            <div style={{ wordBreak: 'break-word' }}>
+              <strong>sshdError:</strong> {cfErrors.sshdError}
+            </div>
+          )}
+          {healSummary && (
+            <div style={{ wordBreak: 'break-word' }}>
+              <strong>lastSshdHeal:</strong> {healSummary}
+              {cfErrors.lastSshdHeal?.updatedAt
+                ? ` (${formatDateTimeTh(cfErrors.lastSshdHeal.updatedAt)})`
+                : ''}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
         <button

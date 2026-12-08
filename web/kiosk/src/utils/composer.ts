@@ -36,13 +36,7 @@ function drawCoverImage(
   ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
-export function formatFilmDateStamp(now = new Date()): string {
-  const bkk = new Date(now.getTime() + 7 * 60 * 60 * 1000);
-  const y = bkk.getUTCFullYear();
-  const m = String(bkk.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(bkk.getUTCDate()).padStart(2, '0');
-  return `${y}.${m}.${d}`;
-}
+export { formatFilmDateStamp } from './filmDateStamp';
 
 export async function renderCompositeDataUrl({
   frame,

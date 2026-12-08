@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Check, Copy, ExternalLink, Globe, Terminal } from 'lucide-react';
+import { Check, Copy, ExternalLink, Globe, Terminal, Wrench } from 'lucide-react';
+import { formatLastSshdHealSummary, getCfTunnelDisplayErrors } from '../../../shared/cfTunnelDisplay';
 import type { CloudflareTunnelStatus } from '../../../shared/types';
 
 function extractHostname(rawUrl: string | null): string {
@@ -50,6 +51,45 @@ function cfModeLabel(mode: CloudflareTunnelStatus['mode']): string {
   }
 }
 
+function ErrorLines({
+  tunnelError,
+  sshdError,
+  healSummary,
+  compact,
+}: {
+  tunnelError: string | null;
+  sshdError: string | null;
+  healSummary: string | null;
+  compact?: boolean;
+}) {
+  if (!tunnelError && !sshdError && !healSummary) return null;
+  const fontSize = compact ? 10.5 : 11.5;
+  return (
+    <div style={{ display: 'grid', gap: 2, width: '100%' }}>
+      {tunnelError && (
+        <div style={{ fontSize, color: '#b91c1c', wordBreak: 'break-word' }} title={tunnelError}>
+          <strong>tunnel:</strong>{' '}
+          {tunnelError.length > (compact ? 80 : 160)
+            ? `${tunnelError.slice(0, compact ? 80 : 160)}…`
+            : tunnelError}
+        </div>
+      )}
+      {sshdError && (
+        <div style={{ fontSize, color: '#9a3412', wordBreak: 'break-word' }} title={sshdError}>
+          <strong>sshd:</strong>{' '}
+          {sshdError.length > (compact ? 80 : 160) ? `${sshdError.slice(0, compact ? 80 : 160)}…` : sshdError}
+        </div>
+      )}
+      {healSummary && (
+        <div style={{ fontSize, color: '#7c2d12', wordBreak: 'break-word' }} title={healSummary}>
+          <Wrench size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+          {healSummary}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function CfTunnelBadge({
   cf,
   compact = false,
@@ -59,11 +99,13 @@ export function CfTunnelBadge({
 }) {
   const [copiedKey, setCopiedKey] = useState<'web' | 'remote' | null>(null);
 
-  if (!cf || (!cf.installed && !cf.publicUrl && !cf.remoteUrl)) {
+  if (!cf || (!cf.installed && !cf.publicUrl && !cf.remoteUrl && !cf.sshdError && !cf.lastSshdHeal)) {
     return null;
   }
 
   const remoteCmd = buildCfRemoteCommand(cf);
+  const { tunnelError, sshdError, lastSshdHeal } = getCfTunnelDisplayErrors(cf);
+  const healSummary = formatLastSshdHealSummary(lastSshdHeal);
   const standaloneSshLive = Boolean(
     cf.remoteStandalone && cf.remoteUrl && cf.remoteMode !== 'stopped' && cf.remoteRunning !== false,
   );
@@ -107,7 +149,7 @@ export function CfTunnelBadge({
           <span
             className="badge warn"
             style={{ fontSize: 11 }}
-            title={cf.error || 'sshd managed_fallback (loopback -D) — Windows service ยังพัง'}
+            title={sshdError || tunnelError || 'sshd managed_fallback (loopback -D) — Windows service ยังพัง'}
           >
             <Terminal size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
             sshd [WARN] fallback
@@ -117,7 +159,7 @@ export function CfTunnelBadge({
           <span
             className="badge"
             style={{ fontSize: 11, background: '#fee2e2', color: '#991b1b' }}
-            title={cf.error || `sshd: ${cf.remoteSshdStatus}`}
+            title={sshdError || `sshd: ${cf.remoteSshdStatus}`}
           >
             <Terminal size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
             sshd {cf.remoteSshdStatus}
@@ -158,6 +200,7 @@ export function CfTunnelBadge({
                 : remoteCmd.label}
           </button>
         )}
+        <ErrorLines tunnelError={tunnelError} sshdError={sshdError} healSummary={healSummary} compact />
       </div>
     );
   }
@@ -189,7 +232,7 @@ export function CfTunnelBadge({
             </span>
           )}
           {sshdFallback && (
-            <span className="badge warn" style={{ fontSize: 11 }} title={cf.error || undefined}>
+            <span className="badge warn" style={{ fontSize: 11 }} title={sshdError || undefined}>
               sshd [WARN] fallback
             </span>
           )}
@@ -251,11 +294,6 @@ export function CfTunnelBadge({
                 : ''}
               )
             </code>
-            {cf.error && (
-              <span style={{ fontSize: 11, color: '#991b1b', wordBreak: 'break-word' }} title={cf.error}>
-                {cf.error.length > 120 ? `${cf.error.slice(0, 120)}…` : cf.error}
-              </span>
-            )}
             {cf.remoteSshUser && (
               <span className="badge" style={{ fontSize: 11, background: '#e2e8f0', color: '#0f172a' }}>
                 User: {cf.remoteSshUser}
@@ -288,11 +326,7 @@ export function CfTunnelBadge({
         </div>
       )}
 
-      {cf.error && (
-        <div style={{ fontSize: 11.5, color: '#b91c1c' }} title={cf.error}>
-          {cf.error}
-        </div>
-      )}
+      <ErrorLines tunnelError={tunnelError} sshdError={sshdError} healSummary={healSummary} />
     </div>
   );
 }

@@ -1,25 +1,19 @@
 import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import QRCode from 'qrcode';
 import {
   ArrowLeft,
   Calendar,
   Camera,
   CheckCircle2,
   Mail,
-  Minus,
-  Plus,
   Printer,
-  QrCode,
   RefreshCw,
   Settings,
   Shield,
   Sparkles,
-  Tag,
-  Ticket,
   WifiOff,
 } from 'lucide-react';
 import { bridgeApi } from './api';
-import { formatBaht, getRequiredShotCount, hasSharedPhotoSlots } from '../../shared/format';
+import { formatBaht, getRequiredShotCount } from '../../shared/format';
 import { getContrastTextColor, resolveKioskUi } from '../../shared/kioskThemes';
 import type {
   BridgeOtaProgress,
@@ -32,19 +26,27 @@ import type {
   PricingBreakdown,
   SessionUploadResponse,
 } from '../../shared/types';
-import { CaptureStudio } from './components/CaptureStudio';
 import { OtaUpdatingModal } from './components/OtaUpdatingModal';
+import type { PayTab } from './screens/PaymentScreen';
 
-const TicketQrScanner = lazy(async () => {
-  const mod = await import('./components/TicketQrScanner');
-  return { default: mod.TicketQrScanner };
-});
 const LocalSetupModal = lazy(async () => {
   const mod = await import('./components/LocalSetupModal');
   return { default: mod.LocalSetupModal };
 });
+const CaptureStudio = lazy(async () => {
+  const mod = await import('./components/CaptureStudio');
+  return { default: mod.CaptureStudio };
+});
+const SelectFrameScreen = lazy(async () => {
+  const mod = await import('./screens/SelectFrameScreen');
+  return { default: mod.SelectFrameScreen };
+});
+const PaymentScreen = lazy(async () => {
+  const mod = await import('./screens/PaymentScreen');
+  return { default: mod.PaymentScreen };
+});
 import { FILTER_PRESETS, getFilterCss } from './utils/filters';
-import { createAnimatedGifDataUrl, formatFilmDateStamp, renderCompositeDataUrl } from './utils/composer';
+import { formatFilmDateStamp } from './utils/filmDateStamp';
 import { captureSecuritySnapshot } from './utils/securitySnapshot';
 import { playTapSound } from './utils/sound';
 import { reportKioskEvent, reportUxStep } from './utils/telemetry';
@@ -54,10 +56,7 @@ import {
   resolveInactivityTimeoutSeconds,
   type KioskScreenName,
 } from './utils/inactivity';
-
 type Screen = KioskScreenName;
-
-type PayTab = 'promptpay' | 'voucher' | 'ticket';
 
 export default function App() {
   const [bootstrap, setBootstrap] = useState<KioskBootstrap | null>(null);
@@ -125,11 +124,16 @@ export default function App() {
 
   const pollTimerRef = useRef<number | null>(null);
   const pollSeqRef = useRef<number>(0);
+  const qrExpiryHandledRef = useRef<string | null>(null);
+  const qrHadPositiveRef = useRef<boolean>(false);
   const initialPromoCheckedRef = useRef<boolean>(false);
 
   const loadBootstrap = useCallback(async () => {
     try {
       const data = await bridgeApi<KioskBootstrap>('/api/bootstrap');
+      if (!data?.config || !Array.isArray(data.categories) || !Array.isArray(data.frames)) {
+        throw new Error('bootstrap_invalid');
+      }
       setBootstrap(data);
       setBootError(null);
       if (data.categories.length > 0) {
@@ -138,7 +142,7 @@ export default function App() {
       if (!initialPromoCheckedRef.current) {
         initialPromoCheckedRef.current = true;
         setDateStampEnabled(resolveKioskUi(data.config).dateStampDefault);
-        if (data.config.promoPopup.enabled) {
+        if (data.config.promoPopup?.enabled) {
           setShowPromo(true);
         }
       }
@@ -271,7 +275,7 @@ export default function App() {
     stopPolling();
     if (activeOrder && activeOrder.paymentStatus === 'pending') {
       reportUxStep('payment_canceled', {}, activeOrder.orderId);
-      if (bootstrap?.config.security?.snapshotOnAbandonEnabled) {
+      if (bootstrap?.config?.security?.snapshotOnAbandonEnabled) {
         void captureSecuritySnapshot('payment_abandoned', {
           orderId: activeOrder.orderId,
           frameId: selectedFrame?.id || null,
@@ -306,7 +310,7 @@ export default function App() {
     setGuestEmail('');
     setEmailStatus(null);
     setScreen('welcome');
-    if (bootstrap?.config.promoPopup.enabled) {
+    if (bootstrap?.config?.promoPopup?.enabled) {
       setShowPromo(true);
     }
   }, [activeOrder, bootstrap, screen, selectedFrame, stopPolling]);
@@ -413,6 +417,7 @@ export default function App() {
 
         const hasInlineDataUrl = Boolean(order.qr?.imageUrlPng?.startsWith('data:'));
         if (order.qr?.data && !hasInlineDataUrl) {
+          const QRCode = (await import('qrcode')).default;
           const dataUrl = await QRCode.toDataURL(order.qr.data, {
             width: 360,
             margin: 2,
@@ -423,11 +428,12 @@ export default function App() {
           setFallbackQrDataUrl('');
         }
 
-        if (order.expiresAt) {
-          setQrSecondsLeft(
-            Math.max(10, Math.floor((new Date(order.expiresAt).getTime() - Date.now()) / 1000)),
-          );
-        }
+        qrExpiryHandledRef.current = null;
+        qrHadPositiveRef.current = false;
+        const ttlSec = order.expiresAt
+          ? Math.max(10, Math.floor((new Date(order.expiresAt).getTime() - Date.now()) / 1000))
+          : 600;
+        setQrSecondsLeft(ttlSec);
         startOrderPolling(order.orderId);
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : '';
@@ -457,34 +463,52 @@ export default function App() {
     ],
   );
 
-  // Countdown timer for PromptPay QR
+  // QR TTL tick owner — do not put qrSecondsLeft in deps (avoids restarting the interval every second)
+  const activeOrderId = activeOrder?.orderId;
+  const activePaymentStatus = activeOrder?.paymentStatus;
   useEffect(() => {
-    if (screen !== 'payment' || !activeOrder || activeOrder.paymentStatus !== 'pending' || qrSecondsLeft <= 0)
-      return;
-    const t = setInterval(() => {
-      setQrSecondsLeft((s) => {
-        if (s <= 1) {
-          clearInterval(t);
-          reportUxStep('payment_expired', {}, activeOrder.orderId);
-          if (bootstrap?.config.security?.snapshotOnAbandonEnabled) {
-            void captureSecuritySnapshot('payment_abandoned', {
-              orderId: activeOrder.orderId,
-              frameId: selectedFrame?.id || null,
-              note: 'qr_expired',
-            });
-          }
-          bridgeApi(`/api/orders/${encodeURIComponent(activeOrder.orderId)}`, { method: 'DELETE' }).catch(
-            () => {},
-          );
-          setActiveOrder(null);
-          setPayError('QR หมดเวลาชำระเงิน กรุณากดสร้าง QR ใหม่');
-          return 0;
-        }
-        return s - 1;
-      });
+    if (screen !== 'payment' || !activeOrderId || activePaymentStatus !== 'pending') return undefined;
+    const tickId = window.setInterval(() => {
+      setQrSecondsLeft((s) => (s <= 0 ? 0 : s - 1));
     }, 1000);
-    return () => clearInterval(t);
-  }, [activeOrder, bootstrap, qrSecondsLeft, screen, selectedFrame]);
+    return () => window.clearInterval(tickId);
+  }, [screen, activeOrderId, activePaymentStatus]);
+
+  // QR expiry side-effects (single-fire per order) — always stopPolling + clear payBusy
+  useEffect(() => {
+    if (screen !== 'payment' || !activeOrder || activeOrder.paymentStatus !== 'pending') return;
+    if (qrSecondsLeft > 0) {
+      qrHadPositiveRef.current = true;
+      return;
+    }
+    if (!qrHadPositiveRef.current) return;
+    if (qrExpiryHandledRef.current === activeOrder.orderId) return;
+    qrExpiryHandledRef.current = activeOrder.orderId;
+    qrHadPositiveRef.current = false;
+    const orderId = activeOrder.orderId;
+    const frameId = selectedFrame?.id || null;
+    const snapshotEnabled = Boolean(bootstrap?.config?.security?.snapshotOnAbandonEnabled);
+    stopPolling();
+    setPayBusy(false);
+    reportUxStep('payment_expired', {}, orderId);
+    if (snapshotEnabled) {
+      void captureSecuritySnapshot('payment_abandoned', {
+        orderId,
+        frameId,
+        note: 'qr_expired',
+      });
+    }
+    void bridgeApi(`/api/orders/${encodeURIComponent(orderId)}`, { method: 'DELETE' }).catch(() => {});
+    setActiveOrder(null);
+    setPayError('QR หมดเวลาชำระเงิน กรุณากดสร้าง QR ใหม่');
+  }, [
+    activeOrder,
+    bootstrap?.config?.security?.snapshotOnAbandonEnabled,
+    qrSecondsLeft,
+    screen,
+    selectedFrame?.id,
+    stopPolling,
+  ]);
 
   // Voucher preview & apply
   async function handleApplyVoucher(e: FormEvent) {
@@ -554,12 +578,15 @@ export default function App() {
   useEffect(() => {
     if (screen !== 'review' || !selectedFrame || photos.length === 0) return;
     let cancelled = false;
-    renderCompositeDataUrl({
-      frame: selectedFrame,
-      photos,
-      filterCss: getFilterCss(selectedFilter),
-      dateStamp: dateStampEnabled ? formatFilmDateStamp() : '',
-    })
+    void import('./utils/composer')
+      .then(({ renderCompositeDataUrl }) =>
+        renderCompositeDataUrl({
+          frame: selectedFrame,
+          photos,
+          filterCss: getFilterCss(selectedFilter),
+          dateStamp: dateStampEnabled ? formatFilmDateStamp() : '',
+        }),
+      )
       .then((url) => {
         if (!cancelled) setPreviewComposite(url);
       })
@@ -580,6 +607,7 @@ export default function App() {
 
     try {
       const filterCss = getFilterCss(selectedFilter);
+      const { createAnimatedGifDataUrl, renderCompositeDataUrl } = await import('./utils/composer');
       const compositeDataUrl = await renderCompositeDataUrl({
         frame: selectedFrame,
         photos,
@@ -696,7 +724,7 @@ export default function App() {
     screen,
     showLocalSetup,
     setupRequired: Boolean(readiness?.setupRequired),
-    idleResetSeconds: bootstrap?.config.studio.idleResetSeconds ?? 90,
+    idleResetSeconds: bootstrap?.config?.studio?.idleResetSeconds ?? 90,
   });
 
   useEffect(() => {
@@ -1219,496 +1247,81 @@ export default function App() {
               </div>
             )}
 
-            {/* SCREEN 3: FRAME & EXTRA PRINT SELECTION (Split Stage) */}
             {screen === 'select-frame' && (
-              <div className="select-stage">
-                <div className="select-left">
-                  <div className="cat-bar">
-                    {bootstrap.categories.map((cat) => (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        className={`cat-pill ${cat.id === selectedCategory?.id ? 'active' : ''}`}
-                        onClick={() => {
-                          playTapSound(kioskUi.soundEnabled);
-                          setSelectedCategoryId(cat.id);
-                          setSelectedFrameId('');
-                          setExtraPrints(0);
-                          setAppliedVoucher(null);
-                        }}
-                      >
-                        {cat.name} · {formatBaht(cat.priceSatang)}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="frames-grid">
-                    {categoryFrames.map((f) => {
-                      const scale = Math.min(106 / f.canvasWidth, 158 / f.canvasHeight);
-                      const renderW = Math.round(f.canvasWidth * scale);
-                      const renderH = Math.round(f.canvasHeight * scale);
-                      return (
-                        <button
-                          key={f.id}
-                          type="button"
-                          className={`frame-card ${f.id === selectedFrame?.id ? 'selected' : ''}`}
-                          onClick={() => {
-                            playTapSound(kioskUi.soundEnabled);
-                            setSelectedFrameId(f.id);
-                          }}
-                        >
-                          <div className="frame-thumb">
-                            <div
-                              style={{
-                                position: 'relative',
-                                width: renderW,
-                                height: renderH,
-                                background: '#ffffff',
-                              }}
-                            >
-                              {f.slots.map((s, idx) => (
-                                <div
-                                  key={idx}
-                                  style={{
-                                    position: 'absolute',
-                                    left: s.x * scale,
-                                    top: s.y * scale,
-                                    width: s.width * scale,
-                                    height: s.height * scale,
-                                    transform: s.rotation ? `rotate(${s.rotation}deg)` : undefined,
-                                    background: 'rgba(148,163,184,0.32)',
-                                    border: '1px solid rgba(100,116,139,0.45)',
-                                  }}
-                                />
-                              ))}
-                              {f.overlayUrl && (
-                                <img
-                                  src={f.overlayUrl}
-                                  alt={f.name}
-                                  style={{
-                                    position: 'absolute',
-                                    inset: 0,
-                                    width: '100%',
-                                    height: '100%',
-                                    objectFit: 'fill',
-                                  }}
-                                />
-                              )}
-                            </div>
-                          </div>
-                          <strong style={{ fontSize: 15 }}>{f.name}</strong>
-                          <span style={{ color: 'var(--kb-muted)', fontSize: 12 }}>
-                            {hasSharedPhotoSlots(f.slots)
-                              ? `${getRequiredShotCount(f.slots)} ช็อต (${f.slots.length} ช่องตัดครึ่ง)`
-                              : `${getRequiredShotCount(f.slots)} ช็อต`}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Right Live Frame Hero Preview + Checkout Panel */}
-                <div className="panel select-right">
-                  {selectedFrame && (
-                    <div className="select-preview-block">
-                      <div className="select-preview-meta">
-                        <div className="kiosk-eyebrow">SELECTED FRAME</div>
-                        <h3 style={{ margin: '4px 0 0', fontSize: 22, fontFamily: 'var(--kb-font-display)' }}>
-                          {selectedFrame.name}
-                        </h3>
-                        <div style={{ color: 'var(--kb-muted)', fontSize: 13 }}>
-                          {selectedCategory?.name} · ถ่ายทั้งหมด {getRequiredShotCount(selectedFrame.slots)} รูป
-                        </div>
-                      </div>
-
-                      <div className="frame-hero-preview">
-                        {(() => {
-                          const scale = Math.min(
-                            200 / selectedFrame.canvasWidth,
-                            270 / selectedFrame.canvasHeight,
-                          );
-                          const rw = Math.round(selectedFrame.canvasWidth * scale);
-                          const rh = Math.round(selectedFrame.canvasHeight * scale);
-                          return (
-                            <div
-                              className="frame-hero-canvas"
-                              style={{
-                                position: 'relative',
-                                width: rw,
-                                height: rh,
-                                background: '#ffffff',
-                                borderRadius: 6,
-                                boxShadow: '0 14px 32px rgba(15,23,42,0.18)',
-                                overflow: 'hidden',
-                              }}
-                            >
-                              {selectedFrame.slots.map((s, idx) => (
-                                <div
-                                  key={idx}
-                                  style={{
-                                    position: 'absolute',
-                                    left: s.x * scale,
-                                    top: s.y * scale,
-                                    width: s.width * scale,
-                                    height: s.height * scale,
-                                    transform: s.rotation ? `rotate(${s.rotation}deg)` : undefined,
-                                    background: 'rgba(148,163,184,0.28)',
-                                    border: '1px dashed rgba(100,116,139,0.55)',
-                                    display: 'grid',
-                                    placeItems: 'center',
-                                    fontSize: 11,
-                                    fontWeight: 700,
-                                    color: '#64748b',
-                                  }}
-                                >
-                                  #{(s.photoIndex ?? idx) + 1}
-                                </div>
-                              ))}
-                              {selectedFrame.overlayUrl && (
-                                <img
-                                  src={selectedFrame.overlayUrl}
-                                  alt={selectedFrame.name}
-                                  style={{
-                                    position: 'absolute',
-                                    inset: 0,
-                                    width: '100%',
-                                    height: '100%',
-                                    objectFit: 'fill',
-                                  }}
-                                />
-                              )}
-                            </div>
-                          );
-                        })()}
-                      </div>
-                    </div>
-                  )}
-
-                  {selectedCategory?.extraPrintEnabled && (
-                    <div className="between select-copies-row" style={{ paddingTop: 4 }}>
-                      <div>
-                        <div style={{ fontWeight: 700, fontSize: 15 }}>จำนวนใบปริ้น</div>
-                        <div style={{ color: 'var(--kb-muted)', fontSize: 12 }}>
-                          เพิ่มใบละ +{formatBaht(selectedCategory.extraPrintPriceSatang)}
-                        </div>
-                      </div>
-                      <div className="row">
-                        <button
-                          type="button"
-                          className="btn secondary"
-                          style={{ minWidth: 44, minHeight: 44, padding: '8px 12px' }}
-                          disabled={extraPrints <= 0}
-                          onClick={() => setExtraPrints((n) => Math.max(0, n - 1))}
-                        >
-                          <Minus size={18} />
-                        </button>
-                        <strong style={{ fontSize: 22, minWidth: 32, textAlign: 'center' }}>
-                          {1 + extraPrints}
-                        </strong>
-                        <button
-                          type="button"
-                          className="btn secondary"
-                          style={{ minWidth: 44, minHeight: 44, padding: '8px 12px' }}
-                          disabled={extraPrints >= selectedCategory.maxExtraPrints}
-                          onClick={() =>
-                            setExtraPrints((n) => Math.min(selectedCategory.maxExtraPrints, n + 1))
-                          }
-                        >
-                          <Plus size={18} />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="select-checkout-bar">
-                    <div className="between select-total-row">
-                      <span style={{ color: 'var(--kb-muted)', fontSize: 15 }}>ยอดสุทธิ</span>
-                      <strong style={{ fontSize: 30, fontFamily: 'var(--kb-font-display)' }}>
-                        {formatBaht(estimatedTotalSatang)}
-                      </strong>
-                    </div>
-
-                    <button
-                      type="button"
-                      className="btn lg"
-                      style={{ width: '100%' }}
-                      disabled={!selectedFrame}
-                      onClick={() => {
-                        playTapSound(kioskUi.soundEnabled);
-                        reportUxStep('frame_selected', { frameId: selectedFrame?.id || '', extraPrints });
-                        reportUxStep('payment_opened', { frameId: selectedFrame?.id || '', extraPrints });
-                        setScreen('payment');
-                        setPayTab('promptpay');
-                        createPromptPayOrder();
-                      }}
-                    >
-                      ดำเนินการชำระเงิน →
-                    </button>
-                  </div>
-                </div>
-              </div>
+              <Suspense fallback={<div className="panel">กำลังโหลดหน้าเลือกกรอบ…</div>}>
+                <SelectFrameScreen
+                  categories={bootstrap.categories}
+                  categoryFrames={categoryFrames}
+                  selectedCategory={selectedCategory}
+                  selectedFrame={selectedFrame}
+                  setSelectedCategoryId={setSelectedCategoryId}
+                  setSelectedFrameId={setSelectedFrameId}
+                  extraPrints={extraPrints}
+                  setExtraPrints={setExtraPrints}
+                  estimatedTotalSatang={estimatedTotalSatang}
+                  soundEnabled={kioskUi.soundEnabled}
+                  setAppliedVoucher={setAppliedVoucher}
+                  onProceedToPayment={() => {
+                    setScreen('payment');
+                    setPayTab('promptpay');
+                    void createPromptPayOrder();
+                  }}
+                />
+              </Suspense>
             )}
 
-            {/* SCREEN 4: 3-WAY PAYWALL */}
             {screen === 'payment' && selectedFrame && selectedCategory && (
-              <div className="pay-layout">
-                <div className="panel pay-main-card">
-                  <div className="cat-bar" style={{ marginBottom: 16 }}>
-                    <button
-                      type="button"
-                      className={`cat-pill ${payTab === 'promptpay' ? 'active' : ''}`}
-                      onClick={() => {
-                        setPayTab('promptpay');
-                        if (!activeOrder) createPromptPayOrder();
-                      }}
-                    >
-                      <QrCode size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                      PromptPay QR
-                    </button>
-                    <button
-                      type="button"
-                      className={`cat-pill ${payTab === 'voucher' ? 'active' : ''}`}
-                      onClick={() => setPayTab('voucher')}
-                    >
-                      <Tag size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                      โค้ดส่วนลด
-                    </button>
-                    <button
-                      type="button"
-                      className={`cat-pill ${payTab === 'ticket' ? 'active' : ''}`}
-                      onClick={() => setPayTab('ticket')}
-                    >
-                      <Ticket size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                      บัตรแคชเชียร์
-                    </button>
-                  </div>
-
-                  {payError && (
-                    <div className="err-text" style={{ marginBottom: 12 }}>
-                      {payError}
-                    </div>
-                  )}
-
-                  {payTab === 'promptpay' && (
-                    <div style={{ textAlign: 'center' }}>
-                      {payBusy && !activeOrder ? (
-                        <p style={{ fontSize: 19 }}>กำลังสร้าง PromptPay QR...</p>
-                      ) : activeOrder?.qr ? (
-                        <div className="qr-box">
-                          <div style={{ fontWeight: 700, fontSize: 17, marginBottom: 8 }}>
-                            สแกนจ่ายด้วยแอปธนาคาร (PromptPay)
-                          </div>
-                          <img
-                            src={
-                              fallbackQrDataUrl ||
-                              activeOrder.qr.imageUrlPng ||
-                              activeOrder.qr.imageUrlSvg ||
-                              ''
-                            }
-                            alt="PromptPay QR"
-                          />
-                          <div style={{ fontSize: 28, fontWeight: 800, marginTop: 10 }}>
-                            {formatBaht(activeOrder.pricing.finalAmount)}
-                          </div>
-                          <div className="qr-timer-bar">
-                            <div
-                              className="qr-timer-fill"
-                              style={{ width: `${Math.min(100, Math.max(0, (qrSecondsLeft / 600) * 100))}%` }}
-                            />
-                          </div>
-                          <div style={{ fontSize: 13, color: '#475569', marginTop: 6 }}>
-                            เหลือเวลา {Math.floor(qrSecondsLeft / 60)}:
-                            {String(qrSecondsLeft % 60).padStart(2, '0')} นาที · เริ่มถ่ายอัตโนมัติหลังชำระ
-                          </div>
-                          <button
-                            type="button"
-                            className="btn secondary"
-                            style={{ marginTop: 10, minHeight: 40, padding: '6px 16px', fontSize: 14 }}
-                            disabled={payChecking}
-                            onClick={async () => {
-                              if (!activeOrder) return;
-                              setPayChecking(true);
-                              setPayCheckNote(null);
-                              try {
-                                const outcome = await checkOrderStatusOnce(activeOrder.orderId, true);
-                                if (outcome === 'pending') {
-                                  setPayCheckNote(
-                                    'ตรวจสอบกับ Stripe แล้ว — ยังไม่พบยอดโอนเข้า (หากเพิ่งโอน กรุณารอ 5–10 วินาทีแล้วกดอีกครั้ง)',
-                                  );
-                                }
-                              } catch {
-                                setPayCheckNote('ไม่สามารถเชื่อมต่อตรวจสอบยอดได้ชั่วคราว กรุณาลองใหม่');
-                              } finally {
-                                setPayChecking(false);
-                              }
-                            }}
-                          >
-                            <RefreshCw size={15} /> {payChecking ? 'กำลังตรวจสอบ...' : 'โอนแล้ว? ตรวจสอบทันที'}
-                          </button>
-                          {payCheckNote && (
-                            <div style={{ fontSize: 12.5, color: '#b45309', marginTop: 8, fontWeight: 600 }}>
-                              {payCheckNote}
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div style={{ display: 'grid', gap: 10, justifyItems: 'center' }}>
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() =>
-                              void createPromptPayOrder(
-                                undefined,
-                                Boolean(payError && payError.includes('เซสชั่นเก่าค้าง')),
-                              )
-                            }
-                            disabled={payBusy}
-                          >
-                            {payError && payError.includes('เซสชั่นเก่าค้าง')
-                              ? 'เคลียร์เซสชั่นค้างและสร้าง QR ใหม่'
-                              : 'สร้าง PromptPay QR ใหม่'}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {payTab === 'voucher' && (
-                    <form onSubmit={handleApplyVoucher} style={{ display: 'grid', gap: 14 }}>
-                      <label style={{ fontSize: 17, fontWeight: 700 }}>กรอกโค้ดส่วนลด / คูปองฟรี 100%</label>
-                      <input
-                        className="input-lg"
-                        value={voucherInput}
-                        onChange={(e) => setVoucherInput(e.target.value.toUpperCase())}
-                        placeholder="เช่น FREE100 หรือ SAVE20"
-                      />
-                      <button type="submit" className="btn lg" disabled={payBusy || !voucherInput.trim()}>
-                        ใช้โค้ดส่วนลดนี้
-                      </button>
-                    </form>
-                  )}
-
-                  {payTab === 'ticket' && (
-                    <div style={{ display: 'grid', gap: 14, textAlign: 'center' }}>
-                      <Suspense fallback={<p style={{ opacity: 0.7 }}>กำลังโหลดสแกนเนอร์…</p>}>
-                        <TicketQrScanner onDetected={redeemTicketCode} />
-                      </Suspense>
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          redeemTicketCode(ticketInput);
-                        }}
-                        className="row"
-                      >
-                        <input
-                          className="input-lg"
-                          style={{ flex: 1 }}
-                          value={ticketInput}
-                          onChange={(e) => setTicketInput(e.target.value.toUpperCase())}
-                          placeholder="หรือกรอก/สแกนรหัสบัตร TKT-..."
-                        />
-                        <button type="submit" className="btn" disabled={payBusy || !ticketInput.trim()}>
-                          ยืนยันบัตร
-                        </button>
-                      </form>
-                    </div>
-                  )}
-                </div>
-
-                <div className="panel pay-summary-card">
-                  <div style={{ display: 'grid', gap: 12 }}>
-                    <div>
-                      <div className="kiosk-eyebrow">ORDER SUMMARY</div>
-                      <h3 style={{ margin: '4px 0 0', fontSize: 22, fontFamily: 'var(--kb-font-display)' }}>
-                        สรุปรายการของคุณ
-                      </h3>
-                    </div>
-                    <div className="between">
-                      <span style={{ color: 'var(--kb-muted)' }}>หมวดหมู่ / กรอบ</span>
-                      <strong>
-                        {selectedCategory.name} — {selectedFrame.name}
-                      </strong>
-                    </div>
-                    <div className="between">
-                      <span style={{ color: 'var(--kb-muted)' }}>ราคาเริ่มต้น (1 ใบปริ้น)</span>
-                      <strong>{formatBaht(selectedCategory.priceSatang)}</strong>
-                    </div>
-                    {extraPrints > 0 && (
-                      <div className="between">
-                        <span style={{ color: 'var(--kb-muted)' }}>ปริ้นเพิ่ม +{extraPrints} ใบ</span>
-                        <strong>{formatBaht(extraPrints * selectedCategory.extraPrintPriceSatang)}</strong>
-                      </div>
-                    )}
-                    {appliedVoucher && (
-                      <div className="between" style={{ color: '#16a34a' }}>
-                        <span>คูปอง ({appliedVoucher.code})</span>
-                        <strong>-{formatBaht(appliedVoucher.pricing.discountAmount)}</strong>
-                      </div>
-                    )}
-                  </div>
-
-                  <div style={{ display: 'grid', gap: 12, marginTop: 'auto' }}>
-                    <hr
-                      style={{ border: 0, borderTop: '1px solid var(--kb-border)', width: '100%', margin: 0 }}
-                    />
-                    <div className="between" style={{ fontSize: 26 }}>
-                      <strong>ยอดที่ต้องชำระ</strong>
-                      <strong style={{ fontFamily: 'var(--kb-font-display)' }}>
-                        {formatBaht(estimatedTotalSatang)}
-                      </strong>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn secondary"
-                      style={{ width: '100%' }}
-                      onClick={async () => {
-                        stopPolling();
-                        if (activeOrder && activeOrder.paymentStatus === 'pending') {
-                          reportUxStep(
-                            'payment_canceled',
-                            { orderId: activeOrder.orderId },
-                            activeOrder.orderId,
-                          );
-                          if (cfg?.security?.snapshotOnAbandonEnabled) {
-                            void captureSecuritySnapshot('payment_abandoned', {
-                              orderId: activeOrder.orderId,
-                              frameId: selectedFrame?.id,
-                              note: 'user_canceled_payment',
-                            });
-                          }
-                          await bridgeApi(`/api/orders/${encodeURIComponent(activeOrder.orderId)}`, {
-                            method: 'DELETE',
-                          }).catch(() => {});
-                        } else {
-                          await bridgeApi('/api/session/clear', { method: 'POST' }).catch(() => {});
-                        }
-                        setActiveOrder(null);
-                        setPayError(null);
-                        setScreen('select-frame');
-                      }}
-                    >
-                      เปลี่ยนกรอบรูป / ยกเลิก
-                    </button>
-                  </div>
-                </div>
-              </div>
+              <Suspense fallback={<div className="panel">กำลังโหลดหน้าชำระเงิน…</div>}>
+                <PaymentScreen
+                  selectedFrame={selectedFrame}
+                  selectedCategory={selectedCategory}
+                  config={cfg}
+                  payTab={payTab}
+                  setPayTab={setPayTab}
+                  payError={payError}
+                  payBusy={payBusy}
+                  activeOrder={activeOrder}
+                  fallbackQrDataUrl={fallbackQrDataUrl}
+                  qrSecondsLeft={qrSecondsLeft}
+                  payChecking={payChecking}
+                  payCheckNote={payCheckNote}
+                  setPayChecking={setPayChecking}
+                  setPayCheckNote={setPayCheckNote}
+                  voucherInput={voucherInput}
+                  setVoucherInput={setVoucherInput}
+                  ticketInput={ticketInput}
+                  setTicketInput={setTicketInput}
+                  appliedVoucher={appliedVoucher}
+                  extraPrints={extraPrints}
+                  estimatedTotalSatang={estimatedTotalSatang}
+                  createPromptPayOrder={createPromptPayOrder}
+                  checkOrderStatusOnce={checkOrderStatusOnce}
+                  onApplyVoucher={handleApplyVoucher}
+                  redeemTicketCode={redeemTicketCode}
+                  stopPolling={stopPolling}
+                  setActiveOrder={setActiveOrder}
+                  setPayError={setPayError}
+                  onCancelToSelectFrame={() => setScreen('select-frame')}
+                />
+              </Suspense>
             )}
 
             {/* SCREEN 5: PHOTO CAPTURE STUDIO */}
             {screen === 'capture' && selectedFrame && cfg && (
-              <CaptureStudio
-                totalShots={getRequiredShotCount(selectedFrame.slots)}
-                retakeIndex={retakeIndex}
-                existingPhotos={photos}
-                studioConfig={cfg.studio}
-                soundEnabled={kioskUi.soundEnabled}
-                onComplete={(captured) => {
-                  setPhotos(captured);
-                  setRetakeIndex(null);
-                  setScreen('review');
-                }}
-              />
+              <Suspense fallback={<div className="panel">กำลังโหลดสตูดิโอถ่ายรูป…</div>}>
+                <CaptureStudio
+                  totalShots={getRequiredShotCount(selectedFrame.slots)}
+                  retakeIndex={retakeIndex}
+                  existingPhotos={photos}
+                  studioConfig={cfg.studio}
+                  soundEnabled={kioskUi.soundEnabled}
+                  onComplete={(captured) => {
+                    setPhotos(captured);
+                    setRetakeIndex(null);
+                    setScreen('review');
+                  }}
+                />
+              </Suspense>
             )}
 
             {/* SCREEN 6: REVIEW, PER-PHOTO RETAKE, GEN Z FILTERS & FILM DATE STAMP */}

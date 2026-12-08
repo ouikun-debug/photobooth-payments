@@ -271,6 +271,15 @@ export interface BridgeReadiness {
 export type BoothOtaStatus =
   'idle' | 'queued' | 'downloading' | 'verifying' | 'restarting' | 'succeeded' | 'rolled_back' | 'failed';
 
+/** Last OpenSSH heal/SCM snapshot persisted on the booth (SSOT with backend). */
+export interface LastSshdHealReport {
+  ok: boolean;
+  sshdMode?: string | null;
+  diagnosticError?: string | null;
+  scmEventIds?: Array<number | string>;
+  updatedAt?: string | null;
+}
+
 export interface CloudflareTunnelStatus {
   installed: boolean;
   running: boolean;
@@ -286,10 +295,31 @@ export interface CloudflareTunnelStatus {
   remoteSshUser?: string | null;
   remoteUpdatedAt?: string | null;
   serviceStatus: string | null;
+  /** @deprecated Prefer tunnelError / sshdError split fields from backend SSOT. */
   error: string | null;
   tunnelError?: string | null;
   sshdError?: string | null;
+  lastSshdHeal?: LastSshdHealReport | null;
   updatedAt?: string;
+}
+
+/** Shared Admin booth hardware blob — keep field names aligned with backend heartbeat. */
+export interface BoothHardwareStatus {
+  cameraReady?: boolean;
+  printerReady?: boolean;
+  bridgeVersion?: string;
+  cloudflareTunnel?: CloudflareTunnelStatus;
+  lastDiagnostics?: DiagnosticScorecardReport;
+  hardwareInventory?: HardwareInventoryReport;
+  activeOrderId?: string | null;
+  kioskIdle?: boolean;
+  kioskScreen?: string;
+  lastKioskActivityAt?: string | null;
+  otaWaitReason?: string | null;
+  otaStaleIdleMs?: number;
+  autoOtaUpdate?: boolean;
+  platform?: string;
+  otaProgress?: BridgeOtaProgress | null;
 }
 
 export interface EmergencyMaintenanceState {

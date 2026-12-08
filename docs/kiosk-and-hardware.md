@@ -92,3 +92,25 @@ Designed so non-technical operators never need to open PowerShell or Device Mana
 - **Where operators see it**:
   - **Kiosk Local Setup Modal → Section 4**: Summary metrics, plain-Thai diagnosis with actionable `fixHint`, device lists, and daily JSONL local log viewer (`BRIDGE_DATA_DIR/logs/booth-YYYY-MM-DD.jsonl`).
   - **Admin Dashboard → แจ้งเตือน & Log → ฮาร์ดแวร์ & กล้อง**: Live fleet view synced via `POST /api/booths/:boothId/heartbeat` (`status_json.hardwareInventory`), plus historical `hardware_scan` entries in Event Logs and automatic `camera_in_use_conflict` / `camera_recovered` alerts.
+
+---
+
+## Future Platform Notes (P3 research — not implemented)
+
+Full tier definitions live in [`docs/CHANGELOG_AND_ROADMAP_TH.md`](CHANGELOG_AND_ROADMAP_TH.md) under **Low-Cost Booth Hardware Tiers**. Summary for implementers:
+
+### Recommended today (zero code rewrite)
+- **Tier A1**: Compact Windows Mini PC + portable USB-C/HDMI touch monitor (11–14") for 24/7 booths — tablet-like footprint without battery swelling; full `digiCamControl` DSLR + Windows silent dye-sub print + existing OTA/OpenSSH.
+- **Tier A2**: Used Windows tablet (e.g. Surface Go / Surface Pro) + powered USB-C hub for portable/event booths — same Windows Bridge/Kiosk stack.
+
+### Primary future non-Windows track (if approved later)
+- **Tier B**: Linux Mini PC / Raspberry Pi 5 with **`libgphoto2`** (DSLR PTP / live-view) and **`CUPS`/`Gutenprint`** (silent print via `lp`, partially stubbed in `src/bridge/printer.mjs`). Prefer this over Android for Node 22 + Chromium `--kiosk` + OpenSSH + `cloudflared` reuse.
+
+### Explicit non-goals near-term
+- **Standalone Android Bridge port**: not recommended (24/7 battery swelling, Doze/process kills, dual-platform cost, weak silent dye-sub). If Android is used later, prefer **thin-client UI** over LAN to a Local Hub (Mini PC/Pi) that holds Bridge + printers + `BOOTH_TOKEN`.
+- **ESP32**: accessory only (shutter GPIO, LED, sensors over UART/USB) — never a Booth PC / Bridge replacement.
+
+### Invariants that any future platform must keep (`AGENTS.md`)
+- Booth Bridge binds **loopback only** (`127.0.0.1`) and is the **only** place that holds `BOOTH_TOKEN` (never in the kiosk/browser bundle).
+- DSLR / camera-adapter URLs must remain **loopback-only** (`127.0.0.1`) — today digiCamControl at `:5513`; a future `gphoto2` adapter must still sit behind the same loopback boundary.
+- Production **OTA**, **OpenSSH healing**, **remote remediation**, and **silent Windows `PrintDocument`** remain **`win32`-only** until an explicit P3 Linux track is approved and shipped.

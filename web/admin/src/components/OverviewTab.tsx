@@ -19,8 +19,9 @@ import {
 } from 'lucide-react';
 import { adminApi } from '../api';
 import { CfTunnelBadge } from './CfTunnelBadge';
+import { isBoothOnline } from '../../../shared/boothOnline';
 import { formatBaht, formatDateTimeTh, localDateInputValue, localRangeToIso } from '../../../shared/format';
-import type { CloudflareTunnelStatus } from '../../../shared/types';
+import type { BoothHardwareStatus } from '../../../shared/types';
 
 interface OverviewResponse {
   totals: {
@@ -98,11 +99,7 @@ interface OverviewResponse {
     conversion_rate_pct?: number;
     total_downloads?: number;
     total_portal_views?: number;
-    hardwareStatus?: {
-      cameraReady?: boolean;
-      printerReady?: boolean;
-      cloudflareTunnel?: CloudflareTunnelStatus;
-    };
+    hardwareStatus?: BoothHardwareStatus;
   }>;
   recent: Array<{
     id: string;
@@ -934,9 +931,7 @@ export function OverviewTab() {
               </thead>
               <tbody>
                 {(data?.booths || []).map((b, idx) => {
-                  const online = Boolean(
-                    b.last_seen_at && Date.now() - new Date(b.last_seen_at).getTime() < 90_000,
-                  );
+                  const online = isBoothOnline(b.last_seen_at);
                   return (
                     <tr key={b.id}>
                       <td>

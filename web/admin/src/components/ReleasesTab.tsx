@@ -15,8 +15,14 @@ import {
   Trash2,
 } from 'lucide-react';
 import { adminApi } from '../api';
+import { isBoothOnline } from '../../../shared/boothOnline';
 import { formatDateTimeTh } from '../../../shared/format';
-import type { AuthRole, BoothOtaStatus, EmergencyMaintenanceState } from '../../../shared/types';
+import type {
+  AuthRole,
+  BoothHardwareStatus,
+  BoothOtaStatus,
+  EmergencyMaintenanceState,
+} from '../../../shared/types';
 
 interface ReleaseRecord {
   id: string;
@@ -56,19 +62,7 @@ interface BoothFleetRow {
   otaUpdatedAt?: string | null;
   maintenance?: { paused?: boolean; message?: string; pausePaymentsOnly?: boolean } | null;
   last_seen_at: string | null;
-  hardwareStatus?: {
-    bridgeVersion?: string;
-    cameraReady?: boolean;
-    printerReady?: boolean;
-    activeOrderId?: string | null;
-    kioskIdle?: boolean;
-    kioskScreen?: string;
-    lastKioskActivityAt?: string | null;
-    otaWaitReason?: string | null;
-    otaStaleIdleMs?: number;
-    autoOtaUpdate?: boolean;
-    platform?: string;
-  };
+  hardwareStatus?: BoothHardwareStatus;
 }
 
 const ACTIVE_OTA_STATUSES = new Set<BoothOtaStatus>(['queued', 'downloading', 'verifying', 'restarting']);
@@ -970,7 +964,7 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
                 const otaBadge = renderOtaStatusBadge(b, progressPct);
                 const stuckDiag = getOtaStuckDiagnosis(b);
                 const lastSeen = formatAgoTh(b.last_seen_at);
-                const isOnline = lastSeen.staleSec <= 45;
+                const isOnline = isBoothOnline(b.last_seen_at);
                 const pickedForBooth = boothTargetPick[b.id] || '';
                 const barColor =
                   b.otaStatus === 'succeeded'

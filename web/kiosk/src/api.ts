@@ -1,9 +1,19 @@
+const DEFAULT_BRIDGE_TIMEOUT_MS = 30_000;
+
 export async function bridgeApi<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const { signal: userSignal, ...rest } = options;
+  const timeoutSignal = AbortSignal.timeout(DEFAULT_BRIDGE_TIMEOUT_MS);
+  const signal =
+    userSignal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([userSignal, timeoutSignal])
+      : userSignal || timeoutSignal;
+
   const res = await fetch(url, {
-    ...options,
+    ...rest,
+    signal,
     headers: {
       'Content-Type': 'application/json',
-      ...(options.headers || {}),
+      ...(rest.headers || {}),
     },
   });
   const data = await res.json().catch(() => ({}));

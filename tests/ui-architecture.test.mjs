@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { computeBoothConfigOverride } from '../web/shared/boothConfigDiff.ts';
+import { BOOTH_ONLINE_THRESHOLD_MS, isBoothOnline } from '../web/shared/boothOnline.ts';
+import { formatLastSshdHealSummary, getCfTunnelDisplayErrors } from '../web/shared/cfTunnelDisplay.ts';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('getCfTunnelDisplayErrors keeps tunnelError and sshdError split (no collapse)', () => {
+  const split = getCfTunnelDisplayErrors({
+    error: 'legacy-should-not-win',
+    tunnelError: 'cloudflared down',
+    sshdError: 'SCM 7009',
+    lastSshdHeal: { ok: false, sshdMode: 'managed_fallback', scmEventIds: [7009] },
+  });
+  assert.equal(split.tunnelError, 'cloudflared down');
+  assert.equal(split.sshdError, 'SCM 7009');
+  assert.equal(split.lastSshdHeal?.sshdMode, 'managed_fallback');
+
+  const sshdOnly = getCfTunnelDisplayErrors({
+    error: null,
+    tunnelError: null,
+    sshdError: 'sshd Stopped',
+    lastSshdHeal: null,
+  });
+  assert.equal(sshdOnly.tunnelError, null);
+  assert.equal(sshdOnly.sshdError, 'sshd Stopped');
+
+  const legacy = getCfTunnelDisplayErrors({
+    error: 'only legacy',
+    tunnelError: null,
+    sshdError: null,
+  });
+  assert.equal(legacy.tunnelError, 'only legacy');
+  assert.equal(legacy.sshdError, null);
+
+  const heal = formatLastSshdHealSummary({
+    ok: false,
+    sshdMode: 'failed',
+    scmEventIds: [7009, 7000],
+    diagnosticError: 'StartPending timeout',
+  });
+  assert.match(heal, /SCM 7009,7000/);
+  assert.match(heal, /heal failed/);
+});
+
+test('isBoothOnline uses shared 90s threshold', () => {
+  assert.equal(BOOTH_ONLINE_THRESHOLD_MS, 90_000);
+  const now = Date.parse('2026-12-08T12:00:00.000Z');
+  assert.equal(isBoothOnline('2026-12-08T11:59:00.000Z', now), true);
+  assert.equal(isBoothOnline('2026-12-08T11:58:29.000Z', now), false);
+  assert.equal(isBoothOnline(null, now), false);
+});
+
+test('computeBoothConfigOverride sends delta only (not full effectiveConfig)', () => {
+  const globalConfig = {
+    branding: {
+      brandName: 'Global',
+      logoUrl: '',
+      backgroundUrl: '',
+      backgroundColor: '#fff',
+      primaryColor: '#111',
+      secondaryColor: '#222',
+      textColor: '#000',
+    },
+    welcome: {
+      title: 'Hi',
+      subtitle: '',
+      startButtonText: 'Start',
+      startButtonColor: '#111',
+      startButtonPosition: 'bottom',
+    },
+    promoPopup: { enabled: false, title: '', body: '', imageUrl: '', ctaText: '' },
+    tutorial: { enabled: false, steps: [] },
+    studio: {
+      countdownSeconds: 3,
+      retakeEnabled: true,
+      filtersEnabled: true,
+      gifEnabled: true,
+      cameraMode: 'webrtc',
+      multiCameraMode: 'single',
+      idleResetSeconds: 120,
+    },
+    printer: { enabled: true, paperProfile: '2x6', printerName: '' },
+    download: { footerText: '', emailEnabled: false, retentionDays: 7 },
+  };
+  const draft = structuredClone(globalConfig);
+  draft.branding.brandName = 'Booth Only';
+  draft.studio.countdownSeconds = 5;
+
+  const override = computeBoothConfigOverride(globalConfig, draft);
+  assert.deepEqual(Object.keys(override).sort(), ['branding', 'studio']);
+  assert.equal(override.branding?.brandName, 'Booth Only');
+  assert.equal(override.studio?.countdownSeconds, 5);
+  assert.equal(override.welcome, undefined);
+  assert.equal(override.printer, undefined);
+});
+
+test('Admin CfTunnelBadge surfaces sshdError and lastSshdHeal (not cf.error only)', () => {
+  const badgeSrc = fs.readFileSync(path.join(repoRoot, 'web/admin/src/components/CfTunnelBadge.tsx'), 'utf8');
+  assert.match(badgeSrc, /getCfTunnelDisplayErrors/);
+  assert.match(badgeSrc, /sshdError/);
+  assert.match(badgeSrc, /formatLastSshdHealSummary/);
+  assert.match(badgeSrc, /<strong>tunnel:<\/strong>/);
+  assert.match(badgeSrc, /<strong>sshd:<\/strong>/);
+
+  const remediationSrc = fs.readFileSync(
+    path.join(repoRoot, 'web/admin/src/components/RemoteRemediationBar.tsx'),
+    'utf8',
+  );
+  assert.match(remediationSrc, /tunnelError/);
+  assert.match(remediationSrc, /sshdError/);
+  assert.match(remediationSrc, /lastSshdHeal/);
+  assert.match(remediationSrc, /cloudflareTunnel/);
+
+  const typesSrc = fs.readFileSync(path.join(repoRoot, 'web/shared/types.ts'), 'utf8');
+  assert.match(typesSrc, /export interface LastSshdHealReport/);
+  assert.match(typesSrc, /export interface BoothHardwareStatus/);
+  assert.match(typesSrc, /lastSshdHeal\?:/);
+});
+
+test('BoothsBrandingTab saves computeBoothConfigOverride delta', () => {
+  const src = fs.readFileSync(path.join(repoRoot, 'web/admin/src/components/BoothsBrandingTab.tsx'), 'utf8');
+  assert.match(src, /computeBoothConfigOverride/);
+  assert.doesNotMatch(src, /configOverride:\s*draft\b/);
+  assert.match(src, /BoothListPanel/);
+});
+
+test('Kiosk bridgeApi uses AbortSignal.timeout; App stops polling on QR expiry', () => {
+  const apiSrc = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/api.ts'), 'utf8');
+  assert.match(apiSrc, /AbortSignal\.timeout/);
+
+  const appSrc = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/App.tsx'), 'utf8');
+  assert.match(appSrc, /qrExpiryHandledRef/);
+  assert.match(appSrc, /qrHadPositiveRef/);
+  assert.match(appSrc, /QR TTL tick owner/);
+  assert.match(appSrc, /import\('\.\/components\/CaptureStudio'\)/);
+  assert.match(appSrc, /import\('qrcode'\)/);
+  assert.match(appSrc, /import\('\.\/utils\/composer'\)/);
+  assert.match(appSrc, /SelectFrameScreen/);
+  assert.match(appSrc, /PaymentScreen/);
+  assert.doesNotMatch(appSrc, /setInterval\(\(\) => \{\s*setQrSecondsLeft\(\(s\) => \{\s*if \(s <= 1\)/);
+});
+
+test('UI modular boundaries exist (Frames utils/wizard, Booths panel, Kiosk screens, smoke)', () => {
+  assert.ok(fs.existsSync(path.join(repoRoot, 'web/admin/src/components/frames/frameEditorUtils.ts')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'web/admin/src/components/frames/FrameWizardSheet.tsx')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'web/admin/src/components/booths/BoothListPanel.tsx')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/src/screens/SelectFrameScreen.tsx')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/src/screens/PaymentScreen.tsx')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'tests/ui-smoke.mjs')));
+
+  const framesSrc = fs.readFileSync(path.join(repoRoot, 'web/admin/src/components/FramesTab.tsx'), 'utf8');
+  assert.match(framesSrc, /FrameWizardSheet/);
+  assert.match(framesSrc, /frameEditorUtils/);
+});

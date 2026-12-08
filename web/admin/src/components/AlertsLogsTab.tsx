@@ -14,14 +14,14 @@ import {
 } from 'lucide-react';
 import { adminApi } from '../api';
 import { RemoteRemediationBar } from './RemoteRemediationBar';
+import { isBoothOnline } from '../../../shared/boothOnline';
 import { formatDateTimeTh, localDateInputValue } from '../../../shared/format';
 import type {
   AlertConfigResponse,
   BoothEventRecord,
+  BoothHardwareStatus,
   BoothIncident,
-  DiagnosticScorecardReport,
   FunnelSummary,
-  HardwareInventoryReport,
   RemoteCommandRecord,
 } from '../../../shared/types';
 
@@ -50,13 +50,7 @@ interface BoothSimple {
   location?: string;
   online?: boolean;
   last_seen_at?: string | null;
-  hardwareStatus?: {
-    cameraReady?: boolean;
-    printerReady?: boolean;
-    bridgeVersion?: string;
-    hardwareInventory?: HardwareInventoryReport;
-    lastDiagnostics?: DiagnosticScorecardReport;
-  } | null;
+  hardwareStatus?: BoothHardwareStatus | null;
   latestRemoteCommand?: RemoteCommandRecord | null;
 }
 
@@ -556,10 +550,7 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
               const inv = booth.hardwareStatus?.hardwareInventory;
               const conflicts = inv?.conflictProcesses || [];
               const diagnosis = inv?.diagnosis || [];
-              const lastSeenMs = booth.last_seen_at ? Date.parse(booth.last_seen_at) : 0;
-              const isOnline =
-                Boolean(booth.online) ||
-                (Number.isFinite(lastSeenMs) && lastSeenMs > 0 && Date.now() - lastSeenMs < 120_000);
+              const isOnline = Boolean(booth.online) || isBoothOnline(booth.last_seen_at);
               return (
                 <div key={booth.id} className="card stack">
                   <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
@@ -597,6 +588,7 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
                     boothName={booth.name}
                     latestCommand={booth.latestRemoteCommand}
                     lastDiagnostics={booth.hardwareStatus?.lastDiagnostics}
+                    cloudflareTunnel={booth.hardwareStatus?.cloudflareTunnel}
                     onCommandQueued={(cmd) => {
                       setBooths((prev) =>
                         prev.map((item) =>

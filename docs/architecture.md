@@ -54,7 +54,7 @@ Guest Phone ──(Download QR)───► Cloudflare Proxy (Full Strict) ◄�
 
 All monetary amounts are stored as integer THB **satang** (`100 THB = 10000`). All timestamps are UTC ISO-8601 strings. Current schema: **`PRAGMA user_version = 9`**.
 
-- `booths`: `id`, `name`, `token_hash` (SHA-256), `enabled`, `config_json` (per-booth theme/welcome/promo/guide/camera/print overrides), `status_json` (hardware/tunnel/Doctor blob — **deep-merged** via `mergeBoothStatus` / `writeBoothStatus`, never full-replaced), `last_seen_at`, `created_at`
+- `booths`: `id`, `name`, `token_hash` (SHA-256), `enabled`, `config_json` (per-booth theme/welcome/promo/guide/camera/print overrides — Admin saves **delta** `configOverride` vs global via `computeBoothConfigOverride`, never freezes full `effectiveConfig`), `status_json` (hardware/tunnel/Doctor blob — **deep-merged** via `mergeBoothStatus` / `writeBoothStatus`, never full-replaced; Admin UI SSOT surfaces `tunnelError` / `sshdError` / `lastSshdHeal` separately via `BoothHardwareStatus` + `CfTunnelBadge`), `last_seen_at`, `created_at`
 - `admin_audit_log` (v9): append-only privileged Admin actions (`booth.create` / `update` / `rotate_token` / `remote_command`)
 - `global_settings`: key-value defaults for global branding, extra print defaults, retention days, email settings
 - `frame_categories`: `id`, `name`, `description`, `price_satang`, `extra_print_enabled`, `extra_print_price_satang`, `max_extra_prints`, `sort_order`, `enabled`, `created_at`

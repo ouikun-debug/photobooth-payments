@@ -1,28 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Camera,
-  CheckCircle2,
-  Copy,
-  KeyRound,
-  Loader2,
-  Plus,
-  Power,
-  Save,
-  Sparkles,
-  Trash2,
-  Upload,
-  X,
-} from 'lucide-react';
+import { Camera, CheckCircle2, Copy, Loader2, Plus, Save, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { adminApi, uploadBrandAsset } from '../api';
-import { CfTunnelBadge } from './CfTunnelBadge';
-import { RemoteRemediationBar } from './RemoteRemediationBar';
+import { BoothListPanel } from './booths/BoothListPanel';
+import { computeBoothConfigOverride } from '../../../shared/boothConfigDiff';
 import { readFileAsDataUrl } from '../../../shared/format';
 import { getContrastTextColor, KIOSK_THEME_PRESETS, resolveKioskUi } from '../../../shared/kioskThemes';
 import type {
   AuthRole,
   BoothConfig,
-  CloudflareTunnelStatus,
-  DiagnosticScorecardReport,
+  BoothHardwareStatus,
   KioskButtonStyle,
   KioskFontStyle,
   KioskLayoutOrientation,
@@ -42,13 +28,7 @@ interface BoothRecord {
   last_seen_at: string | null;
   configOverride: Partial<BoothConfig>;
   effectiveConfig: BoothConfig;
-  hardwareStatus?: {
-    cameraReady?: boolean;
-    printerReady?: boolean;
-    bridgeVersion?: string;
-    cloudflareTunnel?: CloudflareTunnelStatus;
-    lastDiagnostics?: DiagnosticScorecardReport;
-  };
+  hardwareStatus?: BoothHardwareStatus;
   latestRemoteCommand?: RemoteCommandRecord | null;
 }
 
@@ -208,14 +188,20 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
         setGlobalConfig(structuredClone(draft));
         setNotice('บันทึกค่าธีมและตั้งค่าหลัก (Global) แล้ว — ทุกบูธจะซิงค์อัตโนมัติ');
       } else {
+        if (!globalConfig) throw new Error('ยังไม่ได้โหลดค่า Global — ลองรีเฟรชแล้วบันทึกใหม่');
+        const configOverride = computeBoothConfigOverride(globalConfig, draft);
         await adminApi(`/api/admin/booths/${encodeURIComponent(selectedScope)}`, {
           method: 'PATCH',
-          body: JSON.stringify({ configOverride: draft }),
+          body: JSON.stringify({ configOverride }),
         });
         setBooths((prev) =>
           prev.map((b) =>
             b.id === selectedScope
-              ? { ...b, configOverride: structuredClone(draft), effectiveConfig: structuredClone(draft) }
+              ? {
+                  ...b,
+                  configOverride: structuredClone(configOverride),
+                  effectiveConfig: structuredClone(draft),
+                }
               : b,
           ),
         );
@@ -301,108 +287,19 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
 
       {/* Sub-tab 1: Booths List */}
       {activeSubTab === 'booths' && (
-        <div className="card">
-          <div className="between" style={{ marginBottom: 12 }}>
-            <div>
-              <h2 style={{ marginBottom: 2 }}>
-                {isSuperAdmin ? `รายการเครื่องบูธ (${booths.length})` : `เครื่องบูธของฉัน (${booths.length})`}
-              </h2>
-              <span className="muted">
-                เลือก &quot;ตั้งค่าธีมเครื่องนี้&quot; เพื่อปรับแบรนด์ กล้อง ปริ้นเตอร์ และ PDPA แยกแต่ละเครื่อง
-              </span>
-            </div>
-          </div>
-
-          <div className="grid-2">
-            {booths.map((b) => (
-              <div
-                key={b.id}
-                style={{
-                  border: '1px solid var(--border)',
-                  borderRadius: 12,
-                  padding: 14,
-                  display: 'grid',
-                  gap: 10,
-                  background: selectedScope === b.id ? '#f0fdfa' : '#fff',
-                }}
-              >
-                <div className="between">
-                  <div>
-                    <strong>{b.name}</strong> <code style={{ marginLeft: 4 }}>{b.id}</code>
-                    {b.location && (
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        จุดตั้ง: {b.location}
-                      </div>
-                    )}
-                    {isSuperAdmin && b.ownerName && (
-                      <div className="muted" style={{ fontSize: 11 }}>
-                        เจ้าของ: {b.ownerName} ({b.ownerEmail})
-                      </div>
-                    )}
-                  </div>
-                  <span className={`badge ${b.enabled ? 'ok' : 'danger'}`}>
-                    {b.enabled ? 'เปิดใช้งาน' : 'ปิดใช้งาน'}
-                  </span>
-                </div>
-                <CfTunnelBadge cf={b.hardwareStatus?.cloudflareTunnel} />
-                <RemoteRemediationBar
-                  boothId={b.id}
-                  boothName={b.name}
-                  latestCommand={b.latestRemoteCommand}
-                  lastDiagnostics={b.hardwareStatus?.lastDiagnostics}
-                  onCommandQueued={() => {
-                    setNotice(`ส่งคำสั่งซ่อมบำรุงไปยังเครื่อง ${b.name} เรียบร้อยแล้ว (กำลังติดตามสถานะอัตโนมัติ...)`);
-                    void loadAll();
-                  }}
-                  onCommandCompleted={(cmd) => {
-                    setNotice(
-                      cmd.status === 'succeeded'
-                        ? `คำสั่งซ่อมบำรุงเครื่อง ${b.name} สำเร็จแล้ว${cmd.summary ? `: ${cmd.summary}` : ''}`
-                        : `คำสั่งซ่อมบำรุงเครื่อง ${b.name} ไม่สำเร็จ${cmd.summary ? `: ${cmd.summary}` : ''}`,
-                    );
-                    void loadAll();
-                  }}
-                />
-                <div className="row">
-                  <button
-                    type="button"
-                    className="sm"
-                    onClick={() => {
-                      switchScope(b.id);
-                      setActiveSubTab('branding');
-                    }}
-                  >
-                    ตั้งค่าธีมเครื่องนี้
-                  </button>
-                  <button
-                    type="button"
-                    className="sm secondary"
-                    onClick={() => rotateToken(b)}
-                    disabled={busy}
-                  >
-                    <KeyRound size={12} /> Rotate Token
-                  </button>
-                  <button
-                    type="button"
-                    className={`sm ${b.enabled ? 'danger' : 'secondary'}`}
-                    onClick={() => toggleBooth(b)}
-                    disabled={busy}
-                  >
-                    <Power size={12} /> {b.enabled ? 'ปิดใช้งาน' : 'เปิดใช้งาน'}
-                  </button>
-                </div>
-              </div>
-            ))}
-            {booths.length === 0 && (
-              <div className="chart-empty" style={{ gridColumn: '1 / -1', flexDirection: 'column', gap: 10 }}>
-                <span>ยังไม่มีเครื่องบูธในระบบ</span>
-                <button type="button" onClick={() => setRegisterModalOpen(true)}>
-                  <Plus size={14} /> {isSuperAdmin ? 'ลงทะเบียนเครื่องแรก' : 'ผูกเครื่องบูธด้วยรหัสเปิดใช้งาน'}
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
+        <BoothListPanel
+          booths={booths}
+          selectedScope={selectedScope}
+          isSuperAdmin={isSuperAdmin}
+          busy={busy}
+          switchScope={switchScope}
+          setActiveSubTab={setActiveSubTab}
+          rotateToken={rotateToken}
+          toggleBooth={toggleBooth}
+          loadAll={loadAll}
+          setNotice={setNotice}
+          onOpenRegisterModal={() => setRegisterModalOpen(true)}
+        />
       )}
 
       {/* Sub-tabs 2–5: Focused Remote Settings + Sticky Save Bar */}

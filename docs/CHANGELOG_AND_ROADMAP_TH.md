@@ -16,16 +16,34 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.30` Live (`0496d4c`)** | Bridge-down recovery: RemoteSSH watchdog รับ `repair_ssh`/`restart_kiosk` เมื่อ Bridge stale + Architecture Debt `v1.2.29` |
-| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) |
-| **Automated Test Suite** | 🟢 **73 / 73 ผ่านทั้งหมด** | รวม bridge-stale watchdog handoff; Kiosk lazy chunks: main `330 kB` + `TicketQrScanner` `132 kB` + `LocalSetupModal` `36 kB` |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.30` Live (`0496d4c`)** | Production ยังเป็น `1.2.30`; local พร้อม **`v1.2.32`** UI Architecture Debt (รอ confirm ก่อน commit/deploy) |
+| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.31`/`1.2.32` |
+| **Automated Test Suite** | 🟢 **80 / 80 ผ่าน (+ UI smoke)** | รวม `tests/ui-architecture.test.mjs`; Kiosk chunks: main **`73 kB`** (was ~330) + `react-vendor` `430` + `CaptureStudio`/`SelectFrame`/`Payment`/`composer` lazy + `TicketQrScanner` `133` + `LocalSetupModal` `66`; `npm run test:ui-smoke` Desktop+iPhone OK |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.30` Published (`0ed79e5b-…`) / `columboo` Bridge down** | RemoteSSH ยังรายงาน (`remoteUpdatedAt` สด) แต่ Bridge `last_seen` ค้าง — หลัง OTA `1.2.30` watchdog จะสตาร์ต Bridge ให้เองเมื่อได้รับ `restart_kiosk`; ตอนนี้ต้อง power-cycle หนึ่งครั้งเพื่อขึ้นสคริปต์ใหม่ |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.30` Published / `columboo` Bridge down** | รอ power-cycle/OTA ตู้; Admin `v1.2.32` อ่าน `tunnelError`/`sshdError`/`lastSshdHeal` แยกได้เมื่อตู้กลับมา |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — Roadmap P3 Low-Cost Booth Hardware Tiers (docs only)
+**หัวข้อ:** เพิ่ม Roadmap P3 Low-Cost Booth Hardware Tiers (เน้น Windows Mini PC/จอทัชพกพาในปัจจุบัน และ Linux + gphoto2/CUPS เป็นตัวเลือกหลักในอนาคต — เฉพาะเอกสาร ยังไม่ implement)
+- **Tier A1/A2**: Windows Mini PC + จอทัชพกพา / Surface tablet — zero rewrite กับสแต็ก production วันนี้
+- **Tier B**: Linux Mini PC / Pi 5 (`libgphoto2` + `CUPS`) เป็น primary future OS track
+- **Non-goals**: Android standalone Bridge (prefer thin-client ถ้าจะใช้); ESP32 accessory-only
+- **ไฟล์:** `docs/CHANGELOG_AND_ROADMAP_TH.md`, `docs/kiosk-and-hardware.md` (Future Platform Notes)
+- **Database Migration:** ไม่มี
+- **โค้ด:** ไม่พอร์ต Bridge / ไม่เขียน Android·ESP32·Linux adapter ในรอบนี้
+
+### 2026-12-08 — `v1.2.31`–`v1.2.32` UI Architecture Debt (Admin SSOT surface + Kiosk durability + modularize)
+**หัวข้อ:** ปิดหนี้ UI ตาม UI Architectural Debt Roadmap (Phase U1–U3) — ให้ Admin ตาม backend SSOT และกัน poll/timer ค้างฝั่ง Kiosk
+- **Phase U1 (`v1.2.31` semantics)**: `LastSshdHealReport` + `BoothHardwareStatus` ใน `web/shared/types.ts`; `getCfTunnelDisplayErrors` / `CfTunnelBadge` + `RemoteRemediationBar` แสดง `tunnelError` / `sshdError` / `lastSshdHeal` แยก; `isBoothOnline` 90s ร่วม (Overview/Alerts/Releases); Booth save ใช้ `computeBoothConfigOverride` (delta ไม่ full-replace `effectiveConfig`)
+- **Phase U2 (`v1.2.32`)**: QR expiry เรียก `stopPolling()` + เคลียร์ `payBusy`; QR TTL timer ownership แยกจาก side-effects; `bridgeApi` + `AbortSignal.timeout`; lazy `CaptureStudio` / `SelectFrameScreen` / `PaymentScreen` + dynamic `qrcode`/`composer`; kiosk `manualChunks` → main **73 kB** (ลงจาก ~330)
+- **Phase U3**: แยก `FrameWizardSheet` / `BoothListPanel` / Kiosk `SelectFrameScreen`+`PaymentScreen`; Playwright smoke `tests/ui-smoke.mjs` (Desktop + iPhone)
+- **Tests**: `tests/ui-architecture.test.mjs`, `npm run test:ui-smoke`
+- **Database Migration:** ไม่มี
+- **หมายเหตุ:** ยังไม่ commit/push/deploy จนกว่าผู้ใช้ยืนยัน
 
 ### 2026-12-08 — `v1.2.30` Bridge-down recovery: RemoteSSH watchdog consumes `repair_ssh` / `restart_kiosk`
 **หัวข้อ:** แก้เคส `columboo` ที่ Bridge ตายแต่ `PhotoBooth-RemoteSSH` ยังรายงาน `/remote-access` ได้ — Admin สั่งซ่อม/`restart_kiosk` แล้วค้าง `queued` เพราะไม่มีตัวรับ
@@ -475,7 +493,8 @@
 - [ ] **Scheduled Automated Reports (LINE / Email Daily & Weekly Digest)**: สรุปยอดขาย, อันดับกรอบขายดี, อัตราปิดการขาย และสถานะกระดาษปริ้นเตอร์ส่งเข้า LINE/อีเมลเจ้าของตู้ทุกคืนเวลา 23:00 น. (UTC+7)
 - [ ] **Frame Template Marketplace / Clone & Bulk Assign**: ปุ่ม Duplicate กรอบรูปข้ามหมวดหมู่ และกำหนดกรอบรูปให้หลายเครื่องบูธพร้อมกันในคลิกเดียว
 - [x] **Kiosk Bundle Code-Splitting (`TicketQrScanner` / `LocalSetupModal` lazy)**: ทำแล้วใน `v1.2.29` local — วัดขนาด chunk หลัง build/deploy
-- [ ] **Automated Browser E2E Regression Script**: เพิ่มสคริปต์ Playwright ตรวจ smoke test ทั้ง Desktop & iPhone (0 console errors, no overflow, critical flows) เพื่อรันซ้ำได้ในคำสั่งเดียวก่อน release
+- [x] **Automated Browser E2E Regression Script (`tests/ui-smoke.mjs`)**: Playwright smoke Admin+Kiosk Desktop + iPhone `390×844` (0 actionable console/network errors, no overflowX) — `npm run test:ui-smoke` หลัง build
+- [x] **UI Architecture Debt U1–U3 (`v1.2.31`–`v1.2.32`)**: Admin SSOT tunnel/sshd/heal + booth config delta + online 90s; Kiosk poll/timer durability + lazy CaptureStudio; modular Frames/Booths/Kiosk screens
 - [x] **Owner-scope SSOT middleware (`owner-scope.mjs`)**: รวม helper RBAC แทน copy-paste ใน Admin routes
 
 ### ระยะกลาง (P2 — 1–2 เดือน)
@@ -489,6 +508,29 @@
 - [ ] **Automated Off-Site Encrypted Backups (implement)**: ซิงก์ WAL-safe SQLite Backup ขึ้น Cloudflare R2 / S3 อัตโนมัติทุกวันพร้อม restore drill จริง
 - [ ] **Custom White-Label Portal ต่อเจ้าของตู้ (Multi-Domain)**: รองรับ Custom Domain ทั้งหน้า Admin และหน้า Download Portal (`/d/:token`) แยกรายแบรนด์ของลูกค้า B2B
 - [x] **Admin audit log foundation (`admin_audit_log` v9)**: privileged booth create/update/rotate-token/remote-command + `GET /api/admin/audit-log` (ขยายให้ครบ voucher/refund ภายหลัง)
+- [ ] **Low-Cost Booth Hardware Tiers (Research Track — Not Implemented Yet)** — รายละเอียดและ checklist ด้านล่าง; ดูเพิ่มใน `docs/kiosk-and-hardware.md` → Future Platform Notes
+
+#### Low-Cost Booth Hardware Tiers (Research Track — Not Implemented Yet)
+
+โปรแกรมวิจัยระยะยาวเท่านั้น — **ไม่แย่ง P0/P1** (columboo evidence, LINE digest, marketplace ฯลฯ) และ **ยังไม่พอร์ต Bridge / ไม่เขียน adapter จริง**
+
+**Tier A — Production standard วันนี้ (zero rewrite / ROI สูงสุด)**
+- **A1 — Compact Windows Mini PC + จอทัชพกพา (แนะนำตู้ 24/7)**: Mini PC มือสอง (เช่น HP ProDesk / Dell OptiPlex / Intel N100) + จอทัชพกพา 11–14" (USB-C/HDMI) ติดขาตั้ง/ตู้ — หน้าตาคล้ายแท็บเล็ต แต่ **ไม่มีแบตเตอรี่บวม** เมื่อชาร์จตลอดวัน, รองรับ DSLR (`digiCamControl`), silent dye-sub (`DNP DS-RX1` / HiTi / Epson), และ Windows Bridge / OTA / OpenSSH ของปัจจุบัน **100%**
+- **A2 — Windows Tablet มือสอง (เช่น Surface Go / Surface Pro)**: เหมาะงานอีเวนต์/พกพา ใช้กับ USB-C Hub มีไฟเลี้ยง — รัน Bridge/Kiosk/digiCamControl สแต็กเดิมโดยไม่แก้โค้ด
+
+**Tier B — Primary future low-cost OS (ถ้าขยายนอก Windows ทีหลัง)**
+- **Linux Mini PC / Raspberry Pi 5 (`libgphoto2` + `CUPS`)**: ทางเลือกหลักของ non-Windows เพราะ Node.js 22, Chromium `--kiosk`, OpenSSH, `cloudflared` รัน native (~reuse Bridge/Kiosk สูง), ไม่มีค่าลิขสิทธิ์ Windows / ปัญหา Windows Update / OpenSSH Event 7009, ไม่มีแบตบวม, DSLR live-view+capture ผ่าน `libgphoto2`, พิมพ์ silent ผ่าน `CUPS`/`Gutenprint` (path `lp` มี stub ใน `src/bridge/printer.mjs` แล้วบางส่วน)
+
+**Non-goals / ความเสี่ยง (ไม่แนะนำพอร์ตใกล้ ๆ นี้)**
+- **Android tablet แบบ standalone Bridge**: ไม่แนะนำใน P1–P3 ใกล้ ๆ เพราะแบตบวมตอนชาร์จ 24/7, Doze/ฆ่าโปรเซสพื้นหลัง, ต้นทุนดูแลสองแพลตฟอร์มสูง, silent dye-sub อ่อน — ถ้าใช้ในอนาคตให้เป็น **Thin-Client** (แท็บเล็ตเป็นแค่ UI ผ่าน LAN ไป Local Hub Mini PC/Pi ที่ถือ `BOOTH_TOKEN` + Bridge + ปริ้นเตอร์)
+- **ESP32**: **accessory-only** เท่านั้น (ปุ่มชัตเตอร์, LED, coin/relay/GPIO ผ่าน UART/USB เข้าโฮสต์ Bridge) — **ห้าม** แทน Booth PC/Bridge
+
+**Research checklist (spike — ไม่ใช่ ship)**
+- [ ] Spike Bridge + Chromium `--kiosk` บน Linux / `linux-arm64` (Pi 5)
+- [ ] Spike `gphoto2` / `libgphoto2` live-view + capture ให้เทียบสัญญา digiCamControl ที่ Bridge ใช้วันนี้ (loopback-only)
+- [ ] Spike `CUPS` / `lp` silent print + ตารางความเข้ากันได้ของ dye-sub/inkjet เป้าหมาย
+- [ ] Benchmark latency / USB bandwidth / RAM บน Pi 5 สำหรับ composite + GIF
+- [ ] ร่าง OTA + remote-ops แบบ Linux (ไม่ reuse `windows-bootstrap.ps1`)
 
 ---
 
