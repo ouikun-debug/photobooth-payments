@@ -16,16 +16,23 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.18` Live** | ติดตั้งครบจบในคำสั่งเดียว `irm .../install.ps1 \| iex`: ขอสิทธิ์ UAC อัตโนมัติเมื่อรัน PowerShell ปกติ + ติดตั้ง **OpenSSH Server (`sshd`)** ครบ 3 ชั้น (Windows Capability → Microsoft Win32-OpenSSH ZIP + `install-sshd.ps1` → winget) + เปิด Firewall พอร์ต 22 + ตั้ง `PhotoBooth-RemoteSSH` (`SYSTEM` `ONSTART`) + รีสตาร์ต Watchdog เก่าที่ค้าง |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.19` Live** | แก้บัคสำคัญที่ทำให้ `Invoke-InstallRemoteSsh` และ `Invoke-InstallAutoStart` พังบน Windows: นิยามฟังก์ชัน `Test-IsAdministrator` ใน `scripts/windows-bootstrap.ps1` พร้อมเพิ่ม Static Undefined-Function Auditor Test ตรวจทุกไฟล์ `scripts/*.ps1` |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
 | **Automated Test Suite** | 🟢 **52 / 52 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (52 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.18` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อมให้เครื่องตู้รับอัปเดตและติดตั้งผ่าน `irm .../install.ps1 \| iex` |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.19` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อมให้เครื่องตู้รับอัปเดตและติดตั้งครบทุกบริการผ่าน `irm .../install.ps1 \| iex` |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.19` แก้ต้นตอจริงที่ทำให้ติดตั้ง SSH ไม่ผ่าน (`The term 'Test-IsAdministrator' is not recognized`) + เพิ่ม Static Function Auditor Test
+**หัวข้อ:** พบต้นตอที่แท้จริงจากภาพหน้าจอการรันบนเครื่อง `columboo`: `scripts/windows-bootstrap.ps1` เรียกใช้ `Test-IsAdministrator` ใน `Ensure-CloudflaredInstalled`, `Ensure-OpenSshServerInstalled`, `Invoke-InstallRemoteSsh`, และ `Invoke-InstallAutoStart` แต่ยังไม่ได้ประกาศ `function Test-IsAdministrator`
+- **`scripts/windows-bootstrap.ps1`**:
+  - เพิ่มนิยาม `function Test-IsAdministrator` (ตรวจ `[Security.Principal.WindowsPrincipal]::IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)` อย่างปลอดภัย) ทำให้ขั้นตอนติดตั้ง **OpenSSH Server (`sshd`) + Firewall TCP 22 + `cloudflared` + `PhotoBooth-RemoteSSH` (`NT AUTHORITY\SYSTEM` `ONSTART`) + All-Users Auto-Start** ทำงานได้ครบสมบูรณ์ 100%
+- **Automated Tests (`tests/pricing-and-bridge.test.mjs`)**:
+  - เพิ่ม **Static Undefined-Function Auditor** ตรวจทุกไฟล์ `scripts/*.ps1` เพื่อยืนยันว่าไม่มีฟังก์ชัน PowerShell ใดถูกเรียกใช้โดยไม่นิยามอีกต่อไป (รวม **52 / 52 ผ่านทั้งหมด**)
 
 ### 2026-12-08 — `v1.2.18` ติดตั้ง OpenSSH Server (`sshd`) + Firewall 22 + 24/7 Remote SSH ครบจบอัตโนมัติใน 1 บรรทัด (`install.ps1`) แม้เปิด PowerShell ปกติ
 **หัวข้อ:** แก้ปัญหาเมื่อรัน `irm https://photobooth.betweensunandmoon.coffee/install.ps1 | iex` ในหน้าต่าง PowerShell ปกติแล้วไม่ได้ติดตั้ง OpenSSH Server (`sshd`) และ `PhotoBooth-RemoteSSH` ไม่สตาร์ต

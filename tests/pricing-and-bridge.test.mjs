@@ -1419,4 +1419,111 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   assert.match(bootstrapSrc, /if \(\$watchdogPids\.Count -gt 0 -and -not \$stateHealthy\)/);
   assert.match(bootstrapSrc, /\$fi\.Length -gt 1000000/);
   assert.match(bootstrapSrc, /GetFolderPath\("CommonStartup"\)/);
+  assert.match(bootstrapSrc, /function Test-IsAdministrator/);
+
+  // 6. Static undefined-function auditor across ALL scripts/*.ps1:
+  //    Ensures no custom Verb-Noun PowerShell function is ever called without being defined
+  //    (catches bugs like calling Test-IsAdministrator without defining function Test-IsAdministrator!).
+  const builtinPsCmdlets = new Set([
+    'Write-Host',
+    'Write-Output',
+    'Write-Error',
+    'Write-Warning',
+    'Get-Content',
+    'Get-Item',
+    'Get-ChildItem',
+    'Get-Command',
+    'Get-Service',
+    'Get-Process',
+    'Get-Date',
+    'Get-CimInstance',
+    'Get-WindowsCapability',
+    'Get-NetFirewallRule',
+    'Get-NetTCPConnection',
+    'Get-FileHash',
+    'Get-LocalUser',
+    'Get-PnpDevice',
+    'Get-Location',
+    'Get-ItemProperty',
+    'Get-ExecutionPolicy',
+    'Get-ScheduledTask',
+    'Get-ScheduledTaskInfo',
+    'Get-Printer',
+    'Get-WmiObject',
+    'Set-Content',
+    'Set-Location',
+    'Set-Service',
+    'Set-ItemProperty',
+    'Set-ExecutionPolicy',
+    'Start-Process',
+    'Start-Sleep',
+    'Start-Service',
+    'Start-ScheduledTask',
+    'Stop-Process',
+    'Stop-Service',
+    'Stop-ScheduledTask',
+    'Test-Path',
+    'Test-Connection',
+    'Test-NetConnection',
+    'Copy-Item',
+    'Move-Item',
+    'Remove-Item',
+    'New-Item',
+    'New-Object',
+    'New-TimeSpan',
+    'New-ScheduledTaskAction',
+    'New-ScheduledTaskTrigger',
+    'New-ScheduledTaskSettingsSet',
+    'New-ScheduledTaskPrincipal',
+    'New-NetFirewallRule',
+    'Enable-NetFirewallRule',
+    'Add-WindowsCapability',
+    'Add-Type',
+    'Add-Content',
+    'Invoke-RestMethod',
+    'Invoke-WebRequest',
+    'Invoke-Expression',
+    'Read-Host',
+    'Expand-Archive',
+    'Unblock-File',
+    'Register-ScheduledTask',
+    'Unregister-ScheduledTask',
+    'Select-Object',
+    'Where-Object',
+    'ForEach-Object',
+    'Sort-Object',
+    'Out-Null',
+    'Out-String',
+    'Out-File',
+    'ConvertTo-Json',
+    'ConvertFrom-Json',
+    'Join-Path',
+    'Split-Path',
+    'Resolve-Path',
+  ]);
+  const batScriptNames = new Set([
+    'Start-PhotoBooth',
+    'Update-PhotoBooth',
+    'Install-AutoStart',
+    'Setup-CustomerCloudflare',
+  ]);
+  for (const psFile of [installPath, bootstrapPath, remoteSshPath]) {
+    const src = fs.readFileSync(psFile, 'utf8');
+    const definedFns = new Set([...src.matchAll(/^\s*function\s+([A-Za-z0-9_-]+)/gm)].map((m) => m[1]));
+    const invokedFns = new Set(
+      [
+        ...src.matchAll(
+          /\b((?:Ensure|Find|Get|Invoke|Test|Copy|Write|Stop|Start|Parse|Resolve|Refresh|Check|Backup|Restore|Upsert|Normalize|Extract|Send|Read|Save|Run|Install|Setup|Update|Sync|Clear|Wait|Remove|Create|Add|Set|Enable|New)-[A-Za-z0-9]+)\b/g,
+        ),
+      ].map((m) => m[1]),
+    );
+    const undefinedCalls = [...invokedFns].filter(
+      (name) => !definedFns.has(name) && !builtinPsCmdlets.has(name) && !batScriptNames.has(name),
+    );
+    assert.deepEqual(
+      undefinedCalls,
+      [],
+      `${path.basename(psFile)} calls undefined custom PowerShell function(s): ${undefinedCalls.join(', ')}`,
+    );
+  }
 });

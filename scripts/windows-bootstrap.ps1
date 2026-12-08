@@ -95,6 +95,16 @@ function Write-Warn($msg) { Write-BootstrapLine "  [WARN] $msg" -Color Yellow }
 function Write-Err($msg)  { Write-BootstrapLine "  [ERR]  $msg" -Color Red -IsError }
 function Write-Info($msg) { Write-BootstrapLine "  [INFO] $msg" -Color Gray }
 
+function Test-IsAdministrator {
+  try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch {
+    return $false
+  }
+}
+
 function Refresh-ProcessPath {
   $nodeHintDir = $null
   if ($env:PHOTOBOOTH_NODE_EXE -and (Test-Path $env:PHOTOBOOTH_NODE_EXE)) {
