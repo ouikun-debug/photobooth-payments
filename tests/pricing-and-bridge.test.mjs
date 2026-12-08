@@ -803,6 +803,170 @@ test('GET /install.ps1 serves pure ASCII without UTF-8 BOM for Windows PowerShel
     assert.ok(!text.includes('\uFEFF'), '/install.ps1 must not contain U+FEFF');
     assert.match(text, /https:\/\/booth-test\.example\.com/);
     assert.ok(!text.includes('__PUBLIC_BASE_URL__'), 'placeholder must be substituted');
+    assert.ok(!text.includes('__INSTALL_CODE__'), 'install code placeholder must be substituted');
+
+    // Valid ?code= query parameter is embedded safely into install.ps1; malicious code is stripped
+    const resWithCode = await fetch(`http://127.0.0.1:${port}/install.ps1?code=pb-abcd-1234`);
+    assert.equal(resWithCode.status, 200);
+    const codeText = await resWithCode.text();
+    assert.match(codeText, /\$EmbeddedCode = "PB-ABCD-1234"/);
+
+    const resEvilCode = await fetch(
+      `http://127.0.0.1:${port}/install.ps1?code=${encodeURIComponent('PB-1234"; calc.exe; #')}`,
+    );
+    assert.equal(resEvilCode.status, 200);
+    const evilText = await resEvilCode.text();
+    assert.match(evilText, /\$EmbeddedCode = ""/);
+    assert.ok(!evilText.includes('calc.exe'), 'malicious code query param must never be injected');
+  } finally {
+    app.closeRateLimiters();
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('One-click install code generation & first-time booth auto-provisioning (name-only install, quota, expiry, owner isolation)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-auto-provision-'));
+  const adminToken = 'provision-test-admin-secret-token-32chars-xyz';
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(tmpDir);
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://photobooth.example.com',
+      webhookSecret: 'whsec_prov_test',
+      adminToken,
+      enableRateLimit: false,
+      secureCookie: false,
+    },
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const adminHeaders = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  try {
+    // 1. Unauthenticated caller cannot generate install codes (401)
+    const unauth = await fetch(`${baseUrl}/api/admin/install-codes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ maxBooths: 1 }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // 2. Super Admin generates a 2-booth install code with ready-to-paste irm command
+    const genRes = await fetch(`${baseUrl}/api/admin/install-codes`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ maxBooths: 2, expiresInHours: 24 }),
+    });
+    assert.equal(genRes.status, 201);
+    const gen = await genRes.json();
+    assert.match(gen.code, /^PB-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    assert.equal(gen.maxBooths, 2);
+    assert.equal(
+      gen.installCommand,
+      `irm "https://photobooth.example.com/install.ps1?code=${gen.code}" | iex`,
+    );
+
+    // 3. Validation errors (missing/invalid boothName or code -> 400)
+    const badName = await fetch(`${baseUrl}/api/public/booths/provision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: gen.code, boothName: '   ' }),
+    });
+    assert.equal(badName.status, 400);
+
+    const badCode = await fetch(`${baseUrl}/api/public/booths/provision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'PB-NOPE-0000', boothName: 'LobFon' }),
+    });
+    assert.equal(badCode.status, 400);
+
+    // 4. First booth provisions cleanly with slugified BOOTH_ID + working BOOTH_TOKEN
+    const p1 = await fetch(`${baseUrl}/api/public/booths/provision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: gen.code, boothName: 'LobFon' }),
+    });
+    assert.equal(p1.status, 201);
+    assert.match(p1.headers.get('cache-control') || '', /no-store/i);
+    const b1 = await p1.json();
+    assert.equal(b1.ok, true);
+    assert.equal(b1.boothId, 'lobfon');
+    assert.equal(b1.boothName, 'LobFon');
+    assert.ok(b1.boothToken.length >= 32);
+
+    // Minted BOOTH_TOKEN immediately authenticates against /api/booths/:id/releases/latest
+    const relRes = await fetch(`${baseUrl}/api/booths/${b1.boothId}/releases/latest`, {
+      headers: { Authorization: `Bearer ${b1.boothToken}` },
+    });
+    assert.equal(relRes.status, 200);
+
+    // 5. Second booth with SAME name auto-deduplicates BOOTH_ID without collision
+    const p2 = await fetch(`${baseUrl}/api/public/booths/provision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: gen.code, boothName: 'LobFon' }),
+    });
+    assert.equal(p2.status, 201);
+    const b2 = await p2.json();
+    assert.notEqual(b2.boothId, 'lobfon');
+    assert.match(b2.boothId, /^lobfon-[a-f0-9]{4}$/);
+
+    // 6. Third attempt with exhausted code (maxBooths = 2) -> 409 install_code_exhausted
+    const p3 = await fetch(`${baseUrl}/api/public/booths/provision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: gen.code, boothName: 'Third Booth' }),
+    });
+    assert.equal(p3.status, 409);
+
+    // 7. Expired code -> 400 install_code_expired
+    db.prepare(
+      `INSERT INTO activation_codes (id, code, note, max_booths, used_booths, owner_id, expires_at, enabled, created_at)
+       VALUES (?, ?, '', 1, 0, NULL, ?, 1, ?)`,
+    ).run('exp-code-id', 'PB-EXPD-9999', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z');
+    const pExp = await fetch(`${baseUrl}/api/public/booths/provision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'PB-EXPD-9999', boothName: 'Expired Test' }),
+    });
+    assert.equal(pExp.status, 400);
+    assert.equal((await pExp.json()).error, 'install_code_expired');
+
+    // 8. Owner-bound install code creates booth strictly under that Owner (multi-tenant isolation)
+    db.prepare(
+      `INSERT INTO owners (id, email, password_hash, display_name, shop_name, phone, status, created_at)
+       VALUES (?, ?, ?, ?, ?, '', 'active', ?)`,
+    ).run('owner-iso-1', 'owner1@example.com', 'hash', 'Owner One', 'Shop One', '2026-12-08T00:00:00.000Z');
+    const ownerGen = await (
+      await fetch(`${baseUrl}/api/admin/install-codes`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ maxBooths: 1, ownerId: 'owner-iso-1' }),
+      })
+    ).json();
+    const pOwner = await (
+      await fetch(`${baseUrl}/api/public/booths/provision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: ownerGen.code, boothName: 'ร้านเชียงใหม่' }),
+      })
+    ).json();
+    assert.equal(pOwner.ok, true);
+    assert.equal(pOwner.ownerId, 'owner-iso-1');
+    assert.match(pOwner.boothId, /^booth(-[a-f0-9]{4})?$/);
+    const dbBooth = db.prepare(`SELECT owner_id, name FROM booths WHERE id = ?`).get(pOwner.boothId);
+    assert.equal(dbBooth.owner_id, 'owner-iso-1');
+    assert.equal(dbBooth.name, 'ร้านเชียงใหม่');
   } finally {
     app.closeRateLimiters();
     await new Promise((resolve) => server.close(resolve));

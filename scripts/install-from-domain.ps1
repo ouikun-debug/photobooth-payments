@@ -3,16 +3,22 @@
   Photo Booth Studio - One-Line Windows Domain Installer
 .DESCRIPTION
   Run on a fresh Windows 10 (Home/Pro/LTSC) or Windows 11 (x64/ARM64) PC:
-    irm __PUBLIC_BASE_URL__/install.ps1 | iex
+    irm "__PUBLIC_BASE_URL__/install.ps1?code=PB-XXXX-XXXX" | iex
 
-  Optional pre-filled variables before piping to iex:
-    $env:PB_BOOTH_ID = "booth-01"
-    $env:PB_BOOTH_TOKEN = "<one-time-token-from-admin>"
-    $env:PB_INSTALL_DIR = "C:\photobooth-payments"
+  Just enter a Booth Name on first install; the server automatically creates
+  BOOTH_ID + BOOTH_TOKEN, downloads and verifies the latest Windows release,
+  registers the 24/7 PhotoBooth-RemoteSSH task, and launches Kiosk automatically.
+
+  Optional pre-filled environment variables:
+    $env:PB_BOOTH_NAME   = "LobFon"
+    $env:PB_INSTALL_CODE = "PB-XXXX-XXXX"
+    $env:PB_INSTALL_DIR  = "C:\photobooth-payments"
+    $env:PB_BOOTH_ID     = "booth-01"          # optional manual override
+    $env:PB_BOOTH_TOKEN  = "<existing-token>"  # optional manual override
 
   Security:
+  - Pure ASCII without UTF-8 BOM for Windows PowerShell 5.1 irm | iex safety.
   - Contains ZERO server or Cloudflare secrets.
-  - Downloads the authenticated Windows bundle using only this booth BOOTH_TOKEN.
   - Verifies SHA-256 checksum before extracting.
 #>
 
@@ -30,30 +36,67 @@ try {
 
 $CentralUrl = if ($env:PB_CENTRAL_URL) { $env:PB_CENTRAL_URL.Trim().TrimEnd("/") } else { "__PUBLIC_BASE_URL__" }
 $InstallDir = if ($env:PB_INSTALL_DIR) { $env:PB_INSTALL_DIR.Trim() } else { "C:\photobooth-payments" }
+$EmbeddedCode = "__INSTALL_CODE__"
+if ($EmbeddedCode -eq ("__" + "INSTALL_CODE" + "__")) { $EmbeddedCode = "" }
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "  Photo Booth Studio - Windows One-Line Installer" -ForegroundColor Cyan
 Write-Host "  Server: $CentralUrl" -ForegroundColor Cyan
+Write-Host "  Folder: $InstallDir" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
 $BoothId = if ($env:PB_BOOTH_ID) { $env:PB_BOOTH_ID.Trim() } else { "" }
-while (-not $BoothId) {
-  $BoothId = (Read-Host "  1. Enter BOOTH_ID (e.g. booth-01)").Trim()
-}
-
 $BoothToken = if ($env:PB_BOOTH_TOKEN) { $env:PB_BOOTH_TOKEN.Trim() } else { "" }
-while (-not $BoothToken) {
-  $BoothToken = (Read-Host "  2. Paste BOOTH_TOKEN (from Admin Dashboard)").Trim()
+$EnvPath = Join-Path $InstallDir ".env.agent"
+
+# Reuse existing .env.agent credentials automatically on re-install / repair
+if ((-not $BoothId -or -not $BoothToken) -and (Test-Path $EnvPath)) {
+  try {
+    foreach ($rawLine in Get-Content $EnvPath -Encoding UTF8 -ErrorAction SilentlyContinue) {
+      $line = $rawLine.Trim()
+      if ($line -match "^BOOTH_ID=(.+)$" -and -not $BoothId) { $BoothId = $Matches[1].Trim().Trim('"').Trim("'") }
+      if ($line -match "^BOOTH_TOKEN=(.+)$" -and -not $BoothToken) { $BoothToken = $Matches[1].Trim().Trim('"').Trim("'") }
+    }
+    if ($BoothId -and $BoothToken) {
+      Write-Host "  [INFO] Reusing existing booth credentials from $EnvPath (BOOTH_ID: $BoothId)" -ForegroundColor Gray
+    }
+  } catch {}
 }
 
-$DirInput = (Read-Host "  3. Install directory [$InstallDir]").Trim()
-if ($DirInput) { $InstallDir = $DirInput }
+# First-time automatic booth provisioning: enter Booth Name -> server creates BOOTH_ID + BOOTH_TOKEN
+if (-not $BoothId -or -not $BoothToken) {
+  $InstallCode = if ($env:PB_INSTALL_CODE) { $env:PB_INSTALL_CODE.Trim().ToUpper() } elseif ($EmbeddedCode) { $EmbeddedCode.Trim().ToUpper() } else { "" }
+
+  $BoothName = if ($env:PB_BOOTH_NAME) { $env:PB_BOOTH_NAME.Trim() } else { "" }
+  while (-not $BoothName) {
+    $BoothName = (Read-Host "  Enter Booth Name (e.g. LobFon, BSM-Cafe)").Trim()
+  }
+
+  while (-not $InstallCode) {
+    $InstallCode = (Read-Host "  Enter Install Code from Admin (e.g. PB-XXXX-XXXX)").Trim().ToUpper()
+  }
+
+  $ProvisionUrl = "$CentralUrl/api/public/booths/provision"
+  Write-Host "  [INFO] Creating booth '$BoothName' on $CentralUrl ..." -ForegroundColor Gray
+  $ProvisionBody = (@{
+    code      = $InstallCode
+    boothName = $BoothName
+  } | ConvertTo-Json -Compress)
+
+  $ProvisionRes = Invoke-RestMethod -Method Post -Uri $ProvisionUrl -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($ProvisionBody)) -TimeoutSec 20
+  if (-not $ProvisionRes.ok -or -not $ProvisionRes.boothId -or -not $ProvisionRes.boothToken) {
+    throw "Auto-provisioning failed: unexpected response from server."
+  }
+  $BoothId = [string]$ProvisionRes.boothId
+  $BoothToken = [string]$ProvisionRes.boothToken
+  Write-Host "  [OK]   Created booth '$($ProvisionRes.boothName)' (BOOTH_ID: $BoothId)" -ForegroundColor Green
+}
 
 # 1. Authenticate & fetch latest release manifest for this booth
 $ManifestUrl = "$CentralUrl/api/booths/$([uri]::EscapeDataString($BoothId))/releases/latest"
-Write-Host "  [INFO] Checking credentials and latest release from $CentralUrl ..." -ForegroundColor Gray
+Write-Host "  [INFO] Checking latest release from $CentralUrl ..." -ForegroundColor Gray
 $Headers = @{ Authorization = "Bearer $BoothToken" }
 $Manifest = Invoke-RestMethod -Uri $ManifestUrl -Headers $Headers -TimeoutSec 20
 
@@ -113,7 +156,6 @@ try {
   Write-Host "  [OK]   Installed files to $InstallDir" -ForegroundColor Green
 
   # 3. Write .env.agent (UTF-8 without BOM) if not already present
-  $EnvPath = Join-Path $InstallDir ".env.agent"
   if (-not (Test-Path $EnvPath)) {
     $EnvContent = @"
 # Generated by Photo Booth Domain Installer
@@ -153,7 +195,7 @@ CF_SSH_HOSTNAME=
 "@
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($EnvPath, $EnvContent, $Utf8NoBom)
-    Write-Host "  [OK]   Created .env.agent" -ForegroundColor Green
+    Write-Host "  [OK]   Created .env.agent (BOOTH_ID: $BoothId)" -ForegroundColor Green
   } else {
     Write-Host "  [INFO] Existing .env.agent preserved" -ForegroundColor Gray
   }
@@ -164,32 +206,26 @@ CF_SSH_HOSTNAME=
     Invoke-RestMethod -Method Post -Uri $AckUrl -Headers $Headers -ContentType "application/json" -Body (@{ releaseId = $Rel.id } | ConvertTo-Json) -TimeoutSec 10 | Out-Null
   } catch {}
 
-  # 5. Clear temporary env vars holding booth token
+  # 5. Clear temporary env vars holding secrets
   Remove-Item Env:\PB_BOOTH_TOKEN -ErrorAction SilentlyContinue
+  Remove-Item Env:\PB_INSTALL_CODE -ErrorAction SilentlyContinue
 
-  Write-Host ""
-  Write-Host "  Installation complete!" -ForegroundColor Green
-  Write-Host "  Install folder: $InstallDir" -ForegroundColor White
-  Write-Host "  - Double-click Start-PhotoBooth.bat to launch (auto-installs Node.js 22 if missing)" -ForegroundColor Gray
-  Write-Host "  - Double-click Doctor-PhotoBooth.bat to check camera, printer, and permissions" -ForegroundColor Gray
-  Write-Host "  - Double-click Setup-CustomerCloudflare.bat to bind a custom Cloudflare Tunnel" -ForegroundColor Gray
-  Write-Host ""
-
-  $InstallSsh = (Read-Host "  Install 24/7 Remote SSH Tunnel task (PhotoBooth-RemoteSSH)? [Y/n]").Trim().ToLower()
-  if ($InstallSsh -ne "n") {
-    try {
-      Set-Location $InstallDir
-      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir "scripts\windows-bootstrap.ps1") -Action InstallRemoteSsh
-    } catch {
-      Write-Host "  [WARN] Could not register PhotoBooth-RemoteSSH task: $($_.Exception.Message)" -ForegroundColor Yellow
-    }
-  }
-
-  $LaunchNow = (Read-Host "  Launch Start-PhotoBooth.bat now? [Y/n]").Trim().ToLower()
-  if ($LaunchNow -ne "n") {
+  # 6. Auto-register 24/7 Remote SSH Tunnel task (non-fatal if not elevated)
+  try {
     Set-Location $InstallDir
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir "scripts\windows-bootstrap.ps1") -Action Start
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir "scripts\windows-bootstrap.ps1") -Action InstallRemoteSsh
+  } catch {
+    Write-Host "  [WARN] Could not register PhotoBooth-RemoteSSH task: $($_.Exception.Message)" -ForegroundColor Yellow
   }
+
+  Write-Host ""
+  Write-Host "  Installation complete! Launching Photo Booth Kiosk..." -ForegroundColor Green
+  Write-Host "  Install folder: $InstallDir | BOOTH_ID: $BoothId" -ForegroundColor White
+  Write-Host ""
+
+  # 7. Auto-launch Start-PhotoBooth immediately (zero extra prompts)
+  Set-Location $InstallDir
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir "scripts\windows-bootstrap.ps1") -Action Start
 } finally {
   Remove-Item $TmpZip -Force -ErrorAction SilentlyContinue
   Remove-Item $TmpExtract -Recurse -Force -ErrorAction SilentlyContinue

@@ -157,21 +157,20 @@ ssh bsm "mkdir -p /root/backups && docker run --rm -v photobooth-payments_photob
 
 เครื่องตู้ Windows แต่ละเครื่องจะรัน **Windows Booth Bridge (`src/bridge/`)** ที่น้ำหนักเบา (มี dependency แค่ `express` ตัวเดียว **ไม่มี `better-sqlite3` หรือ native C++ addons** จึงไม่ต้องลง Visual Studio Build Tools และไม่ต้องลง Docker บนเครื่องตู้)
 
-### 4.1 ติดตั้งเครื่องตู้ Windows ใหม่ด้วยคำสั่งเดียวผ่านโดเมน (ไม่ต้องใช้ Git, ไม่ต้องใช้ USB)
+### 4.1 ติดตั้งเครื่องตู้ Windows ใหม่ด้วยคำสั่งเดียวผ่านโดเมน (พิมพ์แค่ชื่อตู้ — ไม่ต้องใช้ Git, ไม่ต้องใช้ USB)
 
-เปิด **PowerShell** บนเครื่อง Windows 10 (Home/Pro/LTSC) หรือ Windows 11 เครื่องใหม่ แล้ววางคำสั่งเดียว:
+1. เข้า Admin Dashboard → แท็บ **อัปเดต & เวอร์ชันตู้** → กดปุ่ม **สร้างคำสั่งติดตั้งเครื่องใหม่ (พิมพ์แค่ชื่อตู้)** เพื่อรับคำสั่งที่มีโค้ดฝัง (`?code=PB-XXXX-XXXX`)
+2. เปิด **PowerShell** บนเครื่อง Windows 10 (Home/Pro/LTSC) หรือ Windows 11 เครื่องใหม่ (แนะนำ Run as Administrator) แล้ววางคำสั่งเดียว:
 
 ```powershell
-irm https://photobooth.betweensunandmoon.coffee/install.ps1 | iex
+irm "https://photobooth.betweensunandmoon.coffee/install.ps1?code=PB-XXXX-XXXX" | iex
 ```
 
-*(หรือคัดลอกคำสั่งที่ใส่ `BOOTH_ID` และ `BOOTH_TOKEN` ให้พร้อมแล้วจากป๊อปอัปตอนสร้างเครื่องในหน้า Admin Dashboard)*
-
-สคริปต์จะทำงานให้อัตโนมัติครบทุกขั้นตอน:
-1. ถาม `BOOTH_ID` และ `BOOTH_TOKEN` (สิทธิ์เฉพาะเครื่องเดียว ไม่มีคีย์เซิร์ฟเวอร์และไม่ยุ่งกับ Cloudflare ของเรา)
+สคริปต์จะทำงานให้อัตโนมัติครบทุกขั้นตอนโดยไม่ต้องกดยืนยันซ้ำ:
+1. ถามแค่ **ชื่อตู้ (Booth Name)** ช่องเดียว (หรือใช้ `.env.agent` เดิมอัตโนมัติหากเป็นการติดตั้งทับเครื่องเดิม) แล้วเรียก `POST /api/public/booths/provision` สร้าง `BOOTH_ID` + `BOOTH_TOKEN` (สิทธิ์เฉพาะเครื่องเดียว ไม่มีคีย์เซิร์ฟเวอร์)
 2. ดาวน์โหลดชุดติดตั้งล่าสุดจาก `https://photobooth.betweensunandmoon.coffee/api/booths/<id>/releases/...` พร้อมตรวจ **SHA-256 Checksum** ก่อนแตกไฟล์
 3. แตกไฟล์ลง `C:\photobooth-payments`, เรียก `Unblock-File`, และสร้าง `.env.agent` แบบ UTF-8 without BOM
-4. เปิด `Start-PhotoBooth.bat` (ติดตั้ง Node.js 22 LTS ให้อัตโนมัติถ้ายังไม่มี ผ่าน `winget` หรือ `.msi` ตรงจาก `nodejs.org`)
+4. ลงทะเบียนงาน **`PhotoBooth-RemoteSSH`** (24/7 SSH Tunnel) และเปิด `Start-PhotoBooth.bat` (ติดตั้ง Node.js 22 LTS ให้อัตโนมัติถ้ายังไม่มี ผ่าน `winget` หรือ `.msi` ตรงจาก `nodejs.org`) ทันที
 
 ### 4.2 ไฟล์ One-Click ที่มีในโฟลเดอร์เครื่องตู้ Windows
 

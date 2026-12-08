@@ -181,6 +181,7 @@ export function createApp({
     db,
     adminAuth,
     boothAuth,
+    loginLimiter,
     alertEngine: resolvedAlertEngine,
     releasesDir: config.releasesDir,
     publicBaseUrl,

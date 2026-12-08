@@ -8,6 +8,7 @@ import {
   PauseCircle,
   PlayCircle,
   RefreshCw,
+  Rocket,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -217,6 +218,14 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [installQuota, setInstallQuota] = useState(1);
+  const [generatedInstall, setGeneratedInstall] = useState<{
+    code: string;
+    maxBooths: number;
+    expiresAt: string | null;
+    installCommand: string;
+  } | null>(null);
+  const [generatingCode, setGeneratingCode] = useState(false);
 
   // Fleet push / rollback state
   const [fleetReleaseId, setFleetReleaseId] = useState('');
@@ -489,7 +498,43 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
     await triggerBoothUpdate(b.id, false, releaseId || b.targetReleaseId || undefined, true);
   }
 
-  const installCmd = data?.installCommand || `irm ${window.location.origin}/install.ps1 | iex`;
+  async function handleGenerateInstallCommand() {
+    setGeneratingCode(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const created = await adminApi<{
+        id: string;
+        code: string;
+        maxBooths: number;
+        expiresAt: string | null;
+        installCommand: string;
+      }>('/api/admin/install-codes', {
+        method: 'POST',
+        body: JSON.stringify({
+          maxBooths: installQuota,
+          expiresInHours: 168,
+          note: `One-line installer (${installQuota} booth${installQuota > 1 ? 's' : ''})`,
+        }),
+      });
+      setGeneratedInstall(created);
+      await navigator.clipboard.writeText(created.installCommand).catch(() => {});
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 3000);
+      setNotice(
+        `สร้างคำสั่งติดตั้งพร้อมโค้ด ${created.code} (ใช้ได้ ${created.maxBooths} เครื่อง) และคัดลอกลงคลิปบอร์ดแล้ว — วางใน PowerShell แล้วพิมพ์แค่ชื่อตู้ได้เลย`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'สร้างคำสั่งติดตั้งไม่สำเร็จ');
+    } finally {
+      setGeneratingCode(false);
+    }
+  }
+
+  const installCmd =
+    generatedInstall?.installCommand ||
+    data?.installCommand ||
+    `irm ${window.location.origin}/install.ps1 | iex`;
   const releasesById = new Map((data?.releases || []).map((r) => [r.id, r]));
 
   return (
@@ -705,10 +750,27 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
           </button>
         </div>
 
+        <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <select
+            aria-label="จำนวนเครื่องที่ติดตั้งได้ต่อโค้ด"
+            value={installQuota}
+            onChange={(e) => setInstallQuota(Number(e.target.value) || 1)}
+            style={{ width: 'auto', minWidth: 120 }}
+          >
+            <option value={1}>ใช้ได้ 1 เครื่อง</option>
+            <option value={5}>ใช้ได้ 5 เครื่อง</option>
+            <option value={10}>ใช้ได้ 10 เครื่อง</option>
+          </select>
+          <button type="button" disabled={generatingCode} onClick={() => void handleGenerateInstallCommand()}>
+            <Rocket size={14} /> {generatingCode ? 'กำลังสร้างโค้ด...' : 'สร้างคำสั่งติดตั้งเครื่องใหม่ (พิมพ์แค่ชื่อตู้)'}
+          </button>
+        </div>
+
         <div className="row">
           <input readOnly value={installCmd} style={{ flex: 1, fontFamily: 'monospace' }} />
           <button
             type="button"
+            className="secondary"
             onClick={async () => {
               await navigator.clipboard.writeText(installCmd).catch(() => {});
               setCopiedCmd(true);
@@ -718,11 +780,20 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
             <Copy size={14} /> {copiedCmd ? 'คัดลอกแล้ว' : 'คัดลอกคำสั่ง'}
           </button>
         </div>
-        <div className="muted">
-          สคริปต์จะถาม <code>BOOTH_ID</code> + <code>BOOTH_TOKEN</code> (สิทธิ์เฉพาะเครื่องเดียว), ดึงไฟล์ ZIP
-          จากโดเมนนี้พร้อมตรวจ SHA-256, ติดตั้ง Node.js 22 ให้อัตโนมัติ และมี <code>Setup-CustomerCloudflare.bat</code>{' '}
-          สำหรับกรณีลูกค้าต้องการผูก Cloudflare Tunnel ของตัวเองแยกขาด
-        </div>
+        {generatedInstall ? (
+          <div className="muted" style={{ color: '#0f766e', fontWeight: 500 }}>
+            โค้ด <code>{generatedInstall.code}</code> ใช้สร้างตู้ใหม่ได้ {generatedInstall.maxBooths} เครื่อง
+            {generatedInstall.expiresAt ? ` · หมดอายุ ${formatDateTimeTh(generatedInstall.expiresAt)}` : ''} —
+            วางใน PowerShell บนเครื่องตู้ใหม่แล้วพิมพ์แค่ <strong>ชื่อตู้</strong> ระบบจะสร้าง <code>BOOTH_ID</code> +{' '}
+            <code>BOOTH_TOKEN</code>, ติดตั้ง <code>PhotoBooth-RemoteSSH</code> 24/7 และเปิด Kiosk ให้อัตโนมัติทันที
+          </div>
+        ) : (
+          <div className="muted">
+            กดปุ่ม <strong>สร้างคำสั่งติดตั้งเครื่องใหม่</strong> ด้านบนเพื่อรับลิงก์ที่มีโค้ดฝัง (<code>?code=PB-XXXX-XXXX</code>)
+            — บนเครื่อง Windows ใหม่พิมพ์แค่ <strong>ชื่อตู้</strong> อย่างเดียว ระบบจะสร้างตู้ + Token + ตั้ง Remote SSH 24/7
+            + เปิด Kiosk ให้ครบอัตโนมัติ (ไม่ต้องตั้งค่าทีละช่อง)
+          </div>
+        )}
       </div>
 
       <div className={isSuperAdmin ? 'grid-split' : 'stack'}>

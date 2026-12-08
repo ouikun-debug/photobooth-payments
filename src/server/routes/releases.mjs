@@ -4,12 +4,46 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { getEmergencyMaintenance, nowIso, saveEmergencyMaintenance } from '../db.mjs';
+import { sha256 } from '../auth.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+const INSTALL_CODE_RE = /^[A-Z0-9-]{6,32}$/;
+const BOOTH_ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_RELEASE_BYTES = 80 * 1024 * 1024; // 80 MB hard cap
+
+function generateInstallCode() {
+  const bytes = crypto.randomBytes(8);
+  let raw = '';
+  for (let i = 0; i < 8; i += 1) {
+    raw += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  }
+  return `PB-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
+
+function buildUniqueBoothId(db, boothName) {
+  const slug = String(boothName || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36);
+  const base = slug.length >= 2 ? slug : 'booth';
+  if (BOOTH_ID_RE.test(base)) {
+    const taken = db.prepare(`SELECT id FROM booths WHERE id = ?`).get(base);
+    if (!taken) return base;
+  }
+  for (let i = 0; i < 10; i += 1) {
+    const suffix = crypto.randomBytes(2).toString('hex');
+    const candidate = `${base.slice(0, 42)}-${suffix}`;
+    if (BOOTH_ID_RE.test(candidate) && !db.prepare(`SELECT id FROM booths WHERE id = ?`).get(candidate)) {
+      return candidate;
+    }
+  }
+  return `booth-${crypto.randomBytes(4).toString('hex')}`;
+}
 
 function isZipBuffer(buf) {
   return (
@@ -60,13 +94,14 @@ function formatReleaseRow(row) {
 
 export function mountReleaseRoutes(
   app,
-  { db, adminAuth, boothAuth, alertEngine = null, releasesDir, publicBaseUrl },
+  { db, adminAuth, boothAuth, loginLimiter = null, alertEngine = null, releasesDir, publicBaseUrl },
 ) {
   const resolvedDir = path.resolve(releasesDir || './data/releases');
   fs.mkdirSync(resolvedDir, { recursive: true });
+  const rateLimitProvision = loginLimiter || ((_req, _res, next) => next());
 
   // --- 1. Public One-Line Windows Bootstrap Script (zero secrets inside) ---
-  app.get('/install.ps1', (_req, res) => {
+  app.get('/install.ps1', (req, res) => {
     const scriptPath = path.join(repoRoot, 'scripts/install-from-domain.ps1');
     if (!fs.existsSync(scriptPath)) {
       return res.status(404).type('text/plain').send('# install-from-domain.ps1 not found on server\n');
@@ -76,7 +111,11 @@ export function mountReleaseRoutes(
       /\/+$/,
       '',
     );
-    const rendered = raw.replaceAll('__PUBLIC_BASE_URL__', safeOrigin);
+    const rawCode = typeof req.query?.code === 'string' ? req.query.code.trim().toUpperCase() : '';
+    const safeCode = INSTALL_CODE_RE.test(rawCode) ? rawCode : '';
+    const rendered = raw
+      .replaceAll('__PUBLIC_BASE_URL__', safeOrigin)
+      .replaceAll('__INSTALL_CODE__', safeCode);
     // Serve pure ASCII WITHOUT UTF-8 BOM: Windows PowerShell 5.1 `irm ... | iex` feeds the raw
     // response string into Invoke-Expression, which fails on a leading BOM (\uFEFF / ï»¿).
     // Only `-File` scripts containing Thai UTF-8 text (e.g. scripts/windows-bootstrap.ps1) keep BOM.
@@ -86,8 +125,157 @@ export function mountReleaseRoutes(
     return res.send(payload);
   });
 
+  // --- 1b. First-Time Booth Auto-Provisioning (Install Code + Booth Name -> BOOTH_ID + BOOTH_TOKEN) ---
+  app.post('/api/public/booths/provision', rateLimitProvision, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+    const boothName = typeof body.boothName === 'string' ? body.boothName.trim() : '';
+    const location = typeof body.location === 'string' ? body.location.trim().slice(0, 120) : '';
+
+    if (!INSTALL_CODE_RE.test(code)) {
+      return res.status(400).json({ error: 'invalid_install_code' });
+    }
+    if (!boothName || boothName.length > 100) {
+      return res.status(400).json({ error: 'invalid_booth_name' });
+    }
+
+    const createdAt = nowIso();
+    const deviceToken = crypto.randomBytes(32).toString('base64url');
+    const initialConfig = {
+      branding: {
+        brandName: boothName.slice(0, 80),
+      },
+      catalog: {
+        includeCentralFrames: true,
+      },
+    };
+
+    const provisionTx = db.transaction(() => {
+      const codeRow = db.prepare(`SELECT * FROM activation_codes WHERE code = ?`).get(code);
+      if (!codeRow || !codeRow.enabled) {
+        throw Object.assign(new Error('invalid_install_code'), { status: 400 });
+      }
+      if (codeRow.expires_at && codeRow.expires_at < createdAt) {
+        throw Object.assign(new Error('install_code_expired'), { status: 400 });
+      }
+      if (codeRow.used_booths >= codeRow.max_booths) {
+        throw Object.assign(new Error('install_code_exhausted'), { status: 409 });
+      }
+
+      const claim = db
+        .prepare(
+          `UPDATE activation_codes
+           SET used_booths = used_booths + 1
+           WHERE id = ? AND enabled = 1 AND used_booths < max_booths`,
+        )
+        .run(codeRow.id);
+      if (claim.changes === 0) {
+        throw Object.assign(new Error('install_code_exhausted'), { status: 409 });
+      }
+
+      const boothId = buildUniqueBoothId(db, boothName);
+      const ownerId = codeRow.owner_id || null;
+      db.prepare(
+        `INSERT INTO booths (id, name, location, token_hash, owner_id, config_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        boothId,
+        boothName,
+        location,
+        sha256(deviceToken),
+        ownerId,
+        JSON.stringify(initialConfig),
+        createdAt,
+      );
+
+      return { boothId, ownerId };
+    });
+
+    try {
+      const result = provisionTx();
+      return res.status(201).json({
+        ok: true,
+        boothId: result.boothId,
+        boothName,
+        boothToken: deviceToken,
+        ownerId: result.ownerId,
+      });
+    } catch (err) {
+      if (err && typeof err.status === 'number') {
+        return res.status(err.status).json({ error: err.message });
+      }
+      throw err;
+    }
+  });
+
   // --- 2. Admin / Owner Release Management ---
   const adminRel = express.Router();
+
+  // Generate one-click Windows install command with embedded install code (Super Admin or Owner)
+  adminRel.post('/install-codes', adminAuth.requireAuth, (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const isOwner = req.actor.role === 'owner';
+    const maxLimit = isOwner ? 10 : 100;
+    const maxBooths = body.maxBooths !== undefined ? Number(body.maxBooths) : 1;
+    if (!Number.isInteger(maxBooths) || maxBooths < 1 || maxBooths > maxLimit) {
+      return res.status(400).json({ error: 'invalid_max_booths' });
+    }
+
+    const expiresInHours =
+      body.expiresInHours === null || body.expiresInHours === ''
+        ? null
+        : body.expiresInHours !== undefined
+          ? Number(body.expiresInHours)
+          : 168;
+    if (
+      expiresInHours !== null &&
+      (!Number.isFinite(expiresInHours) || expiresInHours < 1 || expiresInHours > 24 * 365)
+    ) {
+      return res.status(400).json({ error: 'invalid_expires_in_hours' });
+    }
+
+    const ownerId = isOwner
+      ? req.actor.ownerId
+      : typeof body.ownerId === 'string' && body.ownerId.trim()
+        ? body.ownerId.trim()
+        : null;
+    if (!isOwner && ownerId) {
+      const ownerRow = db.prepare(`SELECT id FROM owners WHERE id = ?`).get(ownerId);
+      if (!ownerRow) return res.status(400).json({ error: 'unknown_owner' });
+    }
+
+    const note =
+      typeof body.note === 'string' && body.note.trim()
+        ? body.note.trim().slice(0, 200)
+        : 'One-line Windows installer';
+    const id = crypto.randomUUID();
+    const code = generateInstallCode();
+    const createdAt = nowIso();
+    const expiresAt =
+      expiresInHours !== null ? new Date(Date.now() + expiresInHours * 3_600_000).toISOString() : null;
+
+    db.prepare(
+      `INSERT INTO activation_codes (id, code, note, max_booths, used_booths, owner_id, expires_at, enabled, created_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, 1, ?)`,
+    ).run(id, code, note, maxBooths, ownerId, expiresAt, createdAt);
+
+    const safeOrigin = String(publicBaseUrl || 'https://photobooth.betweensunandmoon.coffee').replace(
+      /\/+$/,
+      '',
+    );
+    return res.status(201).json({
+      id,
+      code,
+      note,
+      maxBooths,
+      usedBooths: 0,
+      ownerId,
+      expiresAt,
+      createdAt,
+      installCommand: `irm "${safeOrigin}/install.ps1?code=${code}" | iex`,
+    });
+  });
 
   adminRel.get('/releases', adminAuth.requireAuth, (_req, res) => {
     const rows = db

@@ -18,7 +18,7 @@
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
 | **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.14`** | แยก Remote SSH Cloudflare Tunnel ออกเป็น 24/7 Standalone Watchdog (`PhotoBooth-RemoteSSH`) ไม่ดับเมื่อปิด Kiosk / Bridge ล่ม / OTA update พร้อม API `POST /api/booths/:id/remote-access` (ไม่กระทบการตรวจ Offline) และป้าย `SSH 24/7` บน Admin Dashboard |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **48 / 48 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (48 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **49 / 49 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (49 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
 | **Windows Booth OTA Release** | 🟢 **`v1.2.14` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม `scripts/remote-ssh-tunnel.ps1`, Scheduled Task `PhotoBooth-RemoteSSH`, และการปกป้อง SSH PID ใน `Invoke-StopAll` |
@@ -26,6 +26,20 @@
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — ติดตั้งเครื่องใหม่ใน 1 บรรทัดแบบพิมพ์แค่ชื่อตู้ (Auto-Provision Booth & Zero Extra Prompts)
+**หัวข้อ:** เพิ่มระบบสร้างคำสั่งติดตั้งพร้อมโค้ดฝัง (`?code=PB-XXXX-XXXX`) จากหน้า Admin เพื่อให้การติดตั้งเครื่อง Windows ใหม่พิมพ์แค่ **ชื่อตู้** อย่างเดียว แล้วสร้าง `BOOTH_ID` + `BOOTH_TOKEN` + `.env.agent` + ตั้ง `PhotoBooth-RemoteSSH` 24/7 + เปิด Kiosk ให้อัตโนมัติทันที
+- **Central API (`src/server/routes/releases.mjs`, `src/server/app.mjs`)**:
+  - `GET /install.ps1?code=PB-XXXX-XXXX`: ตรวจรูปแบบโค้ด (`^[A-Z0-9-]{6,32}$`) ป้องกัน script injection แล้วฝังลงสคริปต์ (ยังคง pure ASCII ไม่มี UTF-8 BOM)
+  - `POST /api/public/booths/provision` (rate-limited, `Cache-Control: no-store`): ตรวจและหักโควต้าโค้ดแบบ atomic transaction ใน SQLite (`activation_codes`), สร้าง `BOOTH_ID` อัตโนมัติไม่ซ้ำ + `BOOTH_TOKEN` 256-bit (เก็บเฉพาะ SHA-256 hash) และผูก `owner_id` ของโค้ดโดยอัตโนมัติ
+  - `POST /api/admin/install-codes`: ให้ Super Admin และ Owner กดสร้างโค้ดพร้อมคำสั่ง `irm "https://.../install.ps1?code=PB-XXXX-XXXX" | iex` ได้ใน 1 คลิก (Owner ถูกบังคับผูก `owner_id` ของตัวเองเท่านั้น)
+- **Windows One-Line Installer (`scripts/install-from-domain.ps1`)**:
+  - หากมี `.env.agent` เดิมบนเครื่องจะใช้ `BOOTH_ID` + `BOOTH_TOKEN` เดิมอัตโนมัติ (ไม่ถามซ้ำ)
+  - หากเป็นเครื่องใหม่และรันผ่านลิงก์ที่มี `?code=` จะถามแค่ **ชื่อตู้ (Booth Name)** ช่องเดียว แล้วสร้างตู้, ติดตั้งลง `C:\photobooth-payments`, ลงทะเบียน `PhotoBooth-RemoteSSH` 24/7 และเปิด Kiosk ให้ทันทีแบบไม่ต้องกดยืนยันซ้ำ
+- **Admin Dashboard (`web/admin/src/components/ReleasesTab.tsx`)**:
+  - เพิ่มปุ่ม **สร้างคำสั่งติดตั้งเครื่องใหม่ (พิมพ์แค่ชื่อตู้)** พร้อมเลือกโควต้า (`1` / `5` / `10` เครื่อง) และคัดลอกคำสั่งอัตโนมัติ
+- **Automated Tests & Documentation**:
+  - เพิ่มชุดทดสอบใน `tests/pricing-and-bridge.test.mjs` ครอบคลุม `?code=` injection guard, auto-provision, dedupe `BOOTH_ID`, quota exhaustion (`409`), expiry (`400`), multi-tenant owner isolation (รวม **49 / 49 ผ่านทั้งหมด**) และอัปเดต `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`
 
 ### 2026-12-08 — `GET /install.ps1` ลบ UTF-8 BOM ออกจาก response ให้ `irm ... | iex` รันผ่านบน Windows 10/11 ทุกเครื่อง
 **หัวข้อ:** เอา UTF-8 BOM (`\uFEFF` / `EF BB BF`) ออกจาก `GET /install.ps1` และ `scripts/install-from-domain.ps1` (คง UTF-8 BOM ไว้เฉพาะสคริปต์ที่รันผ่าน `-File` อย่าง `scripts/windows-bootstrap.ps1`, `scripts/start-kiosk.ps1`, `scripts/remote-ssh-tunnel.ps1`)
