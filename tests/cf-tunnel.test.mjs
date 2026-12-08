@@ -6,11 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   createCfTunnelManager,
+  detectLocalSshUser,
   extractTryCloudflareUrl,
   findCloudflaredBinary,
   parseCloudflaredIngressYaml,
   parseRemoteTarget,
   readStandaloneRemoteSshState,
+  sanitizeSshUser,
 } from '../src/bridge/cf-tunnel.mjs';
 import { openDatabase } from '../src/server/db.mjs';
 import { createMediaStore } from '../src/server/storage.mjs';
@@ -539,4 +541,133 @@ test('findCloudflaredBinary discovers portable <cwd>/bin/cloudflared.exe on Wind
   });
   assert.equal(found, expectedLocal);
   assert.equal(checked[0], expectedLocal);
+});
+
+test('SSH username detection, sanitization, standalone state propagation, and /remote-access persistence reject shell injection and SYSTEM accounts', async (t) => {
+  // 1. Sanitization & local user detection
+  assert.equal(sanitizeSshUser('DESKTOP-123\\BoothAdmin'), 'BoothAdmin');
+  assert.equal(sanitizeSshUser('Photo Booth'), 'Photo Booth');
+  assert.equal(sanitizeSshUser('SYSTEM'), null);
+  assert.equal(sanitizeSshUser('DESKTOP-123$'), null);
+  assert.equal(sanitizeSshUser('admin;rm -rf /'), null);
+  assert.equal(sanitizeSshUser('admin$(whoami)'), null);
+  assert.equal(
+    detectLocalSshUser({
+      env: { CF_SSH_USER: 'booth_ops', USERNAME: 'IgnoredUser' },
+      userInfoImpl: () => ({ username: 'SYSTEM' }),
+    }),
+    'booth_ops',
+  );
+  assert.equal(
+    detectLocalSshUser({
+      env: { USERNAME: 'KioskPC' },
+      userInfoImpl: () => ({ username: 'SYSTEM' }),
+    }),
+    'KioskPC',
+  );
+
+  // 2. Standalone state JSON passes sshUser through readStandaloneRemoteSshState
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-sshuser-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const statePath = path.join(tmpDir, 'remote-ssh-state.json');
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({
+      watchdogPid: process.pid,
+      cloudflaredPid: process.pid,
+      mode: 'quick',
+      remoteUrl: 'https://ssh-user-demo.trycloudflare.com',
+      hostname: 'ssh-user-demo.trycloudflare.com',
+      running: true,
+      sshdStatus: 'Running',
+      sshUser: 'COLUMBOO-PC\\BoothUser',
+      updatedAt: new Date().toISOString(),
+    }),
+  );
+  const st = readStandaloneRemoteSshState(statePath, { isPidAliveImpl: () => true });
+  assert.equal(st.sshUser, 'BoothUser');
+
+  // 3. Central /remote-access persists sanitized remoteSshUser, rejects injection, and preserves across Bridge heartbeat
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(path.join(tmpDir, 'media'));
+  const adminToken = 'ssh-user-admin-token-0123456789-abcdef';
+  const app = createApp({
+    db,
+    mediaStore,
+    config: {
+      adminToken,
+      publicBaseUrl: 'https://booth.example.com',
+      nodeEnv: 'test',
+    },
+  });
+  const server = app.listen(0);
+  t.after(() => {
+    server.close();
+    db.close();
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const adminHeaders = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+  const booth = await (
+    await fetch(`${baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-ssh-user', name: 'Booth SSH User' }),
+    })
+  ).json();
+
+  // Valid Windows user reported by PhotoBooth-RemoteSSH
+  const r1 = await fetch(`${baseUrl}/api/booths/booth-ssh-user/remote-access`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${booth.deviceToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      running: true,
+      mode: 'quick',
+      hostname: 'ssh-user-demo.trycloudflare.com',
+      sshdStatus: 'Running',
+      sshUser: 'WINPC\\BoothAdmin',
+    }),
+  });
+  assert.equal(r1.status, 200);
+  const r1Json = await r1.json();
+  assert.equal(r1Json.cloudflareTunnel.remoteSshUser, 'BoothAdmin');
+
+  // Shell injection attempt in sshUser is stripped/ignored (preserves prior valid user)
+  const r2 = await fetch(`${baseUrl}/api/booths/booth-ssh-user/remote-access`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${booth.deviceToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      running: true,
+      mode: 'quick',
+      hostname: 'ssh-user-demo.trycloudflare.com',
+      sshdStatus: 'Running',
+      sshUser: 'evil`id`',
+    }),
+  });
+  assert.equal(r2.status, 200);
+  const r2Json = await r2.json();
+  assert.equal(r2Json.cloudflareTunnel.remoteSshUser, 'BoothAdmin');
+
+  // Subsequent Bridge heartbeat without remoteSshUser preserves it cleanly
+  const hb = await fetch(`${baseUrl}/api/booths/booth-ssh-user/heartbeat`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${booth.deviceToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      cameraReady: true,
+      printerReady: true,
+      bridgeVersion: '1.2.17',
+      cloudflareTunnel: {
+        installed: true,
+        running: true,
+        mode: 'quick',
+        publicUrl: 'https://web-user-demo.trycloudflare.com',
+        remoteUrl: null,
+        remoteProtocol: null,
+      },
+    }),
+  });
+  assert.equal(hb.status, 200);
+  const booths = await (await fetch(`${baseUrl}/api/admin/booths`, { headers: adminHeaders })).json();
+  const row = booths.find((x) => x.id === 'booth-ssh-user');
+  assert.equal(row.hardwareStatus.cloudflareTunnel.remoteSshUser, 'BoothAdmin');
+  assert.equal(row.hardwareStatus.cloudflareTunnel.remoteUrl, 'https://ssh-user-demo.trycloudflare.com');
 });

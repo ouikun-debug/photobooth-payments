@@ -178,6 +178,53 @@ function Find-ConfiguredSshHostname([hashtable]$EnvMap) {
   return $null
 }
 
+function Find-WindowsSshUser([hashtable]$EnvMap) {
+  $candidates = New-Object System.Collections.Generic.List[string]
+  if ($EnvMap["CF_SSH_USER"]) { $candidates.Add($EnvMap["CF_SSH_USER"].Trim()) }
+
+  # 1. Active desktop logged-in user (works even when watchdog runs as NT AUTHORITY\SYSTEM!)
+  try {
+    $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+    if ($cs -and $cs.UserName) {
+      $u = ($cs.UserName -replace "^.*\\", "").Trim()
+      if ($u) { $candidates.Add($u) }
+    }
+  } catch {}
+
+  # 2. Current process username (when running interactively / non-SYSTEM)
+  if ($env:USERNAME) { $candidates.Add($env:USERNAME.Trim()) }
+
+  # 3. Primary enabled local Windows user (fallback at boot before user logs in)
+  try {
+    $skip = @("Administrator", "Guest", "DefaultAccount", "WDAGUtilityAccount")
+    $localUsers = Get-LocalUser -ErrorAction Stop | Where-Object { $_.Enabled -and ($skip -notcontains $_.Name) }
+    foreach ($lu in $localUsers) {
+      if ($lu.Name) { $candidates.Add($lu.Name.Trim()) }
+    }
+    $adminUser = Get-LocalUser -Name "Administrator" -ErrorAction SilentlyContinue
+    if ($adminUser -and $adminUser.Enabled) { $candidates.Add("Administrator") }
+  } catch {}
+
+  # 4. Fallback: first real profile folder in C:\Users
+  try {
+    $skipDirs = @("Public", "Default", "Default User", "All Users", "defaultuser0")
+    Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | Where-Object { $skipDirs -notcontains $_.Name } | ForEach-Object {
+      $candidates.Add($_.Name.Trim())
+    }
+  } catch {}
+
+  foreach ($raw in $candidates) {
+    if (-not $raw) { continue }
+    $clean = ($raw -replace "^.*\\", "").Trim()
+    if (-not $clean) { continue }
+    if ($clean -ieq "SYSTEM" -or $clean -ieq "LOCAL SERVICE" -or $clean -ieq "NETWORK SERVICE" -or $clean.EndsWith("$")) { continue }
+    if ($clean -match "^[a-zA-Z0-9._ -]{1,64}$") {
+      return $clean
+    }
+  }
+  return $null
+}
+
 function Ensure-SshdRunning {
   try {
     $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
@@ -212,6 +259,7 @@ function Write-RemoteSshState {
     [string]$Hostname = $null,
     [bool]$Running = $false,
     [string]$SshdStatus = "Unknown",
+    [string]$SshUser = $null,
     [string]$ErrorMessage = $null
   )
   try {
@@ -225,6 +273,7 @@ function Write-RemoteSshState {
       remoteProtocol = "ssh"
       running        = $Running
       sshdStatus     = $SshdStatus
+      sshUser        = $SshUser
       error          = $ErrorMessage
       updatedAt      = (Get-Date).ToUniversalTime().ToString("o")
     }
@@ -245,6 +294,7 @@ function Send-RemoteAccessReport {
     [string]$Hostname = $null,
     [bool]$Running = $false,
     [string]$SshdStatus = "Unknown",
+    [string]$SshUser = $null,
     [string]$ErrorMessage = $null
   )
   $centralUrl = if ($EnvMap["CENTRAL_API_URL"]) { $EnvMap["CENTRAL_API_URL"].Trim().TrimEnd("/") } else { "" }
@@ -263,6 +313,7 @@ function Send-RemoteAccessReport {
     hostname       = $Hostname
     remoteProtocol = "ssh"
     sshdStatus     = $SshdStatus
+    sshUser        = $SshUser
     error          = $ErrorMessage
     updatedAt      = (Get-Date).ToUniversalTime().ToString("o")
   } | ConvertTo-Json -Compress
@@ -297,12 +348,13 @@ while ($true) {
   $stateFile = Join-Path $dataDir "remote-ssh-state.json"
 
   $sshdStatus = Ensure-SshdRunning
+  $sshUser = Find-WindowsSshUser $envMap
   $cfExe = Find-CloudflaredExe
   if (-not $cfExe) {
     $errMsg = "cloudflared.exe not found"
     Write-WatchdogLog "WARN" "$errMsg - retrying in 30s"
-    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
-    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
     Start-Sleep -Seconds 30
     continue
   }
@@ -344,7 +396,7 @@ while ($true) {
       throw "cloudflared process failed to start"
     }
 
-    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser
 
     $stdoutTask = $proc.StandardOutput.ReadLineAsync()
     $stderrTask = $proc.StandardError.ReadLineAsync()
@@ -378,9 +430,9 @@ while ($true) {
         if ($isNamed) {
           if (-not $isConnected -and $line -match "Registered tunnel connection|Connection .* registered") {
             $isConnected = $true
-            Write-WatchdogLog "INFO" "Named SSH tunnel connected (PID=$($proc.Id), host=$currentHost)"
-            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
-            Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+            Write-WatchdogLog "INFO" "Named SSH tunnel connected (PID=$($proc.Id), host=$currentHost, user=$sshUser)"
+            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
+            Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
             $lastReportAt = Get-Date
           }
         } else {
@@ -389,9 +441,9 @@ while ($true) {
             $currentUrl = $foundUrl
             $currentHost = Normalize-Hostname $foundUrl
             $isConnected = $true
-            Write-WatchdogLog "INFO" "Quick SSH tunnel live: $currentHost (PID=$($proc.Id))"
-            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
-            Send-RemoteAccessReport -EnvMap $envMap -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+            Write-WatchdogLog "INFO" "Quick SSH tunnel live: $currentHost (PID=$($proc.Id), user=$sshUser)"
+            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
+            Send-RemoteAccessReport -EnvMap $envMap -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
             $lastReportAt = Get-Date
           }
         }
@@ -400,16 +452,17 @@ while ($true) {
       # Optimistically mark Named Tunnel running after 4s alive
       if ($isNamed -and -not $isConnected -and ((Get-Date) - $startedAt).TotalSeconds -ge 4) {
         $isConnected = $true
-        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
-        Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
+        Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
         $lastReportAt = Get-Date
       }
 
-      # Periodic keepalive refresh (updates sshd status, state timestamp, and Central report)
+      # Periodic keepalive refresh (updates sshd status, sshUser, state timestamp, and Central report)
       if ($isConnected -and ((Get-Date) - $lastReportAt).TotalSeconds -ge $KeepaliveIntervalSec) {
         $sshdStatus = Ensure-SshdRunning
-        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
-        Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus
+        $sshUser = Find-WindowsSshUser $envMap
+        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
+        Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
         $lastReportAt = Get-Date
       }
 
@@ -425,14 +478,14 @@ while ($true) {
     }
     $errMsg = "cloudflared exited (code $exitCode)"
     Write-WatchdogLog "WARN" "$errMsg after $([Math]::Round($uptimeSec, 1))s"
-    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
-    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
   } catch {
     $failCount += 1
     $errMsg = "Watchdog error: $($_.Exception.Message)"
     Write-WatchdogLog "ERROR" $errMsg
-    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
-    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -ErrorMessage $errMsg
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
   } finally {
     try {
       if ($proc -and -not $proc.HasExited) {

@@ -9,9 +9,26 @@ import { sha256 } from '../auth.mjs';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SAFE_CF_HOSTNAME_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const SAFE_SSH_USER_RE = /^[a-zA-Z0-9._ -]{1,64}$/;
 const VALID_CF_MODES = new Set(['service', 'named', 'quick', 'stopped', 'not_installed']);
 const VALID_CF_PROTOS = new Set(['ssh', 'rdp', 'tcp']);
 const VALID_STANDALONE_SSH_MODES = new Set(['named', 'quick', 'stopped']);
+
+function sanitizeCfSshUser(val) {
+  if (typeof val !== 'string') return null;
+  const cleaned = val.replace(/^.*\\/, '').trim().slice(0, 64);
+  if (!cleaned) return null;
+  const upper = cleaned.toUpperCase();
+  if (
+    upper === 'SYSTEM' ||
+    upper === 'LOCAL SERVICE' ||
+    upper === 'NETWORK SERVICE' ||
+    cleaned.endsWith('$')
+  ) {
+    return null;
+  }
+  return SAFE_SSH_USER_RE.test(cleaned) ? cleaned : null;
+}
 
 function sanitizeCfHttpsUrl(val) {
   const s = typeof val === 'string' ? val.trim().slice(0, 220) : '';
@@ -105,6 +122,7 @@ export function createBoothRouter({
       remoteMode: report.mode,
       remoteRunning: report.running,
       remoteSshdStatus: report.sshdStatus,
+      remoteSshUser: report.sshUser || sanitizeCfSshUser(prevCf.remoteSshUser),
       remoteUpdatedAt: report.updatedAt,
       serviceStatus: typeof prevCf.serviceStatus === 'string' ? prevCf.serviceStatus : null,
       error: report.error || (typeof prevCf.error === 'string' ? prevCf.error : null),
@@ -133,6 +151,7 @@ export function createBoothRouter({
       typeof body.sshdStatus === 'string' && body.sshdStatus.trim()
         ? body.sshdStatus.trim().slice(0, 32)
         : null;
+    const sshUser = sanitizeCfSshUser(body.sshUser ?? body.remoteSshUser);
     const error =
       typeof body.error === 'string' && body.error.trim() ? body.error.trim().slice(0, 200) : null;
     const updatedAt =
@@ -145,6 +164,7 @@ export function createBoothRouter({
       remoteUrl,
       running,
       sshdStatus,
+      sshUser,
       error,
       updatedAt,
     });
@@ -285,6 +305,7 @@ export function createBoothRouter({
           remoteProtocol: VALID_CF_PROTOS.has(String(rawCf.remoteProtocol || ''))
             ? String(rawCf.remoteProtocol)
             : null,
+          remoteSshUser: sanitizeCfSshUser(rawCf.remoteSshUser) || sanitizeCfSshUser(prevCf?.remoteSshUser),
           ...(rawCf.remoteStandalone
             ? {
                 remoteStandalone: true,
@@ -292,6 +313,12 @@ export function createBoothRouter({
                   ? String(rawCf.remoteMode)
                   : 'quick',
                 remoteRunning: rawCf.remoteRunning !== false,
+                remoteSshdStatus:
+                  typeof rawCf.remoteSshdStatus === 'string'
+                    ? rawCf.remoteSshdStatus.trim().slice(0, 32)
+                    : typeof prevCf?.remoteSshdStatus === 'string'
+                      ? prevCf.remoteSshdStatus
+                      : null,
                 remoteUpdatedAt:
                   typeof rawCf.remoteUpdatedAt === 'string' ? rawCf.remoteUpdatedAt.slice(0, 40) : nowIso(),
               }
@@ -320,6 +347,7 @@ export function createBoothRouter({
             : 'quick',
           remoteRunning: prevCf.remoteRunning !== false,
           remoteSshdStatus: typeof prevCf.remoteSshdStatus === 'string' ? prevCf.remoteSshdStatus : null,
+          remoteSshUser: sanitizeCfSshUser(prevCf.remoteSshUser),
           remoteUpdatedAt: typeof prevCf.remoteUpdatedAt === 'string' ? prevCf.remoteUpdatedAt : nowIso(),
           serviceStatus: typeof prevCf.serviceStatus === 'string' ? prevCf.serviceStatus : null,
           error: typeof prevCf.error === 'string' ? prevCf.error : null,
@@ -337,6 +365,8 @@ export function createBoothRouter({
             : 'quick',
           remoteRunning: prevCf.remoteRunning !== false,
           remoteSshdStatus: typeof prevCf.remoteSshdStatus === 'string' ? prevCf.remoteSshdStatus : null,
+          remoteSshUser:
+            sanitizeCfSshUser(cloudflareTunnel.remoteSshUser) || sanitizeCfSshUser(prevCf.remoteSshUser),
           remoteUpdatedAt: typeof prevCf.remoteUpdatedAt === 'string' ? prevCf.remoteUpdatedAt : nowIso(),
         };
       }

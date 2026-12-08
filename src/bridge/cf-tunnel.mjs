@@ -9,8 +9,38 @@ const execFileAsync = promisify(nodeExecFile);
 
 const TRY_CLOUDFLARE_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 const SAFE_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const SAFE_SSH_USER_RE = /^[a-zA-Z0-9._ -]{1,64}$/;
 const RESTART_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000];
 const VALID_STANDALONE_SSH_MODES = new Set(['named', 'quick', 'stopped']);
+
+export function sanitizeSshUser(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/^.*\\/, '').trim();
+  if (!cleaned) return null;
+  const upper = cleaned.toUpperCase();
+  if (
+    upper === 'SYSTEM' ||
+    upper === 'LOCAL SERVICE' ||
+    upper === 'NETWORK SERVICE' ||
+    cleaned.endsWith('$')
+  ) {
+    return null;
+  }
+  return SAFE_SSH_USER_RE.test(cleaned) ? cleaned : null;
+}
+
+export function detectLocalSshUser({ env = process.env, userInfoImpl = os.userInfo } = {}) {
+  const fromEnv = sanitizeSshUser(env?.CF_SSH_USER);
+  if (fromEnv) return fromEnv;
+  try {
+    const info = userInfoImpl?.();
+    const fromOs = sanitizeSshUser(info?.username);
+    if (fromOs) return fromOs;
+  } catch {
+    // ignore
+  }
+  return sanitizeSshUser(env?.USERNAME || env?.USER || '');
+}
 
 export function isProcessAlive(pid) {
   const num = Number(pid);
@@ -41,6 +71,7 @@ export function readStandaloneRemoteSshState(
     hostname: null,
     remoteProtocol: 'ssh',
     sshdStatus: null,
+    sshUser: null,
     error: null,
     updatedAt: null,
     watchdogPid: null,
@@ -93,6 +124,7 @@ export function readStandaloneRemoteSshState(
       hostname: alive ? hostname : null,
       remoteProtocol: 'ssh',
       sshdStatus: typeof parsed.sshdStatus === 'string' ? parsed.sshdStatus.trim().slice(0, 32) : null,
+      sshUser: sanitizeSshUser(parsed.sshUser),
       error:
         typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error.trim().slice(0, 200) : null,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt.slice(0, 40) : null,
@@ -878,6 +910,7 @@ export function createCfTunnelManager({
   }
 
   function getPublicStatus() {
+    const localSshUser = detectLocalSshUser({ env });
     const standalone = readLiveStandaloneSsh();
     if (standalone) {
       return {
@@ -889,6 +922,9 @@ export function createCfTunnelManager({
         remoteProtocol: 'ssh',
         remoteStandalone: true,
         remoteMode: standalone.mode,
+        remoteRunning: standalone.running,
+        remoteSshdStatus: standalone.sshdStatus,
+        remoteSshUser: standalone.sshUser || localSshUser,
         remoteUpdatedAt: standalone.updatedAt,
         serviceStatus: state.serviceStatus,
         error: state.error,
@@ -904,6 +940,7 @@ export function createCfTunnelManager({
       remoteUrl: state.remoteUrl,
       remoteProtocol: state.remoteProtocol,
       remoteStandalone: false,
+      remoteSshUser: state.remoteUrl && state.remoteProtocol !== 'rdp' ? localSshUser : null,
       serviceStatus: state.serviceStatus,
       error: state.error,
       binaryFound: Boolean(resolvedBinary),

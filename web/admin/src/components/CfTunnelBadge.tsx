@@ -21,9 +21,16 @@ export function buildCfRemoteCommand(cf: CloudflareTunnelStatus): { label: strin
       command: `cloudflared access rdp --hostname ${host} --url rdp://127.0.0.1:13389`,
     };
   }
+  const rawUser = typeof cf.remoteSshUser === 'string' ? cf.remoteSshUser.trim() : '';
+  const safeUser = /^[a-zA-Z0-9._ -]{1,64}$/.test(rawUser) ? rawUser : '';
+  const target = safeUser
+    ? safeUser.includes(' ')
+      ? `-l "${safeUser}" ${host}`
+      : `${safeUser}@${host}`
+    : host;
   return {
     label: cf.remoteProtocol === 'tcp' ? 'คำสั่ง TCP' : 'คำสั่ง SSH',
-    command: `ssh -o ProxyCommand="cloudflared access tcp --hostname ${host}" ${host}`,
+    command: `ssh -o ProxyCommand="cloudflared access tcp --hostname ${host}" ${target}`,
   };
 }
 
@@ -112,7 +119,11 @@ export function CfTunnelBadge({
             onClick={() => void copyText('remote', remoteCmd.command)}
           >
             {copiedKey === 'remote' ? <Check size={10} /> : <Terminal size={10} />}{' '}
-            {copiedKey === 'remote' ? 'คัดลอกแล้ว' : remoteCmd.label}
+            {copiedKey === 'remote'
+              ? 'คัดลอกแล้ว'
+              : cf.remoteSshUser
+                ? `${remoteCmd.label} (${cf.remoteSshUser})`
+                : remoteCmd.label}
           </button>
         )}
       </div>
@@ -185,9 +196,15 @@ export function CfTunnelBadge({
       {remoteCmd && (
         <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
           <code style={{ fontSize: 11, color: '#334155', wordBreak: 'break-all' }}>
+            {cf.remoteSshUser ? `${cf.remoteSshUser}@` : ''}
             {extractHostname(cf.remoteUrl)} ({(cf.remoteProtocol || 'ssh').toUpperCase()}
             {cf.remoteSshdStatus ? ` · sshd: ${cf.remoteSshdStatus}` : ''})
           </code>
+          {cf.remoteSshUser && (
+            <span className="badge" style={{ fontSize: 11, background: '#e2e8f0', color: '#0f172a' }}>
+              User: {cf.remoteSshUser}
+            </span>
+          )}
           <button
             type="button"
             className="sm secondary"

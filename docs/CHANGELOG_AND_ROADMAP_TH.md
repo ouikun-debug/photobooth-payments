@@ -16,16 +16,28 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.15` Live / `v1.2.16` พร้อม Deploy & Publish** | แก้ขาดบัค 24/7 Remote SSH ไม่เปิดบน Windows PS 5.1 (`Content-Type` ใน `-Headers`, `SYSTEM` หา `cloudflared` ใน `C:\Users` ไม่เจอ, `ssh://127.0.0.1:22`, สตาร์ต Watchdog ตรงทันทีหลังติดตั้ง + `winget` fallback สำหรับ OpenSSH) และเพิ่มข้อความแจ้งผลการกด "โอนแล้ว? ตรวจสอบทันที" บน Kiosk |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.16` Live / `v1.2.17` พร้อม Deploy & Publish** | ตรวจจับและแสดง **Windows SSH User ID (`remoteSshUser`)** อัตโนมัติจากทั้ง 24/7 Watchdog (`remote-ssh-tunnel.ps1`) และ Booth Bridge พร้อมฝัง `<user>@<host>` ลงปุ่มคัดลอกคำสั่ง SSH บน Admin Dashboard (รองรับชื่อผู้ใช้ที่มีช่องว่างด้วย `-l "..."` และกรอง shell metacharacters / `SYSTEM`) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **51 / 51 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (51 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **52 / 52 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (52 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.15` Live / `v1.2.16` พร้อม Publish (`stable`)** | โค้ดพร้อมในเครื่องและผ่านการทดสอบ 100% รอการยืนยันจากผู้ใช้ก่อน Commit / Push / Deploy VPS / Publish OTA `v1.2.16` |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.16` Live / `v1.2.17` พร้อม Publish (`stable`)** | โค้ดพร้อมในเครื่องและผ่านการทดสอบ 100% รอการยืนยันจากผู้ใช้ก่อน Commit / Push / Deploy VPS / Publish OTA `v1.2.17` |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.17` แสดง Windows SSH User ID (`remoteSshUser`) อัตโนมัติบน Admin Dashboard และฝังลงคำสั่ง SSH พร้อมก๊อปวาง
+**หัวข้อ:** แก้ปัญหาไม่ทราบ Windows User ID ตอนรีโมท SSH เข้าเครื่องตู้ผ่าน Cloudflare Tunnel
+- **`scripts/remote-ssh-tunnel.ps1`**:
+  - เพิ่ม `Find-WindowsSshUser`: ตรวจจับ Windows User ID จริงของเครื่องตู้อัตโนมัติแม้ว่ารันภายใต้ `NT AUTHORITY\SYSTEM` (ลำดับความสำคัญ: `CF_SSH_USER` ใน `.env.agent` → ผู้ใช้ที่ล็อกอินบนหน้าจอผ่าน `Win32_ComputerSystem.UserName` → `$env:USERNAME` → local user ที่เปิดใช้งานผ่าน `Get-LocalUser` → โฟลเดอร์ใน `C:\Users`, กรอง `SYSTEM` / `*$`) แล้วบันทึก `sshUser` ลง `remote-ssh-state.json` และส่งขึ้น `POST /api/booths/:id/remote-access`
+- **`src/bridge/cf-tunnel.mjs` & `src/server/routes/booth.mjs`**:
+  - เพิ่ม `sanitizeSshUser` / `detectLocalSshUser` (allowlist `^[a-zA-Z0-9._ -]{1,64}$` ป้องกัน command/shell injection 100%) และคงค่า `remoteSshUser` ข้ามทั้ง `/remote-access` และ `/heartbeat`
+- **`web/shared/types.ts` & `web/admin/src/components/CfTunnelBadge.tsx`**:
+  - แสดงป้าย **`User: <sshUser>`** และ `<sshUser>@<hostname>` บนการ์ด Cloudflare Tunnel (และแสดง `คำสั่ง SSH (<sshUser>)` ในมุมมองย่อ)
+  - ปุ่มคัดลอกคำสั่งสร้างคำสั่งพร้อมวางทันที: `ssh -o ProxyCommand="cloudflared access tcp --hostname <host>" <sshUser>@<host>` (หรือ `-l "<sshUser>"` หากชื่อผู้ใช้มีช่องว่าง)
+- **Automated Tests (`tests/cf-tunnel.test.mjs`)**:
+  - เพิ่มชุดทดสอบตรวจจับ/กรอง `sshUser`, ป้องกัน shell injection & `SYSTEM`, ส่งผ่าน `remote-ssh-state.json` และคงค่าข้าม `/remote-access` + `/heartbeat` (รวม **52 / 52 ผ่านทั้งหมด**)
 
 ### 2026-12-08 — `v1.2.16` แก้ขาด 24/7 Remote SSH ไม่เปิดบน Windows PowerShell 5.1 + เพิ่มข้อความแจ้งผลปุ่มตรวจยอด PromptPay บน Kiosk
 **หัวข้อ:** แก้ต้นตอที่ทำให้ `PhotoBooth-RemoteSSH` ไม่เปิด/ไม่ส่งลิงก์ SSH 24/7 ขึ้น Dashboard บนเครื่องจริง (`COLUMBOO`) และเพิ่มข้อความแจ้งสถานะเมื่อกด "โอนแล้ว? ตรวจสอบทันที"
