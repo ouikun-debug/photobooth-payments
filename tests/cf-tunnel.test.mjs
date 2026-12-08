@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   createCfTunnelManager,
   extractTryCloudflareUrl,
+  findCloudflaredBinary,
   parseCloudflaredIngressYaml,
   parseRemoteTarget,
   readStandaloneRemoteSshState,
@@ -520,4 +521,22 @@ test('POST /api/booths/:boothId/remote-access updates live SSH status without to
   const r2Body = await r2.json();
   assert.equal(r2Body.cloudflareTunnel.remoteUrl, 'https://ssh-booth01.betweensunandmoon.coffee');
   assert.equal(r2Body.cloudflareTunnel.remoteMode, 'named');
+});
+
+test('findCloudflaredBinary discovers portable <cwd>/bin/cloudflared.exe on Windows before system paths', async () => {
+  const checked = [];
+  const expectedLocal = path.win32.join(process.cwd(), 'bin', 'cloudflared.exe');
+  const found = await findCloudflaredBinary({
+    platform: 'win32',
+    env: { ProgramFiles: 'C:\\Program Files' },
+    existsSync: (p) => {
+      checked.push(p);
+      return p === expectedLocal;
+    },
+    execFileImpl: async () => {
+      throw new Error('not on PATH');
+    },
+  });
+  assert.equal(found, expectedLocal);
+  assert.equal(checked[0], expectedLocal);
 });

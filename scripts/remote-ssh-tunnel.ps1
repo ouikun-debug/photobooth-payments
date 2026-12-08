@@ -112,6 +112,7 @@ function Normalize-Hostname([string]$Raw) {
 
 function Find-CloudflaredExe {
   $candidates = @(
+    (Join-Path $RepoRoot "bin\cloudflared.exe"),
     (Join-Path $env:ProgramFiles "cloudflared\cloudflared.exe"),
     (Join-Path ${env:ProgramFiles(x86)} "cloudflared\cloudflared.exe"),
     (Join-Path $env:SystemRoot "System32\cloudflared.exe")

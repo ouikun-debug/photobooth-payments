@@ -10,11 +10,15 @@
 param(
   [ValidateSet("Start", "Update", "Doctor", "InstallAutoStart", "InstallRemoteSsh", "SetupCustomerCF", "Stop")]
   [string]$Action = "Start",
-  [switch]$NonInteractive
+  [switch]$NonInteractive,
+  [switch]$AutoInstall
 )
 
 if ($env:PHOTOBOOTH_NON_INTERACTIVE -eq "1") {
   $NonInteractive = $true
+}
+if ($env:PB_AUTO_INSTALL -eq "1") {
+  $AutoInstall = $true
 }
 
 $ErrorActionPreference = "Stop"
@@ -212,10 +216,14 @@ function Ensure-Node22 {
     return $false
   }
 
-  $ans = Read-Host "  ต้องการติดตั้ง Node.js 22 LTS อัตโนมัติเลยไหม? [Y/n]"
-  if ($ans -and $ans.Trim().ToLower() -eq "n") {
-    Write-Info "ดาวน์โหลดด้วยตนเองได้ที่: https://nodejs.org/en/download (เลือก v22 LTS)"
-    return $false
+  if (-not $AutoInstall) {
+    $ans = Read-Host "  ต้องการติดตั้ง Node.js 22 LTS อัตโนมัติเลยไหม? [Y/n]"
+    if ($ans -and $ans.Trim().ToLower() -eq "n") {
+      Write-Info "ดาวน์โหลดด้วยตนเองได้ที่: https://nodejs.org/en/download (เลือก v22 LTS)"
+      return $false
+    }
+  } else {
+    Write-Info "โหมดติดตั้งอัตโนมัติ — กำลังติดตั้ง Node.js 22 LTS ให้เลย..."
   }
 
   # Method 1: winget (Windows 11 and updated Windows 10)
@@ -581,6 +589,90 @@ function Invoke-StopAll {
   Write-Ok "ปิด Booth Bridge และหน้าจอ Kiosk เรียบร้อยแล้ว (คง PhotoBooth-RemoteSSH ไว้ทำงานต่อเนื่อง)"
 }
 
+function Find-CloudflaredExe {
+  $candidates = @(
+    (Join-Path $RepoRoot "bin\cloudflared.exe"),
+    "$env:ProgramFiles\cloudflared\cloudflared.exe",
+    "${env:ProgramFiles(x86)}\cloudflared\cloudflared.exe",
+    (Join-Path $env:SystemRoot "System32\cloudflared.exe")
+  )
+  if ($env:LOCALAPPDATA) {
+    $candidates += (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\cloudflared.exe")
+  }
+  if ($env:USERPROFILE) {
+    $candidates += (Join-Path $env:USERPROFILE ".cloudflared\cloudflared.exe")
+  }
+  foreach ($p in $candidates) {
+    if ($p -and (Test-Path $p)) { return $p }
+  }
+  $cmd = Get-Command cloudflared -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source) { return $cmd.Source }
+  return $null
+}
+
+function Ensure-CloudflaredInstalled {
+  $existing = Find-CloudflaredExe
+  if ($existing) {
+    Write-Ok "พบ cloudflared: $existing"
+    return $existing
+  }
+
+  Write-Info "ยังไม่พบ cloudflared — กำลังติดตั้งอัตโนมัติสำหรับ Cloudflare Tunnel & Remote SSH 24/7..."
+
+  # Method 1: winget (when available)
+  $winget = Get-Command winget -ErrorAction SilentlyContinue
+  if ($winget) {
+    try {
+      & winget install --id Cloudflare.cloudflared -e --accept-source-agreements --accept-package-agreements
+      Refresh-ProcessPath
+      $found = Find-CloudflaredExe
+      if ($found) {
+        Write-Ok "ติดตั้ง cloudflared ผ่าน winget สำเร็จ: $found"
+        return $found
+      }
+    } catch {}
+  }
+
+  # Method 2: Official MSI when running as Administrator
+  $win = Get-WindowsInfo
+  if (Test-IsAdministrator) {
+    try {
+      $msiName = if ($win.Arch -eq "arm64") { "cloudflared-windows-arm64.msi" } else { "cloudflared-windows-amd64.msi" }
+      $msiUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/$msiName"
+      $msiFile = Join-Path $env:TEMP $msiName
+      Write-Info "กำลังดาวน์โหลด $msiUrl ..."
+      Invoke-WebRequest -Uri $msiUrl -OutFile $msiFile -UseBasicParsing -TimeoutSec 120
+      Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiFile`"", "/qn", "/norestart" -Wait
+      Remove-Item $msiFile -Force -ErrorAction SilentlyContinue
+      Refresh-ProcessPath
+      $found = Find-CloudflaredExe
+      if ($found) {
+        Write-Ok "ติดตั้ง cloudflared (.msi) สำเร็จ: $found"
+        return $found
+      }
+    } catch {
+      Write-Warn "ติดตั้ง cloudflared (.msi) ไม่สำเร็จ จะสลับไปดาวน์โหลดไฟล์เดี่ยว .exe แทน: $($_.Exception.Message)"
+    }
+  }
+
+  # Method 3: Official standalone cloudflared.exe into <RepoRoot>\bin\cloudflared.exe (works even WITHOUT Admin!)
+  try {
+    $binDir = Join-Path $RepoRoot "bin"
+    if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
+    $localCf = Join-Path $binDir "cloudflared.exe"
+    $exeUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+    Write-Info "กำลังดาวน์โหลด cloudflared แบบพกพา ($exeUrl) ..."
+    Invoke-WebRequest -Uri $exeUrl -OutFile "$localCf.tmp" -UseBasicParsing -TimeoutSec 180
+    Unblock-File -Path "$localCf.tmp" -ErrorAction SilentlyContinue
+    Move-Item -Path "$localCf.tmp" -Destination $localCf -Force
+    Write-Ok "ติดตั้ง cloudflared สำเร็จที่: $localCf"
+    return $localCf
+  } catch {
+    Write-Warn "ติดตั้ง cloudflared อัตโนมัติไม่สำเร็จ: $($_.Exception.Message)"
+    return $null
+  }
+}
+
 function Invoke-InstallRemoteSsh {
   param([switch]$Quiet)
   if (-not $Quiet) {
@@ -593,25 +685,43 @@ function Invoke-InstallRemoteSsh {
   }
   Unblock-File -Path $watchdogScript -ErrorAction SilentlyContinue
 
-  # Ensure sshd starts automatically if installed
+  # 1. Ensure cloudflared is installed (winget -> MSI -> portable bin\cloudflared.exe)
+  Ensure-CloudflaredInstalled | Out-Null
+
+  # 2. Ensure OpenSSH Server (sshd) is installed and running automatically
+  $isAdmin = Test-IsAdministrator
   $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  if (-not $sshdSvc -and $isAdmin) {
+    try {
+      Write-Info "ยังไม่พบ Windows OpenSSH Server (sshd) — กำลังติดตั้งอัตโนมัติ..."
+      Add-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0" -ErrorAction Stop | Out-Null
+      $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+    } catch {
+      Write-Warn "ติดตั้ง OpenSSH Server อัตโนมัติไม่สำเร็จ (สามารถติดตั้งเพิ่มทีหลังได้): $($_.Exception.Message)"
+    }
+  }
   if ($sshdSvc) {
     try {
       Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
       if ($sshdSvc.Status -ne "Running") {
         Start-Service -Name "sshd" -ErrorAction SilentlyContinue
       }
+      if ($isAdmin) {
+        $fw = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
+        if (-not $fw) {
+          New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -ErrorAction SilentlyContinue | Out-Null
+        }
+      }
       Write-Ok "OpenSSH Server (sshd): พร้อมทำงานอัตโนมัติ"
     } catch {}
   } else {
-    Write-Warn "ยังไม่พบ Windows OpenSSH Server (sshd) — สามารถติดตั้งเพิ่มภายหลังได้ผ่าน Optional Features"
+    Write-Warn "ยังไม่พบ Windows OpenSSH Server (sshd) — แนะนำรันด้วยสิทธิ์ Administrator หรือเปิด Optional Feature 'OpenSSH Server'"
   }
 
   $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
   if (-not (Test-Path $psExe)) { $psExe = "powershell.exe" }
   $taskArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$watchdogScript`""
 
-  $isAdmin = Test-IsAdministrator
   try {
     $action = New-ScheduledTaskAction -Execute $psExe -Argument $taskArgs -WorkingDirectory $RepoRoot
     $trigger = New-ScheduledTaskTrigger -AtStartup
@@ -655,11 +765,14 @@ function Invoke-InstallRemoteSsh {
 function Invoke-InstallAutoStart {
   param([switch]$ForceEnable)
   Write-Section "ตั้งค่าเปิดอัตโนมัติเมื่อเปิดเครื่อง Windows (Auto-Start)"
+  if ($AutoInstall) {
+    Ensure-Node22 | Out-Null
+  }
   $startupDir = [Environment]::GetFolderPath("Startup")
   $shortcutPath = Join-Path $startupDir "PhotoBooth-Kiosk.lnk"
   $targetBat = Join-Path $RepoRoot "Start-PhotoBooth.bat"
 
-  if (-not $ForceEnable -and (Test-Path $shortcutPath)) {
+  if (-not $ForceEnable -and -not $AutoInstall -and (Test-Path $shortcutPath)) {
     Write-Info "พบการตั้งค่า Auto-Start อยู่แล้วที่: $shortcutPath"
     $ans = (Read-Host "  ต้องการยกเลิก Auto-Start ไหม? [y/N]").Trim().ToLower()
     if ($ans -eq "y") {
@@ -681,7 +794,7 @@ function Invoke-InstallAutoStart {
   $sc.Save()
   Write-Ok "สร้าง Auto-Start เรียบร้อยแล้วที่: $shortcutPath"
 
-  # Automatically register 24/7 independent Remote SSH Tunnel Watchdog alongside Kiosk Auto-Start
+  # Automatically install cloudflared + sshd + register 24/7 independent Remote SSH Tunnel Watchdog
   try {
     Invoke-InstallRemoteSsh
   } catch {
@@ -1077,7 +1190,7 @@ function Invoke-Update {
 
         Send-OtaProgress -Status "verifying" -ReleaseId $rel.id -Version $rel.version -Progress 84 -Message "กำลังติดตั้งไฟล์เวอร์ชันใหม่ v$($rel.version)..."
         Write-Info "กำลังสลับไฟล์เป็นเวอร์ชัน v$($rel.version) (คง .env.agent และ data/ ไว้ครบถ้วน)..."
-        $excludeNames = @(".env.agent", "data", "logs")
+        $excludeNames = @(".env.agent", "data", "logs", "bin")
         Get-ChildItem $srcRoot -Force | Where-Object { $excludeNames -notcontains $_.Name } | ForEach-Object {
           $dest = Join-Path $RepoRoot $_.Name
           if ($_.PSIsContainer) {
@@ -1214,7 +1327,7 @@ function Invoke-Update {
 
     Invoke-StopAll
     Backup-CurrentRuntime $backupDir
-    $excludeNames = @(".env.agent", "data", "logs")
+    $excludeNames = @(".env.agent", "data", "logs", "bin")
     Get-ChildItem $srcRoot -Force | Where-Object { $excludeNames -notcontains $_.Name } | ForEach-Object {
       $dest = Join-Path $RepoRoot $_.Name
       if ($_.PSIsContainer) {
@@ -1252,45 +1365,11 @@ function Invoke-SetupCustomerCloudflare {
 
   # 1. Ensure cloudflared is installed
   Refresh-ProcessPath
-  $cfCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
-  if (-not $cfCmd) {
-    $stdPaths = @(
-      "$env:ProgramFiles\cloudflared\cloudflared.exe",
-      "${env:ProgramFiles(x86)}\cloudflared\cloudflared.exe"
-    )
-    foreach ($p in $stdPaths) {
-      if (Test-Path $p) { $cfCmd = Get-Command $p -ErrorAction SilentlyContinue; break }
-    }
+  $cfPath = Ensure-CloudflaredInstalled
+  if (-not $cfPath) {
+    throw "ติดตั้ง cloudflared ไม่สำเร็จ กรุณาดาวน์โหลดเองที่ https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
   }
-
-  if (-not $cfCmd) {
-    Write-Info "ยังไม่พบ cloudflared — กำลังติดตั้ง..."
-    $winget = Get-Command winget -ErrorAction SilentlyContinue
-    if ($winget) {
-      & winget install --id Cloudflare.cloudflared -e --accept-source-agreements --accept-package-agreements
-      Refresh-ProcessPath
-      $cfCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
-    }
-    if (-not $cfCmd) {
-      $win = Get-WindowsInfo
-      $msiName = if ($win.Arch -eq "arm64") { "cloudflared-windows-arm64.msi" } else { "cloudflared-windows-amd64.msi" }
-      $msiUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/$msiName"
-      $msiFile = Join-Path $env:TEMP $msiName
-      Write-Info "กำลังดาวน์โหลด $msiUrl ..."
-      Invoke-WebRequest -Uri $msiUrl -OutFile $msiFile -UseBasicParsing -TimeoutSec 120
-      Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiFile`"", "/passive", "/norestart" -Wait
-      Remove-Item $msiFile -Force -ErrorAction SilentlyContinue
-      Refresh-ProcessPath
-      $cfCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
-      if (-not $cfCmd -and (Test-Path "$env:ProgramFiles\cloudflared\cloudflared.exe")) {
-        $cfCmd = Get-Command "$env:ProgramFiles\cloudflared\cloudflared.exe"
-      }
-    }
-    if (-not $cfCmd) {
-      throw "ติดตั้ง cloudflared ไม่สำเร็จ กรุณาดาวน์โหลดเองที่ https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
-    }
-  }
-  Write-Ok "พบ cloudflared: $($cfCmd.Source)"
+  $cfCmd = Get-Command $cfPath -ErrorAction Stop
 
   # 2. Check existing cloudflared Windows service
   $existingSvc = Get-Service -Name "cloudflared" -ErrorAction SilentlyContinue
@@ -1405,15 +1484,40 @@ function Ensure-CloudflareTunnelService($envMap) {
     }
     return
   }
-  $cfCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
-  if (-not $cfCmd) {
-    foreach ($p in @("$env:ProgramFiles\cloudflared\cloudflared.exe", "${env:ProgramFiles(x86)}\cloudflared\cloudflared.exe")) {
-      if (Test-Path $p) { $cfCmd = Get-Command $p -ErrorAction SilentlyContinue; break }
+  $cfPath = Ensure-CloudflaredInstalled
+  if ($cfPath) {
+    Write-Info "พบ cloudflared บนเครื่อง ($cfPath) — Booth Bridge จะเปิด Cloudflare Tunnel และแชร์ลิงก์ขึ้น Dashboard อัตโนมัติ"
+  }
+}
+
+function Test-KioskBrowserRunning {
+  param(
+    [System.Diagnostics.Process]$PrimaryProc,
+    [string]$ProfileFragment = "kiosk-browser-profile"
+  )
+  try {
+    if ($PrimaryProc -and -not $PrimaryProc.HasExited) {
+      return $true
+    }
+  } catch {}
+  # Chrome/Edge frequently hand off the Kiosk window to another browser process using the same
+  # --user-data-dir profile and let the initial launcher PID exit immediately; track ALL matching processes!
+  $procs = $null
+  try {
+    $procs = Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe' OR Name = 'msedge.exe' OR Name = 'brave.exe'" -ErrorAction Stop
+  } catch {
+    try {
+      $procs = Get-WmiObject Win32_Process -Filter "Name = 'chrome.exe' OR Name = 'msedge.exe' OR Name = 'brave.exe'" -ErrorAction SilentlyContinue
+    } catch {}
+  }
+  if ($procs) {
+    foreach ($p in $procs) {
+      if ($p.CommandLine -and $p.CommandLine -like "*$ProfileFragment*") {
+        return $true
+      }
     }
   }
-  if ($cfCmd) {
-    Write-Info "พบ cloudflared บนเครื่อง ($($cfCmd.Source)) — Booth Bridge จะเปิด Cloudflare Tunnel และแชร์ลิงก์ขึ้น Dashboard อัตโนมัติ"
-  }
+  return $false
 }
 
 function Invoke-StartKiosk {
@@ -1485,9 +1589,10 @@ function Invoke-StartKiosk {
 
   $profileDir = Join-Path $RepoRoot "data\kiosk-browser-profile"
   $browserArgs = @(
+    "--new-window",
     "--kiosk",
     "--app=http://127.0.0.1:$port",
-    "--user-data-dir=$profileDir",
+    "`"--user-data-dir=$profileDir`"",
     "--autoplay-policy=no-user-gesture-required",
     "--noerrdialogs",
     "--no-first-run",
@@ -1502,9 +1607,11 @@ function Invoke-StartKiosk {
 
   Write-Ok "เปิดหน้าจอ Kiosk เต็มจอ ($browserPath) — กด Alt+F4 เพื่อออกจาก Kiosk"
   $browserProc = Start-Process -FilePath $browserPath -ArgumentList $browserArgs -PassThru
+  $launchedAt = Get-Date
 
-  # Watchdog loop: if Bridge unexpectedly crashes while Kiosk is open, auto-restart Bridge
-  while (-not $browserProc.HasExited) {
+  # Watchdog loop: track ALL kiosk-browser-profile browser processes (not only initial launcher PID)
+  # so Chrome/Edge multi-process handoff never prematurely kills Booth Bridge!
+  while (((Get-Date) - $launchedAt).TotalSeconds -lt 6 -or (Test-KioskBrowserRunning -PrimaryProc $browserProc)) {
     Start-Sleep -Seconds 2
     if ($bridgeProc.HasExited) {
       Write-Warn "ตรวจพบ Booth Bridge หยุดทำงานกะทันหัน — กำลังรีสตาร์ตอัตโนมัติ..."

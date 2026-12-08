@@ -1319,3 +1319,63 @@ test('v1.2.11 OTA hardening: emergency single-reset prevents 8s loop, exit-2 def
   assert.match(bridgeSrc, /classifyOtaExitOutcome\(/);
   assert.match(bridgeSrc, /if \(status === 'succeeded'\)\s*\{[\s\S]*?pendingUpdate = false;/);
 });
+
+test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.agent upsert, cloudflared+sshd auto-install, and multi-process Kiosk browser watchdog', () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const installPath = path.join(repoRoot, 'scripts/install-from-domain.ps1');
+  const bootstrapPath = path.join(repoRoot, 'scripts/windows-bootstrap.ps1');
+  const remoteSshPath = path.join(repoRoot, 'scripts/remote-ssh-tunnel.ps1');
+
+  // 1. BOM & ASCII invariants remain strictly enforced
+  const installRaw = fs.readFileSync(installPath);
+  assert.ok(
+    !(installRaw[0] === 0xef && installRaw[1] === 0xbb && installRaw[2] === 0xbf),
+    'install-from-domain.ps1 must NOT have UTF-8 BOM',
+  );
+  const installSrc = installRaw.toString('utf8');
+  assert.ok(
+    installRaw.every((b) => b <= 0x7f),
+    'install-from-domain.ps1 must stay 100% pure ASCII',
+  );
+
+  for (const file of [bootstrapPath, remoteSshPath]) {
+    const buf = fs.readFileSync(file);
+    assert.equal(buf[0], 0xef, `${path.basename(file)} must start with UTF-8 BOM`);
+    assert.equal(buf[1], 0xbb);
+    assert.equal(buf[2], 0xbf);
+  }
+
+  const bootstrapSrc = fs.readFileSync(bootstrapPath, 'utf8');
+  const remoteSshSrc = fs.readFileSync(remoteSshPath, 'utf8');
+
+  // 2. install-from-domain.ps1 must verify existing .env.agent, upsert credentials immediately after /provision (before ZIP download!), preserve bin/, run InstallAutoStart -AutoInstall, and detach Start
+  assert.match(installSrc, /function Upsert-EnvAgent/);
+  assert.match(installSrc, /releases\/latest/);
+  const provisionIdx = installSrc.indexOf('/api/public/booths/provision');
+  const upsertAfterProvisionIdx = installSrc.indexOf('Upsert-EnvAgent -Path $EnvPath', provisionIdx);
+  const downloadIdx = installSrc.indexOf('Invoke-WebRequest -Uri $DownloadUrl');
+  assert.ok(
+    provisionIdx > 0 && upsertAfterProvisionIdx > provisionIdx && downloadIdx > upsertAfterProvisionIdx,
+    'Upsert-EnvAgent must run IMMEDIATELY after /provision and BEFORE ZIP download so BOOTH_TOKEN is never lost',
+  );
+  assert.match(installSrc, /\$Preserve = @\("\.env\.agent", "data", "logs", "bin"\)/);
+  assert.match(installSrc, /-Action InstallAutoStart -AutoInstall/);
+  assert.match(
+    installSrc,
+    /Start-Process -FilePath "powershell\.exe"[\s\S]*?-Action", "Start", "-AutoInstall"/,
+  );
+
+  // 3. windows-bootstrap.ps1 must support -AutoInstall, install cloudflared (with portable bin\cloudflared.exe fallback) + OpenSSH.Server, preserve bin/ during OTA, and use multi-process Test-KioskBrowserRunning watchdog
+  assert.match(bootstrapSrc, /\[switch\]\$AutoInstall/);
+  assert.match(bootstrapSrc, /function Find-CloudflaredExe[\s\S]*?bin\\cloudflared\.exe/);
+  assert.match(bootstrapSrc, /function Ensure-CloudflaredInstalled[\s\S]*?cloudflared-windows-amd64\.exe/);
+  assert.match(bootstrapSrc, /function Invoke-InstallRemoteSsh[\s\S]*?Ensure-CloudflaredInstalled/);
+  assert.match(bootstrapSrc, /Add-WindowsCapability -Online -Name "OpenSSH\.Server~~~~0\.0\.1\.0"/);
+  assert.match(bootstrapSrc, /\$excludeNames = @\("\.env\.agent", "data", "logs", "bin"\)/);
+  assert.match(bootstrapSrc, /function Test-KioskBrowserRunning[\s\S]*?kiosk-browser-profile/);
+  assert.match(bootstrapSrc, /--new-window/);
+  assert.match(bootstrapSrc, /Test-KioskBrowserRunning -PrimaryProc \$browserProc/);
+
+  // 4. remote-ssh-tunnel.ps1 must also discover portable <RepoRoot>\bin\cloudflared.exe
+  assert.match(remoteSshSrc, /Join-Path \$RepoRoot "bin\\cloudflared\.exe"/);
+});

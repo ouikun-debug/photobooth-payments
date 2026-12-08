@@ -240,6 +240,7 @@ export async function findCloudflaredBinary({
   const candidates =
     platform === 'win32'
       ? [
+          path.win32.join(process.cwd(), 'bin', 'cloudflared.exe'),
           path.win32.join(env.ProgramFiles || 'C:\\Program Files', 'cloudflared', 'cloudflared.exe'),
           path.win32.join(
             env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',

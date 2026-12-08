@@ -16,16 +16,33 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.14`** | แยก Remote SSH Cloudflare Tunnel ออกเป็น 24/7 Standalone Watchdog (`PhotoBooth-RemoteSSH`) ไม่ดับเมื่อปิด Kiosk / Bridge ล่ม / OTA update พร้อม API `POST /api/booths/:id/remote-access` (ไม่กระทบการตรวจ Offline) และป้าย `SSH 24/7` บน Admin Dashboard |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.15` (รอ Deploy & Publish OTA)** | แก้จบ 4 ปัญหาการติดตั้ง Windows 1 บรรทัด (`irm .../install.ps1?code=... \| iex`): บันทึก `.env.agent` ทันทีหลัง provision (ไม่ขอโค้ดซ้ำ/ไม่แก้ไฟล์เอง), ติดตั้ง `cloudflared` (พร้อม fallback `<RepoRoot>\bin\cloudflared.exe` แบบไม่ต้องใช้ Admin/winget) + `OpenSSH.Server` (`sshd`) + Auto-Start อัตโนมัติ, และแก้ Kiosk Launcher `Test-KioskBrowserRunning` ไม่ให้ฆ่า Booth Bridge หลัง Chrome/Edge handoff multi-process |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **49 / 49 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (49 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **51 / 51 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (51 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.14` Published (`stable`)** | เผยแพร่ขึ้น Release Hub (`https://photobooth.betweensunandmoon.coffee/api/admin/releases`) พร้อม `scripts/remote-ssh-tunnel.ps1`, Scheduled Task `PhotoBooth-RemoteSSH`, และการปกป้อง SSH PID ใน `Invoke-StopAll` |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.14` Live / `v1.2.15` พร้อม Publish (`stable`)** | โค้ดพร้อมในเครื่องและผ่านการทดสอบ 100% รอการยืนยันจากผู้ใช้ก่อน Commit / Push / Deploy VPS / Publish OTA `v1.2.15` |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.15` แก้จบการติดตั้ง Windows 1 บรรทัด (`.env.agent` อัตโนมัติ + ลง `cloudflared`/`sshd` ครบ + แก้ Kiosk ขึ้น `ไม่สามารถติดต่อ Booth Bridge`)
+**หัวข้อ:** แก้ครบทั้ง 4 ปัญหาที่พบจริงหลังทดสอบติดตั้งเครื่องใหม่ผ่าน `irm "https://photobooth.betweensunandmoon.coffee/install.ps1?code=..." | iex`
+- **แก้ Kiosk เปิดแล้วขึ้น "เครื่องบูธไม่พร้อมรับชำระเงินชั่วคราว — ไม่สามารถติดต่อ Booth Bridge ในเครื่องได้" (`scripts/windows-bootstrap.ps1`)**:
+  - ต้นตอ: Chrome/Edge ในโหมด `--kiosk` มัก handoff หน้าต่างไป process อื่นในโปรไฟล์เดียวกันแล้วปิด launcher PID (`$browserProc.HasExited = $true`) ทันทีภายใน ~1 วินาทีหลังโหลด `index.html` ทำให้ `Invoke-StartKiosk` เข้าใจผิดว่าผู้ใช้ปิด Kiosk แล้วสั่ง `Stop-Process` ฆ่า Booth Bridge ทิ้งทันที ส่งผลให้ React โหลดเสร็จแต่ยิง `/api/readiness` ได้ `Failed to fetch`
+  - แก้ไข: เพิ่ม `Test-KioskBrowserRunning` ติดตามทุก process ของ `chrome.exe` / `msedge.exe` / `brave.exe` ที่มี `kiosk-browser-profile` ใน `CommandLine` (พร้อมช่วง grace period 6 วินาทีหลังเปิด + `--new-window`) และให้ `install-from-domain.ps1` เปิด `windows-bootstrap.ps1 -Action Start -AutoInstall` ในหน้าต่าง minimized แยกต่างหากเพื่อให้ปิดหน้าต่าง installer ได้โดยไม่ฆ่า Bridge
+- **ติดตั้ง `cloudflared` + `OpenSSH.Server` (`sshd`) + 24/7 `PhotoBooth-RemoteSSH` + Auto-Start อัตโนมัติครบจบ (`scripts/windows-bootstrap.ps1`, `scripts/remote-ssh-tunnel.ps1`, `src/bridge/cf-tunnel.mjs`)**:
+  - เพิ่ม `Ensure-CloudflaredInstalled`: ตรวจหา `cloudflared.exe` ก่อน หากไม่พบจะติดตั้งอัตโนมัติตามลำดับ `winget` → official GitHub `.msi` (เมื่อมีสิทธิ์ Admin) → ดาวน์โหลด `cloudflared-windows-amd64.exe` แบบพกพามาไว้ที่ `<RepoRoot>\bin\cloudflared.exe` (**ทำงานได้แม้ไม่มี `winget` และไม่มีสิทธิ์ Admin!**)
+  - อัปเดต `Find-CloudflaredExe` (`windows-bootstrap.ps1`, `remote-ssh-tunnel.ps1`) และ `findCloudflaredBinary` (`src/bridge/cf-tunnel.mjs`) ให้ค้นหา `bin\cloudflared.exe` เป็นอันดับแรก และปกป้องโฟลเดอร์ `bin/` ข้ามการอัปเดต OTA ทุกครั้ง
+  - ใน `Invoke-InstallRemoteSsh`: ติดตั้ง `OpenSSH.Server~~~~0.0.1.0` + เปิด Firewall พอร์ต 22 + ตั้ง `StartupType Automatic` + `Start-Service sshd` อัตโนมัติเมื่อมีสิทธิ์ Admin
+  - เพิ่มพารามิเตอร์ `-AutoInstall` (`$env:PB_AUTO_INSTALL = "1"`) ให้ติดตั้ง Node.js 22 LTS + Auto-Start โดยไม่ค้างถาม `[Y/n]`
+- **แก้ไม่ต้องใส่โค้ด 2 รอบ และไม่ต้องเปิดแก้ `.env.agent` เอง (`scripts/install-from-domain.ps1`)**:
+  - เพิ่ม `Upsert-EnvAgent` ที่อัปเดต `CENTRAL_API_URL`, `BOOTH_ID`, `BOOTH_TOKEN` ลง `.env.agent` **ทันทีหลัง `POST /api/public/booths/provision` สำเร็จ** (ก่อนดาวน์โหลด ZIP และแม้มีไฟล์ `.env.agent` เดิมอยู่แล้วก็ไม่ทิ้งค่าใหม่อีกต่อไป)
+  - ตรวจสิทธิ์ `.env.agent` เดิมกับ `/api/booths/<id>/releases/latest` ก่อนนำกลับมาใช้ (หาก token เก่าเสีย/ถูกเพิกถอนจะ provision ใหม่ให้ทันที)
+  - สั่งหยุด Kiosk/Bridge เดิมอย่างปลอดภัยก่อนแตกไฟล์ ZIP ทับ (ไม่กระทบ `PhotoBooth-RemoteSSH`) ป้องกันปัญหาไฟล์ล็อกจนต้องรันโค้ดซ้ำ
+- **Automated Tests**:
+  - เพิ่มเทสต์ใน `tests/pricing-and-bridge.test.mjs` และ `tests/cf-tunnel.test.mjs` ครอบคลุมลำดับ `Upsert-EnvAgent` ก่อนดาวน์โหลด, `Ensure-CloudflaredInstalled` + `bin\cloudflared.exe`, `Test-KioskBrowserRunning`, และ pure ASCII / BOM invariants (รวม **51 / 51 ผ่านทั้งหมด**)
 
 ### 2026-12-08 — ติดตั้งเครื่องใหม่ใน 1 บรรทัดแบบพิมพ์แค่ชื่อตู้ (Auto-Provision Booth & Zero Extra Prompts)
 **หัวข้อ:** เพิ่มระบบสร้างคำสั่งติดตั้งพร้อมโค้ดฝัง (`?code=PB-XXXX-XXXX`) จากหน้า Admin เพื่อให้การติดตั้งเครื่อง Windows ใหม่พิมพ์แค่ **ชื่อตู้** อย่างเดียว แล้วสร้าง `BOOTH_ID` + `BOOTH_TOKEN` + `.env.agent` + ตั้ง `PhotoBooth-RemoteSSH` 24/7 + เปิด Kiosk ให้อัตโนมัติทันที
