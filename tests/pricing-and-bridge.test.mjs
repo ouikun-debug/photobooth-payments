@@ -1554,6 +1554,7 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
     'Join-Path',
     'Split-Path',
     'Resolve-Path',
+    'Get-WinEvent',
   ]);
   const batScriptNames = new Set([
     'Start-PhotoBooth',

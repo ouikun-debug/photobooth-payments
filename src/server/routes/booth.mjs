@@ -339,7 +339,14 @@ export function createBoothRouter({
           serviceStatus:
             typeof rawCf.serviceStatus === 'string' ? rawCf.serviceStatus.trim().slice(0, 32) : null,
           error:
-            typeof rawCf.error === 'string' && rawCf.error.trim() ? rawCf.error.trim().slice(0, 360) : null,
+            typeof rawCf.error === 'string' && rawCf.error.trim()
+              ? rawCf.error.trim().slice(0, 360)
+              : rawCf.remoteStandalone &&
+                  rawCf.remoteSshdStatus !== 'Running' &&
+                  typeof prevCf?.error === 'string' &&
+                  prevCf.error.trim()
+                ? prevCf.error.trim().slice(0, 360)
+                : null,
           updatedAt: typeof rawCf.updatedAt === 'string' ? rawCf.updatedAt.slice(0, 40) : nowIso(),
         }
       : undefined;

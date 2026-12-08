@@ -395,6 +395,21 @@ function Get-SshdDiagnosticDetail {
     }
   } catch {}
 
+  try {
+    $evts = @(Get-WinEvent -LogName "OpenSSH/Operational" -MaxEvents 3 -ErrorAction SilentlyContinue)
+    $evMsgs = New-Object System.Collections.Generic.List[string]
+    foreach ($ev in $evts) {
+      if ($ev -and $ev.Message) {
+        $m = ($ev.Message -replace "\s+", " ").Trim()
+        if ($m.Length -gt 120) { $m = $m.Substring(0, 120) }
+        $evMsgs.Add("[$($ev.Id)] $m")
+      }
+    }
+    if ($evMsgs.Count -gt 0) {
+      $parts.Add("Events: " + ($evMsgs -join "; "))
+    }
+  } catch {}
+
   $joined = ($parts -join " | ")
   if ($joined.Length -gt 340) { $joined = $joined.Substring(0, 340) }
   return $joined
@@ -448,22 +463,29 @@ function Repair-SshdAsSystem {
     Ensure-Dir $sshLogsDir
 
     $sshdCfg = Join-Path $sshProgData "sshd_config"
+    $sshdBak = Join-Path $sshProgData "sshd_config.bak"
     $defaultCfg = if ($sshdDir) { Join-Path $sshdDir "sshd_config_default" } else { $null }
-    if (-not (Test-Path $sshdCfg)) {
-      if ($defaultCfg -and (Test-Path $defaultCfg)) {
-        Copy-Item -Path $defaultCfg -Destination $sshdCfg -Force -ErrorAction SilentlyContinue
-      } else {
-        $minimalCfg = "Port 22`r`nPubkeyAuthentication yes`r`nPasswordAuthentication yes`r`nAuthorizedKeysFile .ssh/authorized_keys`r`nSubsystem sftp sftp-server.exe`r`n`r`nMatch Group administrators`r`n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n"
-        [System.IO.File]::WriteAllText($sshdCfg, $minimalCfg, $Utf8NoBom)
-      }
+    # When running deep self-heal, back up existing sshd_config and reset from sshd_config_default so incompatible Win32/Inbox directives are cleared
+    if (Test-Path $sshdCfg) {
+      Copy-Item -Path $sshdCfg -Destination $sshdBak -Force -ErrorAction SilentlyContinue
+    }
+    if ($defaultCfg -and (Test-Path $defaultCfg)) {
+      Copy-Item -Path $defaultCfg -Destination $sshdCfg -Force -ErrorAction SilentlyContinue
+    } elseif (-not (Test-Path $sshdCfg)) {
+      $minimalCfg = "Port 22`r`nPubkeyAuthentication yes`r`nPasswordAuthentication yes`r`nAuthorizedKeysFile .ssh/authorized_keys`r`nSubsystem sftp sftp-server.exe`r`n`r`nMatch Group administrators`r`n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n"
+      [System.IO.File]::WriteAllText($sshdCfg, $minimalCfg, $Utf8NoBom)
     }
 
-    # Generate missing or 0-byte host keys
+    # Generate missing or 0-byte host keys (ssh-keygen -A first, then per-type fallback)
     $keygenExe = if ($sshdDir -and (Test-Path (Join-Path $sshdDir "ssh-keygen.exe"))) {
       Join-Path $sshdDir "ssh-keygen.exe"
     } else {
       $cmd = Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue
       if ($cmd) { $cmd.Source } else { $null }
+    }
+    $validHostKeys = @(Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 64 })
+    if ($keygenExe -and $validHostKeys.Count -eq 0) {
+      & $keygenExe -A 2>$null | Out-Null
     }
     if ($keygenExe) {
       foreach ($kType in @("rsa", "ecdsa", "ed25519")) {

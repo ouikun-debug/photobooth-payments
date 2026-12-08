@@ -16,16 +16,32 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.23` Live / `v1.2.24` Ready Locally** | `v1.2.24` แก้ Admin UI `RemoteRemediationBar` ค้าง `รอตู้รับคำสั่ง` (`selectLatestRemoteCommand` + auto-poll 4s) + ยกระดับ `PhotoBooth-RemoteSSH` (`SYSTEM` auto-heal `sshd`, `InnerException`/`sshd -t` diagnostics, `repair-ssh.trigger` handoff, safe OTA refresh เมื่อพอร์ต 22 ปิด) + เปลี่ยนข้อความ Console ใน `windows-bootstrap.ps1` เป็นภาษาอังกฤษกันตัวอักษร `???` บน Windows PS 5.1 (**รอยืนยัน commit / push / deploy VPS / publish OTA**) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.24` Live (`151eeca`) / `v1.2.25` Ready Locally** | `v1.2.25` เพิ่ม **Deep OpenSSH Config & Host-Key ACL Recovery** (`Invoke-SshdDeepRecovery` + `Get-SshdFailureDiagnostics`) ใน `scripts/windows-bootstrap.ps1` และ `remote-ssh-tunnel.ps1` (จับ `sshd -t` + `OpenSSH/Operational` Event Log 3 รายการล่าสุด, สำรอง `sshd_config.bak` และรีเซ็ตจาก `sshd_config_default`, สร้าง host keys ด้วย `ssh-keygen.exe -A`, ล็อก ACL `ssh_host_*_key` + `administrators_authorized_keys`, ตั้ง `sc.exe config sshd ... obj= LocalSystem`, รอ 5s ยืนยันพอร์ต 22) + แก้ heartbeat ไม่ลบ `sshd` error ของ standalone tunnel (**รอยืนยัน commit / push / deploy VPS / publish OTA**) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 8`** | WAL mode, Foreign Keys ON, Migration v8 (ตาราง `booth_remote_commands`) |
-| **Automated Test Suite** | 🟢 **61 / 61 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (61 suites รวม PS 5.1 Static Syntax & Nested-Quote Auditor + SYSTEM SSH self-heal & 360-char diagnostic error tests), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **62 / 62 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (62 suites รวม Deep OpenSSH Recovery & UTF-8 BOM invariants + PS 5.1 Static Syntax Auditor), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.23` Published / `v1.2.24` Ready** | `v1.2.24` พร้อมเผยแพร่ขึ้น Central OTA Hub หลังผู้ใช้ยืนยัน |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.24` Published / `v1.2.25` Ready** | `v1.2.25` พร้อมเผยแพร่ขึ้น Central OTA Hub หลังผู้ใช้ยืนยัน |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.25` Deep OpenSSH Config/ACL Auto-Recovery (`sshd_config_default` + `ssh-keygen -A` + `OpenSSH/Operational` Event Log Diagnostics)
+**หัวข้อ:** ปิดปัญหาที่พบจริงบนตู้ `columboo` (`v1.2.24`) หลังจากสลับ `sshd` กลับไปชี้ `C:\Windows\System32\OpenSSH\sshd.exe` แต่ `Start-Service sshd` ยังล้มเหลว (`Status=Stopped, Port22=False`) จาก `sshd_config` / `ssh_host_*_key` ACLs ที่ค้างมาจาก Win32-OpenSSH MSI โดยไม่แสดงสาเหตุจริงจาก `sshd -t` / Event Log
+- **`scripts/windows-bootstrap.ps1` (คง UTF-8 BOM `EF BB BF`)**:
+  - เพิ่ม **`Get-SshdFailureDiagnostics`**: จับและ log ผลลัพธ์ `& $sshdExe -t 2>&1` + `InnerException` + เหตุการณ์ 3 รายการล่าสุดจาก `Get-WinEvent -LogName "OpenSSH/Operational" -MaxEvents 3` (พร้อม fallback `Service Control Manager`) ส่งกลับทั้งใน Doctor Scorecard (`sshd_port22`) และคำสั่ง `repair_ssh` (`summary` + `details.diagnosticError`)
+  - เพิ่ม **`Invoke-SshdDeepRecovery`** (เรียกอัตโนมัติใน `Repair-OpenSshServerAndStart` / `Ensure-WindowsOpenSsh` ทุกครั้งที่ `sshd -t` หรือ `Start-Service sshd` ล้มเหลว):
+    1. สร้าง `C:\ProgramData\ssh` และ `C:\ProgramData\ssh\logs`, ลบ `sshd.pid` ค้าง
+    2. สำรอง `C:\ProgramData\ssh\sshd_config` → `sshd_config.bak` แล้วรีเซ็ตจาก `sshd_config_default` ของ `sshd.exe` ตัวที่ใช้งาน
+    3. สร้าง host keys ใหม่ด้วย `ssh-keygen.exe -A` หากไม่พบ `ssh_host_*_key` ที่สมบูรณ์
+    4. ล็อกสิทธิ์ ACL ด้วย `icacls /inheritance:r` ให้เฉพาะ `SYSTEM:F` (`*S-1-5-18:F`) และ `Administrators:F` (`*S-1-5-32-544:F`) บน `ssh_host_*_key`, `administrators_authorized_keys` (ไม่ลบคีย์เดิม), และ `sshd_config`
+    5. ตั้ง `sc.exe config sshd binPath= "`"$sshdExe`"" start= auto obj= LocalSystem`, ตรวจ `& $sshdExe -t` ซ้ำ, รัน `Start-Service sshd` และรอสูงสุด 5 วินาทีเพื่อยืนยัน `Running` + TCP `127.0.0.1:22 LISTENING`
+- **`scripts/remote-ssh-tunnel.ps1` & `src/server/routes/booth.mjs`**:
+  - อัปเดต `Repair-SshdAsSystem` และ `Get-SshdDiagnosticDetail` ให้รีเซ็ต `sshd_config_default` + `ssh-keygen -A` + จับ `OpenSSH/Operational` 3 รายการล่าสุดเช่นเดียวกัน
+  - แก้ `POST /api/booths/:boothId/heartbeat` ให้คง `prevCf.error` ของ standalone `sshd` ไว้ตราบใดที่ `remoteSshdStatus !== 'Running'` (ไม่ถูก heartbeat ล้างเป็น `null`) และล้างเป็น `null` อัตโนมัติทันทีที่ `remoteSshdStatus === 'Running'`
+- **Automated Tests (`tests/remote-remediation.test.mjs`)**:
+  - เพิ่มชุดทดสอบตรวจสอบ UTF-8 BOM, `sshd_config_default` reset, `ssh-keygen.exe -A`, `icacls` ACLs (`SYSTEM:F` / `Administrators:F`), `OpenSSH/Operational` Event Log capture, `diagnosticError` propagation และ heartbeat error preservation (รวม **62 / 62 ผ่านทั้งหมด**)
 
 ### 2026-12-08 — `v1.2.24` แก้ Admin UI ค้าง `รอตู้รับคำสั่ง` + ยกระดับ `PhotoBooth-RemoteSSH` ซ่อม `sshd` อัตโนมัติด้วยสิทธิ์ `SYSTEM` & รายงาน `InnerException` จริง
 **หัวข้อ:** แก้ 2 ปัญหาที่พบจริงบนตู้ `COLUMBOO` (`columboo` / `LHOB PHON`):

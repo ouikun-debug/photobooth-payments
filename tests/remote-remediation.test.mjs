@@ -574,9 +574,107 @@ test('POST /api/booths/:boothId/remote-access preserves rich 360-char sshd diagn
 
     const row = db.prepare(`SELECT last_seen_at FROM booths WHERE id = 'diag-booth'`).get();
     assert.equal(row.last_seen_at, null);
+
+    // Bridge heartbeat with remoteStandalone + remoteSshdStatus='Error' and error=null MUST preserve standalone sshd error
+    const hbErr = await fetch(`${baseUrl}/api/booths/diag-booth/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cameraReady: true,
+        printerReady: true,
+        cloudflareTunnel: {
+          installed: true,
+          running: true,
+          mode: 'quick',
+          publicUrl: 'https://web-diag.trycloudflare.com',
+          remoteUrl: 'https://diag-test-tunnel.trycloudflare.com',
+          remoteProtocol: 'ssh',
+          remoteStandalone: true,
+          remoteMode: 'quick',
+          remoteRunning: true,
+          remoteSshdStatus: 'Error',
+          error: null,
+        },
+      }),
+    });
+    assert.equal(hbErr.status, 200);
+    const bAfterErr = JSON.parse(
+      db.prepare(`SELECT status_json FROM booths WHERE id = 'diag-booth'`).get().status_json,
+    );
+    assert.match(bAfterErr.cloudflareTunnel.error, /Access is denied/);
+
+    // Once sshd recovers (remoteSshdStatus='Running'), heartbeat clears error cleanly to null
+    const hbOk = await fetch(`${baseUrl}/api/booths/diag-booth/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cameraReady: true,
+        printerReady: true,
+        cloudflareTunnel: {
+          installed: true,
+          running: true,
+          mode: 'quick',
+          publicUrl: 'https://web-diag.trycloudflare.com',
+          remoteUrl: 'https://diag-test-tunnel.trycloudflare.com',
+          remoteProtocol: 'ssh',
+          remoteStandalone: true,
+          remoteMode: 'quick',
+          remoteRunning: true,
+          remoteSshdStatus: 'Running',
+          error: null,
+        },
+      }),
+    });
+    assert.equal(hbOk.status, 200);
+    const bAfterOk = JSON.parse(
+      db.prepare(`SELECT status_json FROM booths WHERE id = 'diag-booth'`).get().status_json,
+    );
+    assert.equal(bAfterOk.cloudflareTunnel.error, null);
   } finally {
     server.close();
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('windows-bootstrap.ps1 deep OpenSSH recovery (sshd_config_default reset, ssh-keygen -A, icacls ACLs, Event Log diagnostics, UTF-8 BOM)', () => {
+  const bootstrapPath = path.join(process.cwd(), 'scripts', 'windows-bootstrap.ps1');
+  const rawBytes = fs.readFileSync(bootstrapPath);
+  // 1. Preserve UTF-8 BOM (EF BB BF)
+  assert.equal(rawBytes[0], 0xef, 'windows-bootstrap.ps1 MUST start with UTF-8 BOM byte 0xEF');
+  assert.equal(rawBytes[1], 0xbb, 'windows-bootstrap.ps1 MUST start with UTF-8 BOM byte 0xBB');
+  assert.equal(rawBytes[2], 0xbf, 'windows-bootstrap.ps1 MUST start with UTF-8 BOM byte 0xBF');
+
+  const src = rawBytes.toString('utf8');
+
+  // 2. Get-SshdFailureDiagnostics captures sshd -t and OpenSSH/Operational Event Log (latest 3 events)
+  assert.match(
+    src,
+    /function Get-SshdFailureDiagnostics[\s\S]*?-t 2>&1[\s\S]*?Get-WinEvent -LogName "OpenSSH\/Operational" -MaxEvents 3/,
+  );
+
+  // 3. Invoke-SshdDeepRecovery resets sshd_config from sshd_config_default after backing up to sshd_config.bak,
+  //    runs ssh-keygen.exe -A, fixes strict icacls ACLs on ssh_host_*_key and administrators_authorized_keys,
+  //    configures sc.exe config sshd ... obj= LocalSystem, re-validates sshd -t, and polls 5s for Running + Port 22
+  assert.match(
+    src,
+    /function Invoke-SshdDeepRecovery[\s\S]*?sshd_config\.bak[\s\S]*?sshd_config_default[\s\S]*?ssh-keygen\.exe[\s\S]*?-A/,
+  );
+  assert.match(
+    src,
+    /function Invoke-SshdDeepRecovery[\s\S]*?ssh_host_\*_key[\s\S]*?icacls\.exe[\s\S]*?\/inheritance:r[\s\S]*?"SYSTEM:F"[\s\S]*?"Administrators:F"/,
+  );
+  assert.match(
+    src,
+    /function Invoke-SshdDeepRecovery[\s\S]*?administrators_authorized_keys[\s\S]*?icacls\.exe[\s\S]*?\/inheritance:r[\s\S]*?"SYSTEM:F"[\s\S]*?"Administrators:F"/,
+  );
+  assert.match(
+    src,
+    /function Invoke-SshdDeepRecovery[\s\S]*?sc\.exe config sshd binPath=[\s\S]*?start= auto obj= LocalSystem[\s\S]*?AddSeconds\(5\)[\s\S]*?Test-LocalSshPort22/,
+  );
+
+  // 4. Wired into Repair-OpenSshServerAndStart, Invoke-Doctor, and Invoke-RepairSsh
+  assert.match(src, /function Repair-OpenSshServerAndStart[\s\S]*?Invoke-SshdDeepRecovery/);
+  assert.match(src, /function Invoke-Doctor[\s\S]*?Get-SshdFailureDiagnostics[\s\S]*?"sshd_port22"/);
+  assert.match(src, /function Invoke-RepairSsh[\s\S]*?diagnosticError\s*=\s*\$diagDetail/);
 });
