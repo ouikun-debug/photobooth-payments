@@ -793,3 +793,103 @@ test('OpenSSH observability: getPublicStatus prefers standalone.error; heartbeat
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('remote-access delivers pending repair_ssh/restart_kiosk only when Bridge last_seen is stale', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-watchdog-cmd-'));
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(path.join(tmpDir, 'media'));
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://photobooth.example.com',
+      webhookSecret: 'whsec_watchdog',
+      adminToken: ADMIN_TOKEN,
+      enableRateLimit: false,
+      secureCookie: false,
+    },
+  });
+  const { server, baseUrl } = await startServer(app);
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' };
+  try {
+    const created = await (
+      await fetch(`${baseUrl}/api/admin/booths`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ id: 'wd-booth', name: 'Watchdog Booth' }),
+      })
+    ).json();
+    const boothToken = created.deviceToken;
+    const boothHeaders = { Authorization: `Bearer ${boothToken}`, 'Content-Type': 'application/json' };
+
+    // Fresh Bridge heartbeat → remote-access must NOT hand off commands to watchdog
+    await fetch(`${baseUrl}/api/booths/wd-booth/heartbeat`, {
+      method: 'POST',
+      headers: boothHeaders,
+      body: JSON.stringify({ cameraReady: true, printerReady: true }),
+    });
+    await fetch(`${baseUrl}/api/admin/booths/wd-booth/remote-command`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ command: 'restart_kiosk', confirmed: true }),
+    });
+    const fresh = await (
+      await fetch(`${baseUrl}/api/booths/wd-booth/remote-access`, {
+        method: 'POST',
+        headers: boothHeaders,
+        body: JSON.stringify({ running: true, mode: 'quick', sshdStatus: 'Error' }),
+      })
+    ).json();
+    assert.equal(fresh.bridgeStale, false);
+    assert.equal(fresh.pendingRemoteCommand, null);
+
+    // Age last_seen beyond 90s → watchdog may consume restart_kiosk / repair_ssh
+    db.prepare(`UPDATE booths SET last_seen_at = ? WHERE id = ?`).run(
+      new Date(Date.now() - 120_000).toISOString(),
+      'wd-booth',
+    );
+    const stale = await (
+      await fetch(`${baseUrl}/api/booths/wd-booth/remote-access`, {
+        method: 'POST',
+        headers: boothHeaders,
+        body: JSON.stringify({ running: true, mode: 'quick', sshdStatus: 'Error', error: '7009' }),
+      })
+    ).json();
+    assert.equal(stale.bridgeStale, true);
+    assert.ok(stale.pendingRemoteCommand);
+    assert.equal(stale.pendingRemoteCommand.command, 'restart_kiosk');
+    assert.equal(stale.pendingRemoteCommand.via, 'remote_ssh_watchdog');
+
+    // Result endpoint must not bump last_seen (NoTouch)
+    const beforeSeen = db
+      .prepare(`SELECT last_seen_at FROM booths WHERE id = ?`)
+      .get('wd-booth').last_seen_at;
+    const resultRes = await fetch(
+      `${baseUrl}/api/booths/wd-booth/remote-commands/${stale.pendingRemoteCommand.id}/result`,
+      {
+        method: 'POST',
+        headers: boothHeaders,
+        body: JSON.stringify({
+          status: 'succeeded',
+          ok: true,
+          summary: 'Started from watchdog',
+          details: { via: 'remote_ssh_watchdog' },
+        }),
+      },
+    );
+    assert.equal(resultRes.status, 200);
+    const afterSeen = db.prepare(`SELECT last_seen_at FROM booths WHERE id = ?`).get('wd-booth').last_seen_at;
+    assert.equal(afterSeen, beforeSeen);
+
+    const tunnelSrc = fs.readFileSync(path.join(process.cwd(), 'scripts', 'remote-ssh-tunnel.ps1'), 'utf8');
+    assert.match(tunnelSrc, /Invoke-WatchdogPendingRemoteCommand/);
+    assert.match(tunnelSrc, /pendingRemoteCommand/);
+  } finally {
+    server.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

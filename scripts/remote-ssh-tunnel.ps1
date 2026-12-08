@@ -532,6 +532,91 @@ function Write-RemoteSshState {
   }
 }
 
+function Send-RemoteCommandResult {
+  param(
+    [hashtable]$EnvMap,
+    [string]$CommandId,
+    [string]$Status,
+    [bool]$Ok = $false,
+    [string]$Summary = "",
+    [hashtable]$Details = $null
+  )
+  $centralUrl = if ($EnvMap["CENTRAL_API_URL"]) { $EnvMap["CENTRAL_API_URL"].Trim().TrimEnd("/") } else { "" }
+  $boothId    = if ($EnvMap["BOOTH_ID"]) { $EnvMap["BOOTH_ID"].Trim() } else { "" }
+  $boothToken = if ($EnvMap["BOOTH_TOKEN"]) { $EnvMap["BOOTH_TOKEN"].Trim() } else { "" }
+  if (-not $centralUrl -or -not $boothId -or -not $boothToken -or -not $CommandId) { return }
+  $endpoint = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/remote-commands/$([uri]::EscapeDataString($CommandId))/result"
+  $payload = [ordered]@{
+    status  = $Status
+    ok      = [bool]$Ok
+    summary = $Summary
+    details = $(if ($Details) { $Details } else { @{} })
+  } | ConvertTo-Json -Depth 6 -Compress
+  try {
+    $headers = @{ Authorization = "Bearer $boothToken" }
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+    Invoke-RestMethod -Method Post -Uri $endpoint -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 15 | Out-Null
+  } catch {
+    Write-WatchdogLog "WARN" "Remote command result report failed: $($_.Exception.Message)"
+  }
+}
+
+function Invoke-WatchdogPendingRemoteCommand {
+  param(
+    [hashtable]$EnvMap,
+    [object]$Pending
+  )
+  if (-not $Pending -or -not $Pending.id -or -not $Pending.command) { return }
+  $cmd = [string]$Pending.command
+  $cmdId = [string]$Pending.id
+  if ($cmd -ne "repair_ssh" -and $cmd -ne "restart_kiosk") { return }
+
+  Write-WatchdogLog "INFO" "Bridge-stale pending command from Central: $cmd ($cmdId)"
+  Send-RemoteCommandResult -EnvMap $EnvMap -CommandId $cmdId -Status "running" -Summary "PhotoBooth-RemoteSSH executing ($cmd)"
+
+  try {
+    if ($cmd -eq "repair_ssh") {
+      $heal = Invoke-OpenSshHeal -AutoApprove:$true -AllowManagedFallback:$true -RepoRootHint $RepoRoot -Source "watchdog-remote-command"
+      $ok = [bool]($heal -and $heal.ok -and $heal.port22)
+      $sum = if ($ok -and $heal.sshdMode -eq "managed_fallback") {
+        "OpenSSH WARN managed_fallback via RemoteSSH watchdog"
+      } elseif ($ok) {
+        "OpenSSH repaired via RemoteSSH watchdog (service)"
+      } else {
+        "OpenSSH repair failed via RemoteSSH watchdog"
+      }
+      $details = @{
+        via = "remote_ssh_watchdog"
+        sshdMode = if ($heal) { [string]$heal.sshdMode } else { "failed" }
+        port22 = [bool]($heal -and $heal.port22)
+        diagnosticError = if ($heal) { [string]$heal.diagnosticError } else { $null }
+        scmEventIds = if ($heal -and $heal.scmEventIds) { @($heal.scmEventIds) } else { @() }
+      }
+      Send-RemoteCommandResult -EnvMap $EnvMap -CommandId $cmdId -Status $(if ($ok) { "succeeded" } else { "failed" }) -Ok:$ok -Summary $sum -Details $details
+      return
+    }
+
+    if ($cmd -eq "restart_kiosk") {
+      $startBat = Join-Path $RepoRoot "Start-PhotoBooth.bat"
+      $bootstrap = Join-Path $RepoRoot "scripts\windows-bootstrap.ps1"
+      if (Test-Path $startBat) {
+        Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$startBat`"" -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
+      } elseif (Test-Path $bootstrap) {
+        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$bootstrap`"", "-Action", "Start" -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
+      } else {
+        throw "Start-PhotoBooth.bat / windows-bootstrap.ps1 missing"
+      }
+      Send-RemoteCommandResult -EnvMap $EnvMap -CommandId $cmdId -Status "succeeded" -Ok:$true `
+        -Summary "Started Booth Bridge/Kiosk from PhotoBooth-RemoteSSH (Bridge was stale)" `
+        -Details @{ via = "remote_ssh_watchdog"; preservedRemoteSsh = $true }
+    }
+  } catch {
+    $err = $_.Exception.Message
+    if ($err.Length -gt 400) { $err = $err.Substring(0, 400) }
+    Send-RemoteCommandResult -EnvMap $EnvMap -CommandId $cmdId -Status "failed" -Ok:$false -Summary "Watchdog command failed: $err" -Details @{ via = "remote_ssh_watchdog" }
+  }
+}
+
 function Send-RemoteAccessReport {
   param(
     [hashtable]$EnvMap,
@@ -552,7 +637,9 @@ function Send-RemoteAccessReport {
   }
 
   $endpoint = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/remote-access"
-  $body = [ordered]@{
+  $healSnap = $null
+  try { $healSnap = Read-LastSshdHealReport -RepoRootHint $RepoRoot } catch {}
+  $bodyObj = [ordered]@{
     installed      = $true
     running        = $Running
     mode           = $Mode
@@ -564,7 +651,17 @@ function Send-RemoteAccessReport {
     sshUser        = $SshUser
     error          = $ErrorMessage
     updatedAt      = (Get-Date).ToUniversalTime().ToString("o")
-  } | ConvertTo-Json -Compress
+  }
+  if ($healSnap) {
+    $bodyObj["lastSshdHeal"] = @{
+      ok = [bool]$healSnap.ok
+      sshdMode = [string]$healSnap.sshdMode
+      diagnosticError = [string]$healSnap.diagnosticError
+      scmEventIds = @(if ($healSnap.scmEventIds) { $healSnap.scmEventIds } else { @() })
+      updatedAt = if ($healSnap.updatedAt) { [string]$healSnap.updatedAt } else { $bodyObj.updatedAt }
+    }
+  }
+  $body = $bodyObj | ConvertTo-Json -Depth 6 -Compress
 
   try {
     # IMPORTANT: In Windows PowerShell 5.1, Content-Type MUST be passed via -ContentType (NOT inside -Headers!)
@@ -577,6 +674,9 @@ function Send-RemoteAccessReport {
       Sync-SupportSshPublicKeys -EnvMap $EnvMap -CentralKeys @($resp.supportSshPublicKeys) -ActiveSshUser $SshUser
     } elseif ($EnvMap["SUPPORT_SSH_PUBLIC_KEYS"]) {
       Sync-SupportSshPublicKeys -EnvMap $EnvMap -ActiveSshUser $SshUser
+    }
+    if ($resp -and $resp.pendingRemoteCommand) {
+      Invoke-WatchdogPendingRemoteCommand -EnvMap $EnvMap -Pending $resp.pendingRemoteCommand
     }
   } catch {
     Write-WatchdogLog "WARN" "Central remote-access report failed: $($_.Exception.Message)"

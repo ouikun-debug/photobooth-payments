@@ -16,16 +16,23 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.29` Live (`cc84837`)** | Deploy แล้วบน VPS — Architecture Debt Phase B–E (`mergeBoothStatus`, durable upload queue, Windows hygiene, owner-scope/audit/kiosk split) + migration v9 |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.30` (หลัง deploy รอบนี้)** | Bridge-down recovery: RemoteSSH watchdog รับ `repair_ssh`/`restart_kiosk` เมื่อ Bridge stale + Architecture Debt `v1.2.29` |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) |
-| **Automated Test Suite** | 🟢 **72 / 72 ผ่านทั้งหมด** | รวม `tests/booth-status-and-queue.test.mjs` (merge race, 401 hold, DLQ, owner-scope, audit, vendor OpenSSH zip); Kiosk lazy chunks: main `330 kB` + `TicketQrScanner` `132 kB` + `LocalSetupModal` `36 kB` |
+| **Automated Test Suite** | 🟢 **73 / 73 ผ่านทั้งหมด** | รวม bridge-stale watchdog handoff; Kiosk lazy chunks: main `330 kB` + `TicketQrScanner` `132 kB` + `LocalSetupModal` `36 kB` |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.29` Published (`badb0f65-…`) / `columboo` offline** | Emergency OTA + `restart_kiosk` queued แล้ว แต่ตู้ยัง `1.2.24` / `last_seen` ค้าง — ต้อง power-cycle หรือ `Update-PhotoBooth.bat` ที่หน้างาน แล้ว `repair_ssh` เก็บ evidence |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.30` next / `columboo` Bridge down** | RemoteSSH ยังรายงาน (`remoteUpdatedAt` สด) แต่ Bridge `last_seen` ค้าง — หลัง OTA `1.2.30` watchdog จะสตาร์ต Bridge ให้เองเมื่อได้รับ `restart_kiosk`; ตอนนี้ต้อง power-cycle หนึ่งครั้งเพื่อขึ้นสคริปต์ใหม่ |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.30` Bridge-down recovery: RemoteSSH watchdog consumes `repair_ssh` / `restart_kiosk`
+**หัวข้อ:** แก้เคส `columboo` ที่ Bridge ตายแต่ `PhotoBooth-RemoteSSH` ยังรายงาน `/remote-access` ได้ — Admin สั่งซ่อม/`restart_kiosk` แล้วค้าง `queued` เพราะไม่มีตัวรับ
+- **Central**: `POST /remote-access` ส่ง `pendingRemoteCommand` เมื่อ `last_seen` stale ≥ 90s (เฉพาะ `repair_ssh` / `restart_kiosk`); ย้าย result endpoint ไป `requireBoothNoTouch` เพื่อไม่ปลอม `last_seen`
+- **`remote-ssh-tunnel.ps1`**: `Invoke-WatchdogPendingRemoteCommand` — heal ด้วย `AllowManagedFallback` หรือสตาร์ต `Start-PhotoBooth.bat` แล้วรายงานผล
+- **Tests**: bridge-stale handoff + NoTouch last_seen
+- **หมายเหตุ field**: ตู้ที่ยังรันสคริปต์เก่าต้องได้ OTA/`Update-PhotoBooth.bat` ก่อน watchdog ตัวใหม่จะทำงาน; ถ้า Bridge ยังไม่ขึ้น ต้อง power-cycle ที่หน้างานหนึ่งครั้ง
 
 ### 2026-12-08 — `v1.2.27`–`v1.2.29` Architecture Debt (Status SSOT + Media Queue + Windows Hygiene + Platform)
 **หัวข้อ:** ปิดหนี้ชั้น SSOT / merge / durability หลัง OpenSSH `v1.2.26` ตาม Senior Roadmap (Phase B–E)
