@@ -16,17 +16,23 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.33` shipping** | Lobfon Figma-parity Kiosk journey + Admin brand skin 1a (หลัง deploy จะอัปเดต commit/health) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.33` Live (`29ddf05`)** | Lobfon Figma-parity Kiosk journey + Admin brand skin 1a |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.31`/`1.2.32` |
 | **Automated Test Suite** | 🟢 **82 / 82 ผ่าน (+ UI smoke)** | รวม lobfon journey + Figma-parity wiring; Kiosk main **`~66 kB`** + lazy screens; `npm run test:ui-smoke` Desktop+iPhone (lobfon preset) OK |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.32` Published (`5c7d9567-…`) / `columboo` ยังรอ recovery** | Central live แล้ว; ตู้ที่ Bridge down ยังต้อง power-cycle/`Update-PhotoBooth.bat` ก่อนรับ OTA — หลังขึ้นแล้ว Admin จะอ่าน split tunnel/sshd/heal ได้ตรง |
-| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟡 **Figma-parity flow + Admin skin 1a พร้อม local — รอ confirm commit/deploy** | Kiosk journey 01–10 เมื่อเลือก preset; Admin skin สี/ฟอนต์/ปุ่ม; ยังไม่ขึ้น production |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.33` Published (`9f0a26e1-…`) / `columboo` ยังรอ recovery** | Central live แล้ว; ตู้ที่ Bridge down ยังต้อง power-cycle/`Update-PhotoBooth.bat` ก่อนรับ OTA |
+| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **Live on Central + OTA `v1.2.33`** | เลือก preset ใน Admin Booths; kiosk รับ UI หลัง OTA/รีสตาร์ต Bridge |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.33` Live on production + OTA published (`29ddf05` / `9f0a26e1-…`)
+**หัวข้อ:** Deploy Central `v1.2.33` และเผยแพร่ Windows Booth OTA stable — Lobfon Figma-parity Kiosk + Admin brand skin 1a
+- **Health**: `version=1.2.33`, `commit=29ddf05`
+- **OTA**: `id=9f0a26e1-5db5-4ac4-b910-879c8495c1a9`, channel `stable`, sha256 `fd23bc84…`
+- **หมายเหตุ field**: `columboo` ยัง Bridge-down — ต้อง power-cycle/`Update-PhotoBooth.bat` ก่อนรับ OTA
 
 ### 2026-12-08 — `v1.2.33` Lobfon Figma-parity Kiosk flow (`1:5`) + Admin brand skin (`1:6` / 1a)
 **หัวข้อ:** ทำให้ Kiosk `themePreset: lobfon` ตาม journey Figma LOB FON 01–10 และใส่ skin แบรนด์บน Admin (สี/ฟอนต์/topbar/ปุ่ม) โดยไม่ redesign โครงสร้างแท็บ
