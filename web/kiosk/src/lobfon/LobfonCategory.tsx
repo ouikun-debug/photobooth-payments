@@ -1,55 +1,60 @@
-import { formatBaht } from '../../../shared/format';
 import type { FrameCategory } from '../../../shared/types';
+
+const FALLBACK_BLURBS = [
+  'ฟ้าใสหลังฝนตก',
+  'เก็บโมเมนต์แบบวันวาน คลาสสิก',
+  'สดใสทุกช็อต สนุกเต็มเฟรม',
+  'น้อยแต่น่ารัก เรียบง่าย',
+];
 
 export interface LobfonCategoryProps {
   categories: FrameCategory[];
   selectedCategoryId: string;
-  soundEnabled: boolean;
-  playTap: (enabled: boolean) => void;
   onSelect: (categoryId: string) => void;
+  onBack: () => void;
   onContinue: () => void;
 }
 
 export function LobfonCategory({
   categories,
   selectedCategoryId,
-  soundEnabled,
-  playTap,
   onSelect,
+  onBack,
   onContinue,
 }: LobfonCategoryProps) {
   const selected = categories.find((c) => c.id === selectedCategoryId) || categories[0];
 
   return (
-    <div className="lf-category">
-      <div className="lf-category-grid">
-        {categories.map((cat) => (
-          <button
-            key={cat.id}
-            type="button"
-            className={`lf-category-card ${cat.id === selected?.id ? 'selected' : ''}`}
-            onClick={() => {
-              playTap(soundEnabled);
-              onSelect(cat.id);
-            }}
-          >
-            <div className="lf-category-swatch" aria-hidden="true" />
-            <strong>{cat.name}</strong>
-            <span>{formatBaht(cat.priceSatang)}</span>
-          </button>
-        ))}
+    <div className="lf-category-v2">
+      <span className="lf-section-chip">01 / เลือกกรอบ</span>
+      <h1 className="lf-screen-title">วันนี้อยากได้ฟีลไหน?</h1>
+      <p className="lf-screen-sub">แตะเลือกหมวด แล้วดูดีไซน์ที่ชอบ</p>
+
+      <div className="lf-category-grid-v2">
+        {categories.map((cat, idx) => {
+          const active = cat.id === selected?.id;
+          return (
+            <button
+              key={cat.id}
+              type="button"
+              className={`lf-cat-card ${active ? 'selected' : ''}`}
+              onClick={() => onSelect(cat.id)}
+            >
+              <div className="lf-cat-num">{String(idx + 1).padStart(2, '0')}</div>
+              <strong>{cat.name}</strong>
+              <span className="lf-cat-blurb">{FALLBACK_BLURBS[idx % FALLBACK_BLURBS.length]}</span>
+              {active && <span className="lf-cat-check">✓ หมวดที่เลือก</span>}
+            </button>
+          );
+        })}
       </div>
-      <div className="lf-category-cta">
-        <button
-          type="button"
-          className="btn lg"
-          disabled={!selected}
-          onClick={() => {
-            playTap(soundEnabled);
-            if (selected) onContinue();
-          }}
-        >
-          เลือกหมวดนี้ →
+
+      <div className="lf-actions-row">
+        <button type="button" className="lf-btn-secondary" onClick={onBack}>
+          ย้อนกลับ
+        </button>
+        <button type="button" className="lf-btn-primary" disabled={!selected} onClick={onContinue}>
+          ดูกรอบหมวด{selected ? selected.name : ''} →
         </button>
       </div>
     </div>

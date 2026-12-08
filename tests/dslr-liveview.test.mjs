@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
-import { createDslrAdapter } from '../src/bridge/camera-dslr.mjs';
+import {
+  createDslrAdapter,
+  DIGICAM_LIVEVIEW_WINDOW_PS,
+  hideDigiCamLiveViewOsWindows,
+} from '../src/bridge/camera-dslr.mjs';
 import { attachLiveViewWebSocket, encodeWsBinaryFrame } from '../src/bridge/liveview-ws.mjs';
 import { analyzeHardwareSnapshot, identifyCameraConflictProcesses } from '../src/bridge/diagnostics.mjs';
 
@@ -639,5 +643,67 @@ test('Nikon D5000 + digiCamControl 2.1.6.0: filters "-" lastcaptured, uses LiveV
   } finally {
     adapter3.destroy();
     await new Promise((r) => server.close(() => r()));
+  }
+});
+
+test('hideDigiCamLiveViewOsWindows no-ops off Windows and PowerShell script targets Live view windows only', async () => {
+  assert.match(DIGICAM_LIVEVIEW_WINDOW_PS, /Live view/i);
+  assert.match(DIGICAM_LIVEVIEW_WINDOW_PS, /CameraControl/);
+  assert.match(DIGICAM_LIVEVIEW_WINDOW_PS, /ShowWindow/);
+  assert.doesNotMatch(DIGICAM_LIVEVIEW_WINDOW_PS, /LiveViewWnd_Hide/);
+
+  const skipped = await hideDigiCamLiveViewOsWindows({ platform: 'darwin' });
+  assert.equal(skipped.ok, true);
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.hidden, 0);
+
+  const calls = [];
+  const mocked = await hideDigiCamLiveViewOsWindows({
+    platform: 'win32',
+    execFileImpl: async (file, args, opts) => {
+      calls.push({ file, args, opts });
+      return { stdout: '2\n', stderr: '' };
+    },
+  });
+  assert.equal(mocked.ok, true);
+  assert.equal(mocked.skipped, false);
+  assert.equal(mocked.hidden, 2);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, 'powershell.exe');
+  assert.equal(calls[0].opts.windowsHide, true);
+  assert.ok(calls[0].args.includes(DIGICAM_LIVEVIEW_WINDOW_PS));
+});
+
+test('LiveViewWnd_Show schedules OS Live View window hide on Windows without calling LiveViewWnd_Hide', async () => {
+  const mock = await startMockDigiCamControl();
+  const hideCalls = [];
+  const adapter = createDslrAdapter({
+    dslrApiUrl: mock.url,
+    minFrameIntervalMs: 20,
+    idleHideMs: 500,
+    platform: 'win32',
+    liveViewWindowHideDelayMs: 20,
+    liveViewWindowRehideMs: 0,
+    hideLiveViewWindow: async (opts) => {
+      hideCalls.push(opts);
+      return { ok: true, skipped: false, hidden: 1 };
+    },
+  });
+  try {
+    const unsub = adapter.subscribeLiveView(() => {});
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(mock.stats().liveViewShowCount >= 1);
+    assert.ok(hideCalls.length >= 1, 'must hide digiCamControl Live view OS window after Show');
+    assert.equal(hideCalls[0].platform, 'win32');
+    assert.equal(
+      mock.stats().liveViewHideCount,
+      0,
+      'must not stop LV via LiveViewWnd_Hide while viewers exist',
+    );
+    assert.ok(adapter.getLiveViewStats().osWindowHideCount >= 1);
+    unsub();
+  } finally {
+    adapter.destroy();
+    await mock.close();
   }
 });

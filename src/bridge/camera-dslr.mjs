@@ -3,10 +3,81 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { exec } from 'node:child_process';
+import { exec, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+/**
+ * digiCamControl `LiveViewWnd_Show` opens a native "Live view - …" Win32 window on top of
+ * Chromium kiosk. We must NOT call LiveViewWnd_Hide (that stops /liveview.jpg). Instead hide
+ * only the OS window belonging to CameraControl.exe so the HTTP live stream keeps running.
+ */
+export const DIGICAM_LIVEVIEW_WINDOW_PS = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class PbLvHide {
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+  const uint SWP_NOSIZE = 0x0001;
+  const uint SWP_NOMOVE = 0x0002;
+  const uint SWP_NOACTIVATE = 0x0010;
+  public static int Hide() {
+    var pids = new HashSet<uint>();
+    foreach (var p in System.Diagnostics.Process.GetProcessesByName("CameraControl")) pids.Add((uint)p.Id);
+    if (pids.Count == 0) return 0;
+    int n = 0;
+    EnumWindows((h, l) => {
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (!pids.Contains(pid) || !IsWindowVisible(h)) return true;
+      var sb = new StringBuilder(256);
+      GetWindowText(h, sb, 256);
+      var t = sb.ToString();
+      if (t.IndexOf("Live view", StringComparison.OrdinalIgnoreCase) < 0) return true;
+      // SW_HIDE keeps digiCamControl LV session alive for /liveview.jpg; HWND_BOTTOM as belt-and-suspenders
+      ShowWindow(h, 0);
+      SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      n++;
+      return true;
+    }, IntPtr.Zero);
+    return n;
+  }
+}
+"@
+[PbLvHide]::Hide()
+`.trim();
+
+export async function hideDigiCamLiveViewOsWindows({
+  platform = process.platform,
+  execFileImpl = execFileAsync,
+} = {}) {
+  if (platform !== 'win32') {
+    return { ok: true, skipped: true, hidden: 0 };
+  }
+  try {
+    const { stdout } = await execFileImpl(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', DIGICAM_LIVEVIEW_WINDOW_PS],
+      { windowsHide: true, timeout: 4000, maxBuffer: 64 * 1024 },
+    );
+    const hidden = Number.parseInt(String(stdout || '').trim(), 10);
+    return { ok: true, skipped: false, hidden: Number.isFinite(hidden) ? hidden : 0 };
+  } catch (err) {
+    return { ok: false, skipped: false, hidden: 0, error: String(err?.message || err) };
+  }
+}
 
 const ALLOWED_CAPTURE_MODES = new Set(['Capture', 'CaptureNoAf']);
 const MAX_HEADER_BYTES = 64 * 1024;
@@ -169,6 +240,10 @@ export function createDslrAdapter({
   dslrCaptureMode = process.env.DSLR_CAPTURE_MODE || 'Capture',
   minFrameIntervalMs = 30,
   idleHideMs = 10_000,
+  platform = process.platform,
+  hideLiveViewWindow = hideDigiCamLiveViewOsWindows,
+  liveViewWindowHideDelayMs = 180,
+  liveViewWindowRehideMs = 2500,
 } = {}) {
   const safeApiUrl = dslrApiUrl ? assertLoopbackUrl(dslrApiUrl) : null;
   const parsedBase = safeApiUrl ? new URL(safeApiUrl) : null;
@@ -495,6 +570,8 @@ export function createDslrAdapter({
   let liveViewOpened = false;
   let captureInFlight = false;
   let idleHideTimer = null;
+  let osWindowHideTimer = null;
+  let lastOsWindowHideAt = 0;
   let lastFrameBuffer = null;
   let lastFrameFp = '';
   let lastFrameAt = 0;
@@ -503,6 +580,32 @@ export function createDslrAdapter({
   let recentFrameTimestamps = [];
   let recentFrameDurations = [];
   let destroyed = false;
+  let osWindowHideCount = 0;
+
+  function scheduleOsLiveViewWindowHide({ force = false } = {}) {
+    if (platform !== 'win32' || typeof hideLiveViewWindow !== 'function') return;
+    const now = Date.now();
+    if (!force && now - lastOsWindowHideAt < 700) return;
+    if (osWindowHideTimer) {
+      clearTimeout(osWindowHideTimer);
+      osWindowHideTimer = null;
+    }
+    osWindowHideTimer = setTimeout(
+      () => {
+        osWindowHideTimer = null;
+        lastOsWindowHideAt = Date.now();
+        void Promise.resolve(hideLiveViewWindow({ platform }))
+          .then((result) => {
+            if (result && result.ok && !result.skipped && result.hidden > 0) {
+              osWindowHideCount += result.hidden;
+            }
+          })
+          .catch(() => {});
+      },
+      Math.max(0, liveViewWindowHideDelayMs),
+    );
+    osWindowHideTimer.unref?.();
+  }
 
   function recordFrameMetric(durationMs) {
     const now = Date.now();
@@ -543,6 +646,7 @@ export function createDslrAdapter({
       avgFrameMs,
       framesSent,
       framesSkippedDuplicate,
+      osWindowHideCount,
       lastFrameAt: lastFrameAt ? new Date(lastFrameAt).toISOString() : null,
     };
   }
@@ -557,6 +661,8 @@ export function createDslrAdapter({
       const res = await requestLocalHttp('/?CMD=LiveViewWnd_Show', { timeoutMs: 3000 });
       if (res.ok) {
         liveViewOpened = true;
+        // LiveViewWnd_Show pops a native digiCamControl window over kiosk — hide OS chrome only.
+        scheduleOsLiveViewWindowHide({ force: true });
         return true;
       }
       return false;
@@ -616,6 +722,7 @@ export function createDslrAdapter({
     }
 
     let consecutiveMisses = 0;
+    let lastRehideAt = Date.now();
     while (pumpRunning && !destroyed && subscribers.size > 0) {
       if (captureInFlight) {
         await new Promise((r) => setTimeout(r, 35));
@@ -654,6 +761,15 @@ export function createDslrAdapter({
         consecutiveMisses += 1;
         await new Promise((r) => setTimeout(r, Math.min(400, 60 * consecutiveMisses)));
         continue;
+      }
+
+      if (
+        platform === 'win32' &&
+        liveViewWindowRehideMs > 0 &&
+        Date.now() - lastRehideAt >= liveViewWindowRehideMs
+      ) {
+        lastRehideAt = Date.now();
+        scheduleOsLiveViewWindowHide();
       }
 
       const elapsed = Date.now() - tickStart;
@@ -921,6 +1037,10 @@ export function createDslrAdapter({
     if (idleHideTimer) {
       clearTimeout(idleHideTimer);
       idleHideTimer = null;
+    }
+    if (osWindowHideTimer) {
+      clearTimeout(osWindowHideTimer);
+      osWindowHideTimer = null;
     }
     subscribers.clear();
     while (idleSockets.length > 0) {

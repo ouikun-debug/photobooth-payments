@@ -1,6 +1,14 @@
-import { Calendar, CheckCircle2, Sparkles } from 'lucide-react';
 import { FILTER_PRESETS, getFilterCss } from '../utils/filters';
 import { formatFilmDateStamp } from '../utils/filmDateStamp';
+
+const LF_FILTER_LABELS: Record<string, string> = {
+  normal: 'ต้นฉบับ',
+  vivid: 'สดใส',
+  warm: 'วินเทจ',
+  bw: 'ขาวดำ',
+};
+
+const LF_FILTERS = FILTER_PRESETS.filter((f) => f.id in LF_FILTER_LABELS);
 
 export interface LobfonReviewProps {
   previewComposite: string;
@@ -11,8 +19,7 @@ export interface LobfonReviewProps {
   setDateStampEnabled: (updater: (v: boolean) => boolean) => void;
   retakeEnabled: boolean;
   filtersEnabled: boolean;
-  soundEnabled: boolean;
-  playTap: (enabled: boolean) => void;
+  copies: number;
   onRetake: (index: number) => void;
   onConfirm: () => void;
 }
@@ -26,95 +33,72 @@ export function LobfonReview({
   setDateStampEnabled,
   retakeEnabled,
   filtersEnabled,
-  soundEnabled,
-  playTap,
+  copies,
   onRetake,
   onConfirm,
 }: LobfonReviewProps) {
   return (
-    <div className="lf-review">
-      <div className="lf-review-preview panel">
+    <div className="lf-review-v2">
+      <aside className="lf-review-strip">
+        <div className="lf-strip-label">ตัวอย่างก่อนพิมพ์</div>
         {previewComposite ? (
-          <img src={previewComposite} alt="Preview" className="review-preview-img" />
+          <img src={previewComposite} alt="Preview" className="lf-strip-img" />
         ) : (
-          <div>กำลังสร้างตัวอย่างรูป...</div>
+          <div className="lf-strip-placeholder">กำลังสร้างตัวอย่าง…</div>
         )}
-      </div>
+      </aside>
 
-      <div className="lf-review-panel panel">
+      <div className="lf-review-main">
+        <span className="lf-section-chip soft">03 / ดูและแต่งรูป</span>
+        <h1 className="lf-screen-title">ชอบช็อตไหน แต่งได้เลย</h1>
+
         {retakeEnabled && (
-          <div>
-            <div className="lf-eyebrow">03 / ดูและแต่งรูป</div>
-            <h3>แตะช็อตเพื่อถ่ายซ่อม</h3>
-            <div className="lf-shot-row">
-              {photos.map((src, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className="lf-shot-tile"
-                  onClick={() => {
-                    playTap(soundEnabled);
-                    onRetake(idx);
-                  }}
-                >
-                  <img src={src} alt={`Shot ${idx + 1}`} style={{ filter: getFilterCss(selectedFilter) }} />
-                  <span>0{idx + 1}</span>
+          <div className="lf-review-shots">
+            {photos.map((src, idx) => (
+              <div key={idx} className="lf-review-shot">
+                <div className="lf-shot-ready">✓ พร้อมพิมพ์</div>
+                <img src={src} alt={`Shot ${idx + 1}`} style={{ filter: getFilterCss(selectedFilter) }} />
+                <button type="button" className="lf-btn-secondary sm" onClick={() => onRetake(idx)}>
+                  ถ่ายช็อตนี้ใหม่
                 </button>
-              ))}
-            </div>
+              </div>
+            ))}
           </div>
         )}
 
         {filtersEnabled && (
-          <div>
-            <h3>
-              <Sparkles size={17} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-              โทนฟิลเตอร์
-            </h3>
-            <div className="filter-strip">
-              {FILTER_PRESETS.map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  className={`filter-btn ${selectedFilter === f.id ? 'active' : ''}`}
-                  onClick={() => {
-                    playTap(soundEnabled);
-                    setSelectedFilter(f.id);
-                  }}
-                >
-                  <span className="filter-swatch" style={{ background: f.swatch }} />
-                  <span>{f.label}</span>
-                </button>
-              ))}
-            </div>
+          <div className="lf-filter-row">
+            <span className="lf-filter-label">ฟิลเตอร์</span>
+            {LF_FILTERS.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                className={`lf-filter-pill ${selectedFilter === f.id ? 'active' : ''}`}
+                onClick={() => setSelectedFilter(f.id)}
+              >
+                {LF_FILTER_LABELS[f.id] || f.label}
+              </button>
+            ))}
           </div>
         )}
 
-        <button
-          type="button"
-          className={`filter-btn ${dateStampEnabled ? 'active' : ''}`}
-          onClick={() => {
-            playTap(soundEnabled);
-            setDateStampEnabled((v) => !v);
-          }}
-        >
-          <Calendar size={16} />
-          <span>
-            ประทับวันที่ ({formatFilmDateStamp()}) : {dateStampEnabled ? 'เปิด' : 'ปิด'}
-          </span>
-        </button>
+        <div className="lf-date-row">
+          <span>วันที่บนรูป {formatFilmDateStamp()}</span>
+          <button
+            type="button"
+            className={`lf-date-toggle ${dateStampEnabled ? 'on' : ''}`}
+            onClick={() => setDateStampEnabled((v) => !v)}
+          >
+            {dateStampEnabled ? '✓ เปิดวันที่' : 'ปิดวันที่'}
+          </button>
+        </div>
 
-        <button
-          type="button"
-          className="btn lg"
-          style={{ width: '100%', marginTop: 'auto' }}
-          onClick={() => {
-            playTap(soundEnabled);
-            onConfirm();
-          }}
-        >
-          <CheckCircle2 size={24} /> ยืนยัน ปริ้นและรับไฟล์ →
-        </button>
+        <div className="lf-actions-row">
+          <p className="lf-foot-note">ตรวจครบทั้ง {photos.length} ช็อตแล้ว? ยืนยันเพื่อเริ่มพิมพ์</p>
+          <button type="button" className="lf-btn-primary" onClick={onConfirm}>
+            ยืนยันและพิมพ์ {copies} ใบ →
+          </button>
+        </div>
       </div>
     </div>
   );

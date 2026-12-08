@@ -154,6 +154,9 @@ test('UI modular boundaries exist (Frames utils/wizard, Booths panel, Kiosk scre
   assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/src/screens/PaymentScreen.tsx')));
   assert.ok(fs.existsSync(path.join(repoRoot, 'tests/ui-smoke.mjs')));
   assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/src/lobfon/LobfonShell.tsx')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/src/lobfon/LobfonWelcome.tsx')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/src/lobfon/LobfonSelectFrame.tsx')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/src/lobfon/LobfonPayment.tsx')));
   assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/src/lobfon/journey.ts')));
   assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/public/lobfon/mascot.png')));
 
@@ -165,16 +168,33 @@ test('UI modular boundaries exist (Frames utils/wizard, Booths panel, Kiosk scre
   assert.match(appSrc, /isLobfon/);
   assert.match(appSrc, /enterCaptureStudio/);
   assert.match(appSrc, /LobfonShell/);
+  assert.match(appSrc, /LobfonSelectFrame/);
+  assert.match(appSrc, /LobfonPayment/);
   assert.match(appSrc, /select-category/);
+
+  const cssSrc = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/styles.css'), 'utf8');
+  assert.match(cssSrc, /\.lf-welcome-v2/);
+  assert.match(cssSrc, /\.lf-howto-v2/);
+  assert.match(cssSrc, /\.lf-pay-v2/);
+  assert.match(cssSrc, /\.lf-capture-v2/);
+  assert.match(cssSrc, /\.lf-result-v2/);
 });
 
 test('lobfon journey maps Figma screens to 4 chips', async () => {
-  const { lobfonJourneyIndex, LOBFON_JOURNEY } = await import('../web/kiosk/src/lobfon/journey.ts');
+  const { lobfonJourneyIndex, LOBFON_JOURNEY, LOBFON_PAGE } =
+    await import('../web/kiosk/src/lobfon/journey.ts');
   assert.equal(LOBFON_JOURNEY.length, 4);
-  assert.equal(lobfonJourneyIndex('welcome'), -1);
+  assert.equal(lobfonJourneyIndex('welcome'), 0);
+  assert.equal(lobfonJourneyIndex('tutorial'), 0);
   assert.equal(lobfonJourneyIndex('select-category'), 0);
+  assert.equal(lobfonJourneyIndex('select-frame'), 0);
   assert.equal(lobfonJourneyIndex('payment'), 1);
+  assert.equal(lobfonJourneyIndex('paid'), 2);
   assert.equal(lobfonJourneyIndex('countdown'), 2);
+  assert.equal(lobfonJourneyIndex('capture'), 2);
+  assert.equal(lobfonJourneyIndex('review'), 2);
   assert.equal(lobfonJourneyIndex('printing'), 3);
   assert.equal(lobfonJourneyIndex('result'), 3);
+  assert.equal(LOBFON_PAGE.welcome, '01 / 10');
+  assert.equal(LOBFON_PAGE.result, '10 / 10');
 });

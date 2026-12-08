@@ -16,17 +16,28 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.33` Live (`29ddf05`)** | Lobfon Figma-parity Kiosk journey + Admin brand skin 1a |
-| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.31`/`1.2.32` |
-| **Automated Test Suite** | 🟢 **82 / 82 ผ่าน (+ UI smoke)** | รวม lobfon journey + Figma-parity wiring; Kiosk main **`~66 kB`** + lazy screens; `npm run test:ui-smoke` Desktop+iPhone (lobfon preset) OK |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.34` shipping** | Lobfon Figma layout rebuild + digiCamControl Live View window hide |
+| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.34` |
+| **Automated Test Suite** | 🟢 **ผ่าน (+ UI smoke)** | รวม lobfon journey v2 + Live View OS-window hide tests; `npm run test:ui-smoke` Desktop+iPhone (lobfon preset) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.33` Published (`9f0a26e1-…`) / `columboo` ยังรอ recovery** | Central live แล้ว; ตู้ที่ Bridge down ยังต้อง power-cycle/`Update-PhotoBooth.bat` ก่อนรับ OTA |
-| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **Live on Central + OTA `v1.2.33`** | เลือก preset ใน Admin Booths; kiosk รับ UI หลัง OTA/รีสตาร์ต Bridge |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.34` publishing** | Lobfon layout v2 + digiCam Live View window hide — ตู้ต้อง OTA/รีสตาร์ต Bridge |
+| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` Figma layout 01–10** | Chrome/stepper + `.lf-*-v2` screens ตาม mock |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.34` Lobfon Figma layout rebuild + digiCamControl Live View window hide
+**หัวข้อ:** รีบิลด์ UX/UI Kiosk `lobfon` ให้ใกล้ Figma 01–10 และแก้หน้าต่าง digiCamControl Live View ทับจอตอนถ่าย
+- **Chrome:** `LobfonShell` — brand LOB FON, 4-step numbered stepper, cloud+umbrella SVG, tagline + page `01/10`–`10/10`
+- **Screens:** `LobfonWelcome` / `Tutorial` / `Category` / `SelectFrame` / `Payment` / `Paid` / `Countdown` / `CaptureStudio` (lobfon) / `Review` / `Printing` / `Result`
+- **Wiring:** `App.tsx` ใช้ Lobfon* เมื่อ `themePreset === 'lobfon'`
+- **CSS:** `.lf-*-v2` cream dot-grid, yellow CTA, navy borders
+- **DSLR fix:** หลัง `LiveViewWnd_Show` ซ่อน Win32 หน้าต่าง `Live view - …` ของ `CameraControl.exe` (ไม่เรียก `LiveViewWnd_Hide` ขณะมีผู้ชม)
+- **Tests:** `tests/ui-architecture.test.mjs`, `tests/dslr-liveview.test.mjs`
+- **Docs:** ไฟล์นี้; `docs/kiosk-and-hardware.md`
+- **Database Migration:** ไม่มี
 
 ### 2026-12-08 — `v1.2.33` Live on production + OTA published (`29ddf05` / `9f0a26e1-…`)
 **หัวข้อ:** Deploy Central `v1.2.33` และเผยแพร่ Windows Booth OTA stable — Lobfon Figma-parity Kiosk + Admin brand skin 1a
@@ -538,6 +549,8 @@
 - [x] **Owner-scope SSOT middleware (`owner-scope.mjs`)**: รวม helper RBAC แทน copy-paste ใน Admin routes
 - [x] **B2B `lobfon` theme preset + Figma token sync**: preset + hex/type/button specimens จาก Brand page
 - [x] **Lobfon Figma-parity Kiosk journey (`02 — Customer Kiosk`)**: shell + 01–10 screens เมื่อ `themePreset: lobfon`
+- [x] **Lobfon Figma layout rebuild (pixel-closer)**: chrome stepper + `.lf-*-v2` screens ตาม mock 01–10 (`v1.2.34`)
+- [x] **Hide digiCamControl Live View Win32 window during capture**: OS hide after `LiveViewWnd_Show` without stopping `/liveview.jpg` (`v1.2.34`)
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ
 - [ ] **Optional: deeper Admin layout parity with Figma `03 — Admin & Prototype`** (เกิน skin 1a)
 

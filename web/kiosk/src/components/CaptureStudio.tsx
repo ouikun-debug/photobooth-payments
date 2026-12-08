@@ -272,10 +272,105 @@ export function CaptureStudio({
   }, [runCaptureSequence]);
 
   const isLobfon = variant === 'lobfon';
+  const shotLabel = `ช็อตที่ ${Math.min(currentShot + 1, totalShots)} / ${totalShots}`;
+
+  if (isLobfon) {
+    return (
+      <div className="lf-capture-v2">
+        <div className="lf-cam-stage">
+          {useDslrLiveView ? (
+            <DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount />
+          ) : (
+            <video ref={videoRef} playsInline muted className="studio-video" />
+          )}
+          <div className="lf-cam-meta left">
+            <span className="lf-cam-dot" /> CAMERA / ภาพตัวอย่าง
+          </div>
+          <div className="lf-cam-meta right">มองกล้องด้านบน ↑</div>
+          <div className="lf-vf vf-tl" />
+          <div className="lf-vf vf-tr" />
+          <div className="lf-vf vf-bl" />
+          <div className="lf-vf vf-br" />
+          {countdown !== null && (
+            <div key={countdown} className="lf-countdown-bubble">
+              {countdown}
+            </div>
+          )}
+          <div className="lf-cam-hint">ยืนให้อยู่กลางภาพ แล้วโพสได้เลย</div>
+          {flash && <div className="flash-overlay" />}
+        </div>
+
+        <aside className="lf-capture-side">
+          <span className="lf-section-chip soft">03 / กำลังถ่ายรูป</span>
+          <h1 className="lf-screen-title">{shotLabel}</h1>
+          <p className="lf-screen-sub">{statusText || 'เปลี่ยนท่าได้เลย!'}</p>
+          {error && <div className="err-text">{error}</div>}
+
+          <div className="lf-shot-cards">
+            {Array.from({ length: totalShots }, (_, idx) => {
+              const done = Boolean(capturedThumbs[idx]);
+              const active = idx === currentShot && !done;
+              let title = `รอถ่ายช็อตที่ ${idx + 1}`;
+              let sub = 'ยังไม่ต้องออกจากตู้';
+              if (done) {
+                title = idx === 0 ? 'เก็บช็อตแรกแล้ว ✓' : `เก็บช็อตที่ ${idx + 1} แล้ว ✓`;
+                sub = idx < totalShots - 1 ? 'เตรียมโพสถัดไป' : 'ครบแล้ว';
+              } else if (active) {
+                title = countdown !== null ? 'กำลังนับถอยหลัง' : 'กำลังเตรียมถ่าย';
+                sub = 'มองกล้องไว้นะ';
+              } else if (idx === totalShots - 1) {
+                title = 'รอถ่ายช็อตสุดท้าย';
+              }
+              return (
+                <div key={idx} className={`lf-shot-card ${active ? 'active' : ''} ${done ? 'done' : ''}`}>
+                  <strong>{title}</strong>
+                  <span>{sub}</span>
+                </div>
+              );
+            })}
+          </div>
+
+          {(studioConfig.multiCameraMode === 'manual' && devices.length > 1) || !capturing ? (
+            <div className="lf-capture-controls">
+              {studioConfig.multiCameraMode === 'manual' && devices.length > 1 && (
+                <button
+                  type="button"
+                  className="lf-btn-secondary sm"
+                  onClick={() => setCameraIdx((i) => (i + 1) % devices.length)}
+                >
+                  <SwitchCamera size={18} /> สลับมุมกล้อง ({cameraIdx + 1}/{devices.length})
+                </button>
+              )}
+              {!capturing && (
+                <button type="button" className="lf-btn-primary sm" onClick={runCaptureSequence}>
+                  <Camera size={18} /> ถ่ายใหม่
+                </button>
+              )}
+            </div>
+          ) : null}
+        </aside>
+
+        <div className="lf-capture-foot">
+          <p>อีกนิดเดียว! ถ่ายครบแล้วไปเลือกรูปสวย ๆ กัน</p>
+          <div className="lf-shot-dots">
+            {Array.from({ length: totalShots }, (_, idx) => (
+              <span
+                key={idx}
+                className={`lf-dot ${capturedThumbs[idx] ? 'done' : ''} ${idx === currentShot ? 'active' : ''}`}
+              />
+            ))}
+            <span className="lf-dot-label">
+              {Math.min(currentShot + 1, totalShots)} / {totalShots}
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div className={`capture-shell ${isLobfon ? 'lf-capture' : ''}`}>
-      <div className={`studio-body ${isLobfon ? 'lf-studio-body' : ''}`}>
+    <div className="capture-shell">
+      <div className="studio-body">
         <div className="studio-stage">
           {useDslrLiveView ? (
             <DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount />
@@ -283,7 +378,6 @@ export function CaptureStudio({
             <video ref={videoRef} playsInline muted className="studio-video" />
           )}
 
-          {/* Viewfinder corner brackets */}
           <div className="vf-corner vf-tl" />
           <div className="vf-corner vf-tr" />
           <div className="vf-corner vf-bl" />
@@ -297,11 +391,10 @@ export function CaptureStudio({
           {flash && <div className="flash-overlay" />}
         </div>
 
-        {/* Right Studio Column: Status + Film-strip shot tracker + Controls */}
-        <div className={`panel studio-sidebar ${isLobfon ? 'lf-studio-sidebar' : ''}`}>
+        <div className="panel studio-sidebar">
           <div>
             <div className="kiosk-eyebrow">
-              {isLobfon ? '03 / กำลังถ่ายรูป' : `SHOT ${currentShot + 1} OF ${totalShots}`}
+              SHOT {currentShot + 1} OF {totalShots}
             </div>
             <h2 style={{ margin: '4px 0 0', fontSize: 20, lineHeight: 1.3 }}>{statusText}</h2>
             {error && <div className="err-text">{error}</div>}

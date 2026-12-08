@@ -6,7 +6,7 @@ The Kiosk runs in full-screen `Chromium --kiosk` pointing to `http://127.0.0.1:8
 
 ### B2B theme `lobfon` (Figma page `02 — Customer Kiosk`)
 
-When `kioskUi.themePreset === 'lobfon'`, the Kiosk uses the LOB FON shell (`web/kiosk/src/lobfon/`) instead of the Gen Z 2-column chrome:
+When `kioskUi.themePreset === 'lobfon'`, the Kiosk uses dedicated LOB FON screens (`web/kiosk/src/lobfon/*` + CaptureStudio `variant="lobfon"`) inside `LobfonShell` (brand bar, 4-step numbered stepper, cloud motif, tagline, page `01/10`–`10/10`) instead of the Gen Z 2-column chrome:
 
 1. Welcome → 2. Howto → 3. Category → 4. Frame+qty → 5. Payment → paid interstitial → 6. Countdown → 7. Capture → 8. Review → 9. Printing → 10. Result  
 
@@ -54,6 +54,7 @@ The Booth Bridge + Kiosk support three configurable camera modes (`cameraMode` i
     - Persistent HTTP Keep-Alive + `TCP_NODELAY` adaptive frame pumper with duplicate-frame skip (`src/bridge/camera-dslr.mjs`).
     - Zero-dependency loopback Binary WebSocket (`/ws/camera/liveview`) with backpressure drop-oldest (`writableLength > 0`) plus MJPEG fallback (`/api/camera/liveview.mjpg`).
     - Off-main-thread `createImageBitmap` decoding and 60Hz VSync `<canvas>` painting (`DslrLiveViewCanvas.tsx`), holding the last sharp frame during shutter clicks and automatically re-opening Live View post-capture (essential for Nikon D5000).
+    - After `LiveViewWnd_Show`, Bridge hides only the digiCamControl Win32 **"Live view - …"** window (`CameraControl.exe`) so it never covers Chromium kiosk — without calling `LiveViewWnd_Hide` while viewers are connected (that would stop `/liveview.jpg`).
     - Full-resolution shutter capture sends `/?CMD=LiveView_Capture` (or `LiveView_CaptureNoAf` with automatic fallback to `LiveView_Capture`) whenever Live View is active (`/?CMD=Capture` / `CaptureNoAf` when idle), filters `lastcaptured` placeholders (`?`, `-`, `none`), retries `/image/<filename>` until a valid JPEG is written, and falls back to `/preview.jpg` (never `/image/preview.jpg`) if full-res remains unavailable.
   - **Recommended Camera Settings (Nikon & Canon)**: JPG only (not RAW), AF-S (or fixed Manual Focus + `CaptureNoAf`), Single Shot drive mode, clean/formatted SD card (< 100 files), USB PTP mode, Wi-Fi OFF, direct motherboard USB port, and Windows USB Selective Suspend disabled.
 - `hybrid`:
