@@ -16,17 +16,23 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.37` Live** | Local พร้อม `v1.2.38` (SSH ฝังเครื่อง boot+Guard + headless DSLR + Releases preview) รอยืนยัน deploy/OTA |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.38` Live** | `commit=042ff97` — SSH ฝังเครื่อง + OTA SSH survival + headless DSLR + Releases preview=3 |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.38` |
-| **Automated Test Suite** | 🟡 **Local `v1.2.38`** | SSH always-on + DSLR re-probe failover + OTA survival + Releases preview |
+| **Automated Test Suite** | 🟢 **`v1.2.38` on Production** | SSH machine-embed + DSLR re-probe failover + OTA survival + Releases preview |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.37` Published (`50b824fc-…`)** | sha256 `72a0fcd7…` — `v1.2.38` local pending OTA (SSH survival + headless camera daemon) |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.38` Published (`d7279507-…`)** | sha256 `0d8b6c40…` (bundle `042ff97`) |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` Live** | Chrome/stepper + `.lf-*-v2` screens 01–10 ตาม Figma |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.38` Live on production + OTA published (`042ff97` / `d7279507-…`)
+**หัวข้อ:** Deploy Central `v1.2.38` และเผยแพร่ Windows Booth OTA stable
+- **Health**: `version=1.2.38`, `commit=042ff97`
+- **OTA**: `id=d7279507-29de-4020-813a-bb5c3ca50f79`, channel `stable`, sha256 `0d8b6c40…`
+- **หลังอัปตู้**: รัน `irm …/ssh.ps1 | iex` (Admin) ครั้งหนึ่งเพื่อฝัง `PhotoBooth-RemoteSSH` + `PhotoBooth-RemoteSSH-Guard` บนเครื่องเดิม
 
 ### 2026-12-08 — Cursor rule: Triple Role Delivery (always-on)
 **หัวข้อ:** บังคับเอเจนต์ทำงานครบ 3 บทบาททุกงาน — ดู `.cursor/rules/triple-role-delivery.mdc`
