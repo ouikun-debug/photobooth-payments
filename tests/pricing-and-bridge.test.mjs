@@ -552,20 +552,25 @@ test('all Windows PowerShell scripts include UTF-8 BOM, PS 5.1 irm|iex safety, a
 
   for (const rel of psFiles) {
     const raw = fs.readFileSync(path.join(repoRoot, rel));
-    assert.equal(raw[0], 0xef, `${rel} must start with UTF-8 BOM (0xEF) for Windows PowerShell 5.1`);
-    assert.equal(raw[1], 0xbb, `${rel} must start with UTF-8 BOM (0xBB) for Windows PowerShell 5.1`);
-    assert.equal(raw[2], 0xbf, `${rel} must start with UTF-8 BOM (0xBF) for Windows PowerShell 5.1`);
+    if (rel === 'scripts/install-from-domain.ps1') {
+      // install-from-domain.ps1 is piped via `irm https://.../install.ps1 | iex` in Windows PS 5.1,
+      // where a leading UTF-8 BOM (\uFEFF) or any non-ASCII byte causes Invoke-Expression to fail.
+      assert.ok(
+        !(raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf),
+        `${rel} must NOT include UTF-8 BOM (breaks Windows PS 5.1 irm | iex)`,
+      );
+      const nonAsciiIdx = raw.findIndex((b) => b >= 0x80);
+      assert.equal(
+        nonAsciiIdx,
+        -1,
+        `${rel} must be pure ASCII without BOM for PS 5.1 irm|iex (found non-ASCII at byte ${nonAsciiIdx})`,
+      );
+    } else {
+      assert.equal(raw[0], 0xef, `${rel} must start with UTF-8 BOM (0xEF) for Windows PowerShell 5.1 -File`);
+      assert.equal(raw[1], 0xbb, `${rel} must start with UTF-8 BOM (0xBB) for Windows PowerShell 5.1 -File`);
+      assert.equal(raw[2], 0xbf, `${rel} must start with UTF-8 BOM (0xBF) for Windows PowerShell 5.1 -File`);
+    }
   }
-
-  // install-from-domain.ps1 is piped via `irm https://.../install.ps1 | iex` in Windows PS 5.1,
-  // where non-ASCII UTF-8 bytes (e.g. 0x94 in em-dash or Thai ด) get misdecoded as smart-quotes under CP1252.
-  const installRaw = fs.readFileSync(path.join(repoRoot, 'scripts/install-from-domain.ps1')).subarray(3);
-  const nonAsciiIdx = installRaw.findIndex((b) => b >= 0x80);
-  assert.equal(
-    nonAsciiIdx,
-    -1,
-    `scripts/install-from-domain.ps1 must be pure ASCII after UTF-8 BOM for PS 5.1 irm|iex (found non-ASCII at byte ${nonAsciiIdx})`,
-  );
 
   const bootstrap = fs.readFileSync(path.join(repoRoot, 'scripts/windows-bootstrap.ps1'), 'utf8');
   // Never call non-existent Invoke-Start (must call Invoke-StartKiosk)
@@ -759,7 +764,7 @@ test('Windows OTA runner resolves PowerShell, logs output, reports crashes, and 
   }
 });
 
-test('GET /install.ps1 serves UTF-8 BOM and pure ASCII script for Windows PowerShell 5.1 irm | iex', async () => {
+test('GET /install.ps1 serves pure ASCII without UTF-8 BOM for Windows PowerShell 5.1 irm | iex', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-install-ps1-'));
   const db = openDatabase(':memory:');
   const mediaStore = createMediaStore(tmpDir);
@@ -785,16 +790,17 @@ test('GET /install.ps1 serves UTF-8 BOM and pure ASCII script for Windows PowerS
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type') || '', /text\/plain;\s*charset=utf-8/i);
     const buf = Buffer.from(await res.arrayBuffer());
-    assert.equal(buf[0], 0xef);
-    assert.equal(buf[1], 0xbb);
-    assert.equal(buf[2], 0xbf);
-    const body = buf.subarray(3);
-    assert.equal(
-      body.findIndex((b) => b >= 0x80),
-      -1,
-      '/install.ps1 body after BOM must be pure ASCII',
+    assert.ok(
+      !(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf),
+      '/install.ps1 must NOT start with UTF-8 BOM (breaks Windows PS 5.1 irm | iex)',
     );
-    const text = body.toString('utf8');
+    assert.equal(
+      buf.findIndex((b) => b >= 0x80),
+      -1,
+      '/install.ps1 body must be pure ASCII without BOM',
+    );
+    const text = buf.toString('utf8');
+    assert.ok(!text.includes('\uFEFF'), '/install.ps1 must not contain U+FEFF');
     assert.match(text, /https:\/\/booth-test\.example\.com/);
     assert.ok(!text.includes('__PUBLIC_BASE_URL__'), 'placeholder must be substituted');
   } finally {

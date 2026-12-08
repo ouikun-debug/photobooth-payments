@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Photo Booth Studio - One-Line Windows Domain Installer
 .DESCRIPTION

@@ -77,8 +77,10 @@ export function mountReleaseRoutes(
       '',
     );
     const rendered = raw.replaceAll('__PUBLIC_BASE_URL__', safeOrigin);
-    // Prefix UTF-8 BOM (EF BB BF) so Windows PowerShell 5.1 always decodes UTF-8 cleanly
-    const payload = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(rendered, 'utf8')]);
+    // Serve pure ASCII WITHOUT UTF-8 BOM: Windows PowerShell 5.1 `irm ... | iex` feeds the raw
+    // response string into Invoke-Expression, which fails on a leading BOM (\uFEFF / ï»¿).
+    // Only `-File` scripts containing Thai UTF-8 text (e.g. scripts/windows-bootstrap.ps1) keep BOM.
+    const payload = Buffer.from(rendered, 'utf8');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     return res.send(payload);

@@ -27,6 +27,12 @@
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
 
+### 2026-12-08 — `GET /install.ps1` ลบ UTF-8 BOM ออกจาก response ให้ `irm ... | iex` รันผ่านบน Windows 10/11 ทุกเครื่อง
+**หัวข้อ:** เอา UTF-8 BOM (`\uFEFF` / `EF BB BF`) ออกจาก `GET /install.ps1` และ `scripts/install-from-domain.ps1` (คง UTF-8 BOM ไว้เฉพาะสคริปต์ที่รันผ่าน `-File` อย่าง `scripts/windows-bootstrap.ps1`, `scripts/start-kiosk.ps1`, `scripts/remote-ssh-tunnel.ps1`)
+- **`src/server/routes/releases.mjs`**: ส่ง response ของ `GET /install.ps1` เป็น pure ASCII UTF-8 ไม่มี BOM (`Buffer.from(rendered, 'utf8')`) เพื่อให้ `irm https://photobooth.betweensunandmoon.coffee/install.ps1 | iex` บน Windows PowerShell 5.1 ไม่พังจากอักขระ `\uFEFF` / `ï»¿` นำหน้าคำสั่งแรก
+- **`scripts/install-from-domain.ps1`**: ลบ UTF-8 BOM ออกจากไฟล์ต้นฉบับบนดิสก์ (เป็น ASCII ล้วน 100%)
+- **Automated Tests (`tests/pricing-and-bridge.test.mjs`)**: อัปเดตชุดทดสอบยืนยันว่า `/install.ps1` และ `scripts/install-from-domain.ps1` ไม่มี BOM และเป็น pure ASCII 100% ส่วนสคริปต์ `-File` ทั้งหมดยังคง UTF-8 BOM (`0xEF 0xBB 0xBF`) ครบถ้วน (48 / 48 ผ่านทั้งหมด)
+
 ### 2026-12-08 — `v1.2.14` แยก Remote SSH Cloudflare Tunnel เป็น 24/7 Standalone Watchdog (`PhotoBooth-RemoteSSH`)
 **หัวข้อ:** แยกวงจรชีวิตของ SSH Cloudflare Tunnel ออกจาก Booth Bridge และ Chrome Kiosk เพื่อให้ช่างเทคนิคสามารถ SSH/RDP-tunnel เข้าเครื่องตู้ได้ตลอด 24/7 แม้ปิด `Start-PhotoBooth.bat`, Bridge แครช หรือกำลังรัน OTA `Invoke-StopAll`
 - **Standalone 24/7 Watchdog (`scripts/remote-ssh-tunnel.ps1`, UTF-8 BOM)**:
