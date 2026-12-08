@@ -8,10 +8,11 @@
   version verification against the Central Server, stale port cleanup, and crash recovery.
 #>
 param(
-  [ValidateSet("Start", "Update", "Doctor", "InstallAutoStart", "InstallRemoteSsh", "ProvisionAll", "SetupCustomerCF", "Stop")]
+  [ValidateSet("Start", "Update", "Doctor", "InstallAutoStart", "InstallRemoteSsh", "ProvisionAll", "CleanupConflicts", "RepairSsh", "RestartKiosk", "SetupCustomerCF", "Stop")]
   [string]$Action = "Start",
   [switch]$NonInteractive,
   [switch]$AutoInstall,
+  [switch]$AutoApprove,
   [string]$HandoffFile = ""
 )
 
@@ -743,7 +744,71 @@ function Test-LocalSshPort22 {
   return $false
 }
 
+function Get-OpenSshInstallationState {
+  $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  $inboxExe = Join-Path $env:SystemRoot "System32\OpenSSH\sshd.exe"
+  $msiExe = Join-Path $env:ProgramFiles "OpenSSH\sshd.exe"
+  $hasInbox = Test-Path $inboxExe
+  $hasWin32 = Test-Path $msiExe
+  $serviceBinPath = $null
+
+  if ($svc) {
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      $qcOut = (& sc.exe qc sshd 2>$null | Out-String)
+      if ($qcOut -match 'BINARY_PATH_NAME\s*:\s*(.+)') {
+        $rawBin = $Matches[1].Trim()
+        if ($rawBin -match '^"([^"]+)"') { $serviceBinPath = $Matches[1] }
+        else { $serviceBinPath = ($rawBin -split "\s+")[0] }
+      }
+    } catch {} finally {
+      $ErrorActionPreference = $prevEap
+    }
+    if (-not $serviceBinPath) {
+      try {
+        $cimSvc = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+        if ($cimSvc -and $cimSvc.PathName) {
+          $rp = $cimSvc.PathName.Trim()
+          if ($rp -match '^"([^"]+)"') { $serviceBinPath = $Matches[1] }
+          else { $serviceBinPath = ($rp -split "\s+")[0] }
+        }
+      } catch {}
+    }
+  }
+
+  $port22OwnerPid = $null
+  $port22OwnerName = $null
+  try {
+    $conn = Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($conn -and $conn.OwningProcess -gt 0) {
+      $port22OwnerPid = [int]$conn.OwningProcess
+      $ownerProc = Get-Process -Id $port22OwnerPid -ErrorAction SilentlyContinue
+      if ($ownerProc) { $port22OwnerName = $ownerProc.ProcessName }
+    }
+  } catch {}
+
+  return @{
+    ServiceExists    = [bool]$svc
+    ServiceStatus    = if ($svc) { [string]$svc.Status } else { "NotInstalled" }
+    ServiceBinPath   = $serviceBinPath
+    HasInboxOpenSsh  = $hasInbox
+    InboxExe         = $inboxExe
+    HasWin32OpenSsh  = $hasWin32
+    Win32Exe         = $msiExe
+    HasDuplicate     = [bool]($hasInbox -and $hasWin32)
+    Port22OwnerPid   = $port22OwnerPid
+    Port22OwnerName  = $port22OwnerName
+  }
+}
+
 function Install-Win32OpenSshStableMsi {
+  # Guard against MSI exit code 1603: NEVER run Win32-OpenSSH MSI on top of an existing sshd service!
+  $existingSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  if ($existingSvc) {
+    Write-Info "ตรวจพบ service sshd อยู่แล้ว (สถานะ: $($existingSvc.Status)) — ข้ามการรัน Win32-OpenSSH MSI เพื่อป้องกัน MSI exit 1603"
+    return $existingSvc
+  }
   $msiFile = Join-Path $env:TEMP ("OpenSSH-Win64-v9.5.0.0-" + [Guid]::NewGuid().ToString("N") + ".msi")
   try {
     $msiUrl = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.5.0.0p1-Beta/OpenSSH-Win64-v9.5.0.0.msi"
@@ -762,6 +827,45 @@ function Install-Win32OpenSshStableMsi {
     Remove-Item $msiFile -Force -ErrorAction SilentlyContinue
   }
   return $null
+}
+
+function Stop-StuckSshdService {
+  $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  if (-not $svc) { return }
+  if ($svc.Status -ne "StartPending" -and $svc.Status -ne "StopPending") { return }
+
+  Write-Warn "ตรวจพบ service sshd ค้างสถานะ $($svc.Status) — กำลังดึง PID และเคลียร์โปรเซสค้างอัตโนมัติ..."
+  $stuckPid = 0
+  $prevEap = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = "Continue"
+    $qOut = (& sc.exe queryex sshd 2>$null | Out-String)
+    if ($qOut -match 'PID\s*:\s*(\d+)') {
+      $stuckPid = [int]$Matches[1]
+    }
+  } catch {} finally {
+    $ErrorActionPreference = $prevEap
+  }
+  if ($stuckPid -le 0) {
+    try {
+      $cim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+      if ($cim -and [int]$cim.ProcessId -gt 0) { $stuckPid = [int]$cim.ProcessId }
+    } catch {}
+  }
+  if ($stuckPid -gt 0) {
+    Write-Info "กำลังหยุดโปรเซส sshd ที่ค้าง (PID $stuckPid)..."
+    Stop-Process -Id $stuckPid -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+  } else {
+    $prevEap2 = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      & sc.exe stop sshd 2>$null | Out-Null
+    } finally {
+      $ErrorActionPreference = $prevEap2
+    }
+    Start-Sleep -Seconds 2
+  }
 }
 
 function Repair-OpenSshServerAndStart {
@@ -858,6 +962,10 @@ Match Group administrators
         foreach ($privKey in (Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue)) {
           & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" 2>$null | Out-Null
         }
+        $adminAuthKeys = Join-Path $sshProgData "administrators_authorized_keys"
+        if (Test-Path $adminAuthKeys) {
+          & icacls.exe $adminAuthKeys /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" 2>$null | Out-Null
+        }
       } finally {
         $ErrorActionPreference = $prevEap
       }
@@ -878,7 +986,7 @@ Match Group administrators
         Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Out-Null
       }
 
-      # Run sshd.exe -t syntax/ACL validation before starting
+      # Run sshd.exe -t syntax/ACL validation before starting; recover corrupt sshd_config safely if needed
       if ($sshdExe -and (Test-Path $sshdExe)) {
         $prevEap2 = $ErrorActionPreference
         try {
@@ -886,6 +994,22 @@ Match Group administrators
           $cfgTestOut = (& $sshdExe -t 2>&1 | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -and $cfgTestOut) {
             Write-Warn "sshd -t ตรวจพบปัญหา config/ACL: $cfgTestOut"
+            if (Test-Path $sshdCfg) {
+              $bakCfg = "$sshdCfg.bak." + (Get-Date).ToString("yyyyMMddHHmmss")
+              Copy-Item -Path $sshdCfg -Destination $bakCfg -Force -ErrorAction SilentlyContinue
+              $minimalRecoverCfg = @"
+Port 22
+PubkeyAuthentication yes
+PasswordAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+Subsystem sftp sftp-server.exe
+
+Match Group administrators
+       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
+"@
+              [System.IO.File]::WriteAllText($sshdCfg, ($minimalRecoverCfg -replace "`r?`n", "`r`n"), $utf8NoBom)
+              Write-Info "สำรอง sshd_config เดิมไว้ที่ $bakCfg และสร้าง config มาตรฐานใหม่แล้ว"
+            }
           }
         } finally {
           $ErrorActionPreference = $prevEap2
@@ -896,14 +1020,30 @@ Match Group administrators
     }
   }
 
+  # Recover sshd stuck in StartPending or StopPending BEFORE calling Start-Service
+  if ($isAdmin) {
+    Stop-StuckSshdService
+  }
+
   try {
     $svcNow = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+    if ($svcNow -and ($svcNow.Status -eq "StartPending" -or $svcNow.Status -eq "StopPending")) {
+      Stop-StuckSshdService
+      $svcNow = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+    }
     if ($svcNow -and $svcNow.Status -ne "Running") {
       Start-Service -Name "sshd" -ErrorAction Stop
-      Start-Sleep -Milliseconds 900
+      Start-Sleep -Seconds 2
     }
   } catch {
     Write-Warn "Start-Service sshd ไม่สำเร็จ: $($_.Exception.Message)"
+    if ($isAdmin) {
+      Stop-StuckSshdService
+      try {
+        Start-Service -Name "sshd" -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+      } catch {}
+    }
   }
 
   $finalSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
@@ -1173,18 +1313,25 @@ function Ensure-OpenSshServerInstalled {
     return $false
   }
 
-  # Repair config/host-keys/ACLs, configure Firewall port 22, start sshd, and verify TCP 127.0.0.1:22
+  # Repair config/host-keys/ACLs, recover StartPending/StopPending, configure Firewall port 22, start sshd, and verify TCP 127.0.0.1:22
   $startedOk = Repair-OpenSshServerAndStart
 
-  # Self-heal: if an existing/preview sshd installation refused to start on x64, replace cleanly with stable signed v9.5.0.0 MSI and retry
+  # Smart conflict resolution: NEVER run Win32-OpenSSH MSI on top of an existing Inbox sshd (prevents MSI exit 1603!).
+  # Only resolve duplicate OpenSSH installations with explicit confirmation (or -AutoApprove from Admin Dashboard).
   if (-not $startedOk -and $isAdmin) {
-    $winNow = Get-WindowsInfo
-    if ($winNow.Arch -ne "arm64") {
-      Write-Warn "sshd เดิมสตาร์ตไม่ขึ้น — กำลังซ่อมแซมอัตโนมัติด้วย Microsoft Signed Win32-OpenSSH MSI (v9.5.0.0)..."
-      $repairedSvc = Install-Win32OpenSshStableMsi
-      if ($repairedSvc) {
-        $startedOk = Repair-OpenSshServerAndStart
+    $sshState = Get-OpenSshInstallationState
+    if ($sshState.HasDuplicate -or ($sshState.Port22OwnerName -and $sshState.Port22OwnerName -notmatch '^sshd$')) {
+      $startedOk = Resolve-DuplicateOpenSshConflict -ApproveRemoval:$AutoApprove
+    } elseif (-not $sshState.ServiceExists) {
+      $winNow = Get-WindowsInfo
+      if ($winNow.Arch -ne "arm64") {
+        $repairedSvc = Install-Win32OpenSshStableMsi
+        if ($repairedSvc) {
+          $startedOk = Repair-OpenSshServerAndStart
+        }
       }
+    } else {
+      Write-Warn "service sshd ($($sshState.ServiceBinPath)) มีอยู่แล้วแต่ยังสตาร์ตไม่สำเร็จ — ข้าม Win32-OpenSSH MSI เพื่อป้องกัน exit 1603 (ตรวจสอบ event log หรือสิทธิ์ ACL ของ C:\ProgramData\ssh)"
     }
   }
 
@@ -1207,6 +1354,70 @@ function Ensure-OpenSshServerInstalled {
   $st = if ($finalSvc) { $finalSvc.Status } else { "NotInstalled" }
   Write-Warn "OpenSSH Server (sshd) ยังไม่พร้อม (สถานะ: $st, Port 22: $portOpen)"
   return $false
+}
+
+function Resolve-DuplicateOpenSshConflict {
+  param([switch]$ApproveRemoval)
+  if (-not (Test-IsAdministrator)) { return $false }
+
+  $state = Get-OpenSshInstallationState
+  $port22Conflict = ($state.Port22OwnerName -and $state.Port22OwnerName -notmatch '^sshd$')
+  if (-not $state.HasDuplicate -and -not $port22Conflict) {
+    return $false
+  }
+
+  $desc = if ($state.HasDuplicate) {
+    "พบ OpenSSH ซ้ำซ้อน 2 ชุดบนเครื่อง (Inbox: $($state.InboxExe) และ Win32: $($state.Win32Exe)) ทำให้ service sshd ขัดแย้งกัน"
+  } else {
+    "พบโปรเซสอื่น ($($state.Port22OwnerName) PID $($state.Port22OwnerPid)) แย่งพอร์ต TCP 22 ของ sshd อยู่"
+  }
+  Write-Warn $desc
+
+  $confirmed = [bool]$ApproveRemoval
+  if (-not $confirmed) {
+    if ($NonInteractive) {
+      Write-Warn "ข้ามการลบ OpenSSH ซ้ำซ้อนในโหมด NonInteractive เนื่องจากยังไม่ได้รับการยืนยัน (-AutoApprove)"
+      return $false
+    }
+    $ans = (Read-Host "  พบ OpenSSH ซ้ำซ้อน/ชนกัน ต้องการลบชุดซ้ำซ้อนและเหลือเฉพาะ sshd ชุดหลักที่ทำงานได้จริงหรือไม่? [Y/n]").Trim().ToLower()
+    $confirmed = ($ans -ne "n")
+  }
+  if (-not $confirmed) {
+    Write-Info "ผู้ใช้เลือกไม่ลบ OpenSSH ซ้ำซ้อน — คงการตั้งค่าเดิมไว้"
+    return $false
+  }
+
+  $prevEap = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = "Continue"
+    Stop-StuckSshdService
+    Stop-Service -Name "sshd" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+
+    if ($state.HasDuplicate -and $state.HasInboxOpenSsh) {
+      # Keep clean Windows Inbox OpenSSH (C:\Windows\System32\OpenSSH\sshd.exe) and remove duplicate Win32-OpenSSH MSI/folder
+      $win32Dir = Split-Path -Parent $state.Win32Exe
+      $uninstScript = Join-Path $win32Dir "uninstall-sshd.ps1"
+      if (Test-Path $uninstScript) {
+        Write-Info "กำลังถอด service จากชุด Win32-OpenSSH ที่ซ้ำซ้อน..."
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $uninstScript 2>$null | Out-Null
+      }
+      # Re-point or recreate sshd service cleanly pointing to Windows Inbox sshd.exe
+      $svcNow = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+      if ($svcNow) {
+        & sc.exe config sshd binPath= "`"$($state.InboxExe)`"" start= auto 2>$null | Out-Null
+      } else {
+        & sc.exe create sshd binPath= "`"$($state.InboxExe)`"" start= auto DisplayName= "OpenSSH SSH Server" 2>$null | Out-Null
+      }
+      Write-Ok "ตั้งค่า service sshd ให้ใช้ชุดเดียวที่สะอาด ($($state.InboxExe)) เรียบร้อยแล้ว"
+    }
+  } catch {
+    Write-Warn "แก้ปัญหา OpenSSH ซ้ำซ้อนมีคำเตือน: $($_.Exception.Message)"
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+
+  return (Repair-OpenSshServerAndStart)
 }
 
 function Ensure-WindowsOpenSsh {
@@ -2397,6 +2608,270 @@ function Ensure-WindowsKioskStabilityTuning {
   }
 }
 
+function Invoke-CleanupConflicts {
+  param([switch]$Approve)
+  Write-Section "ตรวจสอบและปิดโปรแกรมแย่งพอร์ตกล้อง (Whitelisted Conflict Cleanup)"
+
+  # Strict allowlist ONLY — NEVER close unrelated Windows/system/user processes!
+  $allowedProcessNames = @(
+    "LumaBooth",
+    "dslrBooth",
+    "EOSUtility",
+    "EOSUtility2",
+    "EOSUtility3",
+    "CaptureOne",
+    "Lightroom",
+    "ms-teams",
+    "Teams"
+  )
+  $allowedLower = @{}
+  foreach ($n in $allowedProcessNames) { $allowedLower[$n.ToLower()] = $n }
+
+  $envMap = Parse-EnvFile $EnvFile
+  $dataDir = Resolve-BridgeDataDir -EnvMap $envMap
+  $backupFile = Join-Path $dataDir "startup-backup.json"
+
+  # 1. Scan running processes against strict allowlist
+  $foundProcs = New-Object System.Collections.Generic.List[object]
+  foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
+    $pName = [string]$p.ProcessName
+    if ($pName -and $allowedLower.ContainsKey($pName.ToLower())) {
+      $foundProcs.Add([pscustomobject]@{ Name = $pName; Id = [int]$p.Id; Proc = $p })
+    }
+  }
+
+  # 2. Scan HKCU/HKLM Run keys for whitelisted startup entries ONLY
+  $startupKeys = @(
+    @{ Hive = "HKCU"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" },
+    @{ Hive = "HKLM"; Path = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run" },
+    @{ Hive = "HKLM"; Path = "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run" }
+  )
+  $foundStartup = New-Object System.Collections.Generic.List[object]
+  $startupRegex = "(?i)\b(LumaBooth|dslrBooth|EOSUtility|EOS Utility|CaptureOne|Lightroom|ms-teams|Teams)\b"
+  foreach ($sk in $startupKeys) {
+    if (-not (Test-Path $sk.Path)) { continue }
+    try {
+      $props = Get-ItemProperty -Path $sk.Path -ErrorAction SilentlyContinue
+      if ($props) {
+        foreach ($prop in $props.PSObject.Properties) {
+          if ($prop.Name -in @("PSPath", "PSParentPath", "PSChildName", "PSDrive", "PSProvider")) { continue }
+          $valStr = [string]$prop.Value
+          if (($prop.Name -match $startupRegex) -or ($valStr -match $startupRegex)) {
+            $matchedApp = if ($Matches[1]) { [string]$Matches[1] } else { [string]$prop.Name }
+            $foundStartup.Add([pscustomobject]@{
+              hive      = $sk.Hive
+              keyPath   = $sk.Path
+              valueName = [string]$prop.Name
+              valueData = $valStr
+              appName   = $matchedApp
+            })
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if ($foundProcs.Count -eq 0 -and $foundStartup.Count -eq 0) {
+    Write-Ok "ไม่พบโปรแกรมแย่งพอร์ตกล้อง (LumaBooth/dslrBooth/EOSUtility/Lightroom/CaptureOne/Teams) กำลังทำงานหรืออยู่ใน Startup"
+    $resClean = @{
+      ok      = $true
+      summary = "ไม่พบโปรแกรมแย่งพอร์ตกล้องกำลังทำงานอยู่"
+      details = @{ closedProcesses = @(); disabledStartup = @(); backupFile = $backupFile }
+    } | ConvertTo-Json -Depth 5 -Compress
+    Write-BootstrapLine "__PB_CMD_RESULT__:$resClean"
+    return $true
+  }
+
+  $procSummary = ($foundProcs | ForEach-Object { "$($_.Name) PID $($_.Id)" }) -join ", "
+  $startupSummary = ($foundStartup | ForEach-Object { "$($_.hive)\$($_.valueName)" }) -join ", "
+  if ($procSummary) { Write-Warn "พบโปรแกรมแย่งพอร์ตกล้องกำลังทำงาน: $procSummary" }
+  if ($startupSummary) { Write-Warn "พบรายการเปิดอัตโนมัติ (Startup) ของโปรแกรมแย่งกล้อง: $startupSummary" }
+
+  $shouldProceed = [bool]($Approve -or $AutoApprove)
+  if (-not $shouldProceed) {
+    if ($NonInteractive) {
+      Write-Info "ข้ามการปิดโปรแกรมแย่งกล้องในโหมด NonInteractive (ต้องยืนยันด้วย -AutoApprove)"
+      return $false
+    }
+    $label = if ($procSummary) { $procSummary } else { $startupSummary }
+    $ans = (Read-Host "  Found conflicting apps ($label). Close them and disable their auto-start so Photo Booth has full camera access? [Y/n]").Trim().ToLower()
+    $shouldProceed = ($ans -ne "n")
+  }
+
+  if (-not $shouldProceed) {
+    Write-Info "ผู้ใช้เลือกไม่ปิดโปรแกรมแย่งกล้อง — คงการทำงานเดิมไว้"
+    $resSkip = @{
+      ok      = $true
+      summary = "ผู้ใช้ยกเลิกการปิดโปรแกรมแย่งกล้อง"
+      details = @{ skipped = $true; detectedProcesses = $procSummary }
+    } | ConvertTo-Json -Depth 5 -Compress
+    Write-BootstrapLine "__PB_CMD_RESULT__:$resSkip"
+    return $false
+  }
+
+  # 3. Gracefully close, then Stop-Process -Force ONLY allowlisted PIDs
+  $closedList = New-Object System.Collections.Generic.List[string]
+  foreach ($item in $foundProcs) {
+    if (-not $allowedLower.ContainsKey($item.Name.ToLower())) { continue }
+    try {
+      try { $item.Proc.CloseMainWindow() | Out-Null } catch {}
+    } catch {}
+  }
+  if ($foundProcs.Count -gt 0) { Start-Sleep -Milliseconds 1500 }
+  foreach ($item in $foundProcs) {
+    if (-not $allowedLower.ContainsKey($item.Name.ToLower())) { continue }
+    try {
+      $still = Get-Process -Id $item.Id -ErrorAction SilentlyContinue
+      if ($still -and $allowedLower.ContainsKey($still.ProcessName.ToLower())) {
+        Stop-Process -Id $item.Id -Force -ErrorAction SilentlyContinue
+      }
+      $closedList.Add("$($item.Name) (PID $($item.Id))")
+      Write-Ok "ปิดโปรแกรม $($item.Name) (PID $($item.Id)) เรียบร้อยแล้ว"
+    } catch {
+      Write-Warn "ปิดโปรแกรม $($item.Name) (PID $($item.Id)) ไม่สำเร็จ: $($_.Exception.Message)"
+    }
+  }
+
+  # 4. Back up whitelisted startup entries to data/bridge/startup-backup.json BEFORE removing
+  $disabledList = New-Object System.Collections.Generic.List[string]
+  if ($foundStartup.Count -gt 0) {
+    try {
+      if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+      $existingEntries = New-Object System.Collections.Generic.List[object]
+      if (Test-Path $backupFile) {
+        try {
+          $prevJson = Get-Content -Path $backupFile -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($prevJson -and $prevJson.entries) {
+            foreach ($e in @($prevJson.entries)) { $existingEntries.Add($e) }
+          }
+        } catch {}
+      }
+      $nowTs = (Get-Date).ToUniversalTime().ToString("o")
+      foreach ($s in $foundStartup) {
+        $existingEntries.Add([pscustomobject]@{
+          hive       = $s.hive
+          keyPath    = $s.keyPath
+          valueName  = $s.valueName
+          valueData  = $s.valueData
+          appName    = $s.appName
+          backedUpAt = $nowTs
+        })
+      }
+      $backupObj = [pscustomobject]@{
+        updatedAt = $nowTs
+        entries   = @($existingEntries)
+      }
+      Write-Utf8NoBom $backupFile ($backupObj | ConvertTo-Json -Depth 6)
+      Write-Ok "สำรองรายการ Startup เดิมไว้ที่ $backupFile เรียบร้อยแล้ว (กู้คืนได้ 100%)"
+
+      foreach ($s in $foundStartup) {
+        try {
+          Remove-ItemProperty -Path $s.keyPath -Name $s.valueName -ErrorAction Stop
+          $disabledList.Add("$($s.hive)\$($s.valueName)")
+          Write-Ok "ปิด Auto-Start ของ $($s.valueName) ($($s.hive)) เรียบร้อยแล้ว"
+        } catch {
+          Write-Warn "ไม่สามารถลบ Startup $($s.hive)\$($s.valueName) ได้ (HKLM ต้องใช้สิทธิ์ Admin): $($_.Exception.Message)"
+        }
+      }
+    } catch {
+      Write-Warn "สำรองรายการ Startup ไม่สำเร็จ — ยกเลิกการลบ Startup เพื่อความปลอดภัย: $($_.Exception.Message)"
+    }
+  }
+
+  # 5. Re-check digiCamControl (127.0.0.1:5513) to verify camera access is healthy
+  $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"].Trim().TrimEnd("/") } else { "http://127.0.0.1:5513" }
+  $dccOk = $false
+  $dccCameras = @()
+  try {
+    $r = Invoke-WebRequest -Uri "$dslrUrl/?slc=list&param1=cameras" -UseBasicParsing -TimeoutSec 4
+    if ($r.StatusCode -eq 200) {
+      $dccOk = $true
+      $dccCameras = @(($r.Content -split "`r?`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne "-" })
+    }
+  } catch {
+    $dccOk = Ensure-DigiCamControlRunning $envMap
+  }
+
+  $sumText = "ปิดโปรแกรมแย่งกล้อง $($closedList.Count) ตัว, ปิด Startup $($disabledList.Count) รายการ" + $(if ($dccOk) { " (digiCamControl 5513 พร้อมใช้งาน)" } else { "" })
+  Write-Ok $sumText
+  $resPayload = @{
+    ok      = $true
+    summary = $sumText
+    details = @{
+      closedProcesses = @($closedList)
+      disabledStartup = @($disabledList)
+      backupFile      = $backupFile
+      dccReachable    = $dccOk
+      dccCameras      = @($dccCameras)
+    }
+  } | ConvertTo-Json -Depth 6 -Compress
+  Write-BootstrapLine "__PB_CMD_RESULT__:$resPayload"
+  return $true
+}
+
+function Invoke-RepairSsh {
+  Write-Section "ซ่อมแซม OpenSSH Server (พอร์ต 22) และ PhotoBooth-RemoteSSH อัตโนมัติ"
+  $ok = $false
+  $errText = ""
+  try {
+    $ok = [bool](Ensure-WindowsOpenSsh)
+  } catch {
+    $errText = $_.Exception.Message
+    Write-Warn "Ensure-WindowsOpenSsh มีคำเตือน: $errText"
+  }
+
+  # Restart PhotoBooth-RemoteSSH task if registered so Cloudflare tunnel reconnects to healthy port 22
+  try {
+    $task = Get-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+    if ($task) {
+      Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+    }
+  } catch {}
+
+  $finalState = Get-OpenSshInstallationState
+  $port22 = Test-LocalSshPort22
+  $repaired = [bool]($finalState.ServiceStatus -eq "Running" -and $port22)
+  $sumText = if ($repaired) {
+    "ซ่อม OpenSSH Server สำเร็จ: sshd Running + Port 22 LISTENING ($($finalState.ServiceBinPath))"
+  } else {
+    "OpenSSH Server ยังไม่พร้อม (Status=$($finalState.ServiceStatus), Port22=$port22$(if ($errText) { ", $errText" } else { "" }))"
+  }
+  if ($repaired) { Write-Ok $sumText } else { Write-Warn $sumText }
+
+  $resPayload = @{
+    ok      = $repaired
+    summary = $sumText
+    details = @{
+      serviceStatus   = $finalState.ServiceStatus
+      serviceBinPath  = $finalState.ServiceBinPath
+      port22Listening = $port22
+      hasDuplicate    = $finalState.HasDuplicate
+    }
+  } | ConvertTo-Json -Depth 5 -Compress
+  Write-BootstrapLine "__PB_CMD_RESULT__:$resPayload"
+  return $repaired
+}
+
+function Invoke-RestartKiosk {
+  Write-Section "รีสตาร์ต Booth Bridge และหน้าจอ Kiosk (คง PhotoBooth-RemoteSSH 24/7 ไว้)"
+  Invoke-StopAll
+  Start-Sleep -Seconds 2
+  $startBat = Join-Path $RepoRoot "Start-PhotoBooth.bat"
+  $selfScript = Join-Path $RepoRoot "scripts\windows-bootstrap.ps1"
+  if (Test-Path $startBat) {
+    Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$startBat`"" -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
+  } else {
+    Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$selfScript`"", "-Action", "Start" -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
+  }
+  $resPayload = @{
+    ok      = $true
+    summary = "สั่งรีสตาร์ต Booth Bridge และหน้าจอ Kiosk เรียบร้อยแล้ว (PhotoBooth-RemoteSSH ยังทำงานปกติ)"
+    details = @{ preservedRemoteSsh = $true }
+  } | ConvertTo-Json -Depth 4 -Compress
+  Write-BootstrapLine "__PB_CMD_RESULT__:$resPayload"
+  return $true
+}
+
 function Invoke-ProvisionAll {
   Write-Section "Photo Booth Studio — One-Click ProvisionAll (ติดตั้งครบทุกบริการแบบ Idempotent)"
 
@@ -2506,6 +2981,13 @@ BOOTH_BUNDLE_URL=
     Invoke-InstallAutoStart -ForceEnable -SkipRemoteSsh
   } catch {
     Write-Warn "ตั้งค่า Kiosk Auto-Start มีคำเตือน: $($_.Exception.Message)"
+  }
+
+  # Step 5b: Interactive whitelisted camera-conflict cleanup (asks confirmation before closing LumaBooth/dslrBooth/etc.)
+  try {
+    Invoke-CleanupConflicts | Out-Null
+  } catch {
+    Write-Warn "ตรวจ/ปิดโปรแกรมแย่งกล้องมีคำเตือน: $($_.Exception.Message)"
   }
 
   # Step 6: Full-System Hardware & Readiness Audit (Scorecard + JSON report to Central)
@@ -2690,6 +3172,9 @@ try {
     "InstallAutoStart" { Invoke-InstallAutoStart }
     "InstallRemoteSsh" { Invoke-InstallRemoteSsh }
     "ProvisionAll"     { Invoke-ProvisionAll }
+    "CleanupConflicts" { Invoke-CleanupConflicts -Approve:$AutoApprove }
+    "RepairSsh"        { Invoke-RepairSsh }
+    "RestartKiosk"     { Invoke-RestartKiosk }
     "SetupCustomerCF"  { Invoke-SetupCustomerCloudflare }
     "Stop"             { Invoke-StopAll }
   }

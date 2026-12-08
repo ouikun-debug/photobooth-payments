@@ -13,13 +13,16 @@ import {
   Wrench,
 } from 'lucide-react';
 import { adminApi } from '../api';
+import { RemoteRemediationBar } from './RemoteRemediationBar';
 import { formatDateTimeTh, localDateInputValue } from '../../../shared/format';
 import type {
   AlertConfigResponse,
   BoothEventRecord,
   BoothIncident,
+  DiagnosticScorecardReport,
   FunnelSummary,
   HardwareInventoryReport,
+  RemoteCommandRecord,
 } from '../../../shared/types';
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
@@ -52,7 +55,9 @@ interface BoothSimple {
     printerReady?: boolean;
     bridgeVersion?: string;
     hardwareInventory?: HardwareInventoryReport;
+    lastDiagnostics?: DiagnosticScorecardReport;
   } | null;
+  latestRemoteCommand?: RemoteCommandRecord | null;
 }
 
 export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: number) => void }) {
@@ -586,6 +591,20 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
                         : 'ยังไม่ได้รับผลสแกนจากตู้นี้ (รออัปเดต/รีสตาร์ท Bridge)'}
                     </span>
                   </div>
+
+                  <RemoteRemediationBar
+                    boothId={booth.id}
+                    boothName={booth.name}
+                    latestCommand={booth.latestRemoteCommand}
+                    lastDiagnostics={booth.hardwareStatus?.lastDiagnostics}
+                    onCommandQueued={(cmd) => {
+                      setBooths((prev) =>
+                        prev.map((item) =>
+                          item.id === booth.id ? { ...item, latestRemoteCommand: cmd } : item,
+                        ),
+                      );
+                    }}
+                  />
 
                   {!inv ? (
                     <div className="muted" style={{ fontSize: 13 }}>

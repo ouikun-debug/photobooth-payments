@@ -15,17 +15,20 @@ import {
 } from 'lucide-react';
 import { adminApi, uploadBrandAsset } from '../api';
 import { CfTunnelBadge } from './CfTunnelBadge';
+import { RemoteRemediationBar } from './RemoteRemediationBar';
 import { readFileAsDataUrl } from '../../../shared/format';
 import { getContrastTextColor, KIOSK_THEME_PRESETS, resolveKioskUi } from '../../../shared/kioskThemes';
 import type {
   AuthRole,
   BoothConfig,
   CloudflareTunnelStatus,
+  DiagnosticScorecardReport,
   KioskButtonStyle,
   KioskFontStyle,
   KioskLayoutOrientation,
   KioskThemePreset,
   KioskUiConfig,
+  RemoteCommandRecord,
 } from '../../../shared/types';
 
 interface BoothRecord {
@@ -44,7 +47,9 @@ interface BoothRecord {
     printerReady?: boolean;
     bridgeVersion?: string;
     cloudflareTunnel?: CloudflareTunnelStatus;
+    lastDiagnostics?: DiagnosticScorecardReport;
   };
+  latestRemoteCommand?: RemoteCommandRecord | null;
 }
 
 export function BoothsBrandingTab({ role }: { role: AuthRole }) {
@@ -340,6 +345,16 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
                   </span>
                 </div>
                 <CfTunnelBadge cf={b.hardwareStatus?.cloudflareTunnel} />
+                <RemoteRemediationBar
+                  boothId={b.id}
+                  boothName={b.name}
+                  latestCommand={b.latestRemoteCommand}
+                  lastDiagnostics={b.hardwareStatus?.lastDiagnostics}
+                  onCommandQueued={() => {
+                    setNotice(`ส่งคำสั่งซ่อมบำรุงไปยังเครื่อง ${b.name} เรียบร้อยแล้ว (รอตู้รับคำสั่งในรอบ Heartbeat ถัดไป)`);
+                    void loadAll();
+                  }}
+                />
                 <div className="row">
                   <button
                     type="button"

@@ -16,16 +16,34 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.21` Live** | **True One-Click Windows Booth Installer (`-Action ProvisionAll` + `Setup-OneClick.bat`)** (UAC handoff, `sshd`+Port 22+Support Public Keys, `digiCamControl` auto-install+`5513`+`StartMinimized`, `PhotoBooth-RemoteSSH`, Power Plan High Performance + ปิด USB Selective Suspend) + **Full System Diagnostic Engine (`Invoke-Doctor` + `evaluateDiagnosticScorecard` + `POST /api/booths/:id/diagnostics`)** |
-| **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **54 / 54 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (54 suites), Vite build (Admin + Kiosk) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.22` Live** | **Safe Conflict Cleanup (`Invoke-CleanupConflicts` + `startup-backup.json`)**, **Smart OpenSSH Conflict Resolution & `StartPending` Auto-Repair (กัน MSI exit `1603`)**, และ **Admin-Confirmed Remote Remediation** ผ่าน Heartbeat (`close_camera_conflicts`, `repair_ssh`, `restart_kiosk`) ทำงานได้แม้ SSH เข้าไม่ได้ |
+| **SQLite Schema Version** | **`PRAGMA user_version = 8`** | WAL mode, Foreign Keys ON, Migration v8 (เพิ่มตาราง `booth_remote_commands` สำหรับคิวคำสั่งซ่อมบำรุงระยะไกลที่อนุญาตเฉพาะรายการพร้อม Audit Trail และ State Machine) |
+| **Automated Test Suite** | 🟢 **59 / 59 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (59 suites), Vite build (Admin + Kiosk) + ตรวจ Browser Desktop & iPhone (`390×844`) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.21` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อม `Setup-OneClick.bat`, `-Action ProvisionAll`, และ Full System Diagnostic Engine |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.22` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อม Safe Conflict Cleanup, OpenSSH Auto-Repair และ Remote Remediation |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.22` Safe Conflict Cleanup, OpenSSH Auto-Repair (กัน MSI `1603` + กู้ `StartPending`), และ Admin-Confirmed Remote Remediation ผ่าน Heartbeat
+**หัวข้อ:** แก้ปัญหาจริงที่พบหน้างานบนตู้ `columbo` (`LHOB PHON`, v1.2.21): `LumaBooth (PID 1736)` แย่งพอร์ต Canon EOS, `sshd` ค้าง `StartPending` และรัน Win32-OpenSSH MSI ซ้ำชน Windows Inbox OpenSSH ได้ `exit 1603`, รวมถึงซ่อมเครื่องตู้จากหน้า Admin Dashboard ได้ทันทีแม้ SSH เข้าไม่ได้
+- **Whitelisted Conflict Cleanup (`scripts/windows-bootstrap.ps1`, `src/bridge/remote-commands.mjs`)**:
+  - เพิ่ม `Invoke-CleanupConflicts` (`-Action CleanupConflicts`, รองรับ `-AutoApprove` หรือถามยืนยัน `[Y/n]` ในโหมด Interactive) จำกัดเฉพาะ Allowlist (`LumaBooth`, `dslrBooth`, `EOSUtility`, `EOSUtility2`, `EOSUtility3`, `CaptureOne`, `Lightroom`, `ms-teams`, `Teams`) เท่านั้น ห้ามปิดโปรเซสระบบอื่นเด็ดขาด
+  - สำรองรายการ `HKCU`/`HKLM Run` เดิมลง **`data/bridge/startup-backup.json`** ก่อนลบจาก Auto-Start (กู้คืนได้ 100%) และตรวจ `digiCamControl` (`127.0.0.1:5513`) ซ้ำทันทีหลังปิด
+- **Smart OpenSSH Conflict Resolution & `StartPending` Auto-Repair (`scripts/windows-bootstrap.ps1`)**:
+  - เพิ่ม `Get-OpenSshInstallationState` ตรวจ `Get-Service sshd` + `sc.exe qc sshd` (`BINARY_PATH_NAME`) + `C:\Windows\System32\OpenSSH\sshd.exe` (Inbox) และ `C:\Program Files\OpenSSH\sshd.exe` (Win32) **ห้ามรัน Win32-OpenSSH MSI ทับ `sshd` ที่มีอยู่แล้ว** (ปิดบั๊ก MSI exit `1603`)
+  - เพิ่ม `Stop-StuckSshdService`: กู้ `sshd` ที่ค้าง `StartPending`/`StopPending` อัตโนมัติด้วย `sc.exe queryex sshd` → `Stop-Process -Id <pid> -Force` → รอ 2 วินาที → `Start-Service sshd`, ซ่อม `sshd_config` (`sshd -t`) + ล็อก ACL `ssh_host_*_key` และ `administrators_authorized_keys` โดยไม่ลบคีย์ผู้ใช้เดิม
+  - เพิ่ม `Resolve-DuplicateOpenSshConflict` (ถามยืนยันก่อนถอด OpenSSH ซ้ำซ้อน) และ `-Action RepairSsh` + `-Action RestartKiosk` (เรียก `Invoke-StopAll` โดยคง `PhotoBooth-RemoteSSH` 24/7 ไว้เสมอ)
+- **Central Server & SQLite Migration v8 (`src/server/db.mjs`, `src/server/defaults.mjs`, `src/server/routes/admin.mjs`, `src/server/routes/booth.mjs`)**:
+  - เพิ่มตาราง `booth_remote_commands` (`PRAGMA user_version = 8`) จำกัดเฉพาะ 3 คำสั่ง Whitelist (`close_camera_conflicts`, `repair_ssh`, `restart_kiosk`) ห้ามส่ง arbitrary shell command
+  - เพิ่ม `POST /api/admin/booths/:id/remote-command` (บังคับ `confirmed: true` + RBAC isolation + Audit Log `remote_command_queued` ใน `booth_events`), `GET /api/admin/booths/:id/remote-commands`, ส่ง `pendingRemoteCommand` ผ่าน `POST /api/booths/:boothId/heartbeat`, และรับผลผ่าน `POST /api/booths/:boothId/remote-commands/:commandId/result`
+- **Booth Bridge & Admin Dashboard (`src/bridge/remote-commands.mjs`, `src/bridge/index.mjs`, `web/admin/src/components/RemoteRemediationBar.tsx`, `BoothsBrandingTab.tsx`, `AlertsLogsTab.tsx`, `web/shared/types.ts`)**:
+  - รันคำสั่งซ่อมบำรุงใน Bridge ด้วย **`detached: false`** + `windowsHide: true` และรายงาน `{ ok, summary, details }` กลับ Central อัตโนมัติ
+  - เพิ่มปุ่ม **"ปิดโปรแกรมแย่งกล้อง"**, **"ซ่อม OpenSSH (พอร์ต 22)"**, และ **"รีสตาร์ท Kiosk"** พร้อม **Confirmation Modal** อธิบายผลกระทบและแสดงสถานะคำสั่ง + Doctor Scorecard ทั้งบนการ์ดเครื่องบูธ (`BoothsBrandingTab`) และหน้าตรวจฮาร์ดแวร์ (`AlertsLogsTab`)
+- **Automated Tests & UI Verification (`tests/remote-remediation.test.mjs`, `tests/pricing-and-bridge.test.mjs`)**:
+  - เพิ่ม 5 ชุดทดสอบใหม่ครอบคลุม Allowlist filter, `startup-backup.json`, Bridge runner (`detached: false`, reject non-whitelisted), End-to-End Central API + RBAC + Audit Trail + State Machine, และ PowerShell invariants (`1603` guard, `StartPending` recovery, `Invoke-CleanupConflicts`) (รวม **59 / 59 ผ่านทั้งหมด**) พร้อมตรวจ Admin UI ใน Headless Browser ทั้ง Desktop (`1280×800`) และ iPhone (`390×844`)
 
 ### 2026-12-08 — `v1.2.21` True One-Click Windows Booth Installer (`-Action ProvisionAll` + `Setup-OneClick.bat`) & Full System Diagnostic Engine (`Doctor` Scorecard + `POST /api/booths/:id/diagnostics`)
 **หัวข้อ:** ติดตั้งเครื่องตู้ Windows 10/11 ใหม่ครบทุกองค์ประกอบในคลิกเดียว/คำสั่งเดียวแบบ Idempotent พร้อมเครื่องมือตรวจสุขภาพเครื่องตู้เต็มระบบ (`PASS | WARN | FAIL`) ที่รายงานผลกลับ Admin Dashboard อัตโนมัติ

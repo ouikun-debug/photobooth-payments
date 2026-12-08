@@ -428,6 +428,23 @@ export function createBoothRouter({
 
     const pendingUpdate = Boolean(req.booth.target_release_id);
     const maintenance = resolveBoothMaintenance(db, req.booth);
+
+    // Expire stale queued/running remote commands (>15m) and surface oldest queued command to Booth Bridge
+    const staleCmdCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    db.prepare(
+      `UPDATE booth_remote_commands
+       SET status = 'failed', result_ok = 0, summary = 'หมดเวลารอตู้ดำเนินการ (เกิน 15 นาที)', completed_at = ?
+       WHERE booth_id = ? AND status IN ('queued', 'running') AND created_at < ?`,
+    ).run(nowIso(), req.booth.id, staleCmdCutoff);
+
+    const queuedCmd = db
+      .prepare(
+        `SELECT id, command, created_at FROM booth_remote_commands
+         WHERE booth_id = ? AND status = 'queued'
+         ORDER BY created_at ASC LIMIT 1`,
+      )
+      .get(req.booth.id);
+
     return res.json({
       ok: true,
       serverTime: nowIso(),
@@ -436,6 +453,113 @@ export function createBoothRouter({
       targetReleaseId: req.booth.target_release_id || null,
       emergencyUpdate: Boolean(req.booth.target_release_emergency),
       maintenance,
+      pendingRemoteCommand: queuedCmd
+        ? { id: queuedCmd.id, command: queuedCmd.command, createdAt: queuedCmd.created_at }
+        : null,
+    });
+  });
+
+  // --- Remote Remediation Command Result Reporting (Authenticated Booth Only) ---
+  router.post('/remote-commands/:commandId/result', (req, res) => {
+    const commandId = String(req.params.commandId || '').trim();
+    const existing = db
+      .prepare(`SELECT * FROM booth_remote_commands WHERE id = ? AND booth_id = ?`)
+      .get(commandId, req.booth.id);
+    if (!existing) {
+      return res.status(404).json({ error: 'remote_command_not_found' });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const status = String(body.status || '').trim();
+    if (!['running', 'succeeded', 'failed'].includes(status)) {
+      return res.status(400).json({ error: 'invalid_remote_command_status' });
+    }
+
+    const now = nowIso();
+    const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 500) : '';
+    const detailsObj = body.details && typeof body.details === 'object' ? body.details : {};
+    const detailsJson = JSON.stringify(detailsObj).slice(0, 8192);
+
+    if (status === 'running') {
+      const upd = db
+        .prepare(
+          `UPDATE booth_remote_commands
+           SET status = 'running', started_at = COALESCE(started_at, ?), summary = CASE WHEN ? != '' THEN ? ELSE summary END
+           WHERE id = ? AND booth_id = ? AND status = 'queued'`,
+        )
+        .run(now, summary, summary, commandId, req.booth.id);
+      if (upd.changes === 0 && existing.status !== 'running') {
+        return res.status(409).json({ error: 'remote_command_already_completed', status: existing.status });
+      }
+      return res.json({ ok: true, id: commandId, status: 'running' });
+    }
+
+    const resultOk = status === 'succeeded' ? (body.ok === false ? 0 : 1) : 0;
+    const finalStatus = resultOk ? 'succeeded' : 'failed';
+
+    const updateTx = db.transaction(() => {
+      const upd = db
+        .prepare(
+          `UPDATE booth_remote_commands
+           SET status = ?, result_ok = ?, summary = ?, details_json = ?,
+               started_at = COALESCE(started_at, ?), completed_at = ?
+           WHERE id = ? AND booth_id = ? AND status IN ('queued', 'running')`,
+        )
+        .run(finalStatus, resultOk, summary, detailsJson, now, now, commandId, req.booth.id);
+      if (upd.changes === 0) return false;
+
+      const eventCode = finalStatus === 'succeeded' ? 'remote_command_succeeded' : 'remote_command_failed';
+      const eventSeverity = finalStatus === 'succeeded' ? 'info' : 'error';
+      const eventMsg = `คำสั่งระยะไกล ${existing.command} ${finalStatus === 'succeeded' ? 'สำเร็จ' : 'ล้มเหลว'}${summary ? `: ${summary}` : ''}`;
+
+      if (alertEngine) {
+        alertEngine.recordBoothEvent({
+          boothId: req.booth.id,
+          ownerId: req.booth.owner_id || null,
+          boothName: req.booth.name,
+          category: 'system',
+          severity: eventSeverity,
+          code: eventCode,
+          message: eventMsg,
+          metadata: { commandId, command: existing.command, ok: Boolean(resultOk), details: detailsObj },
+        });
+      } else {
+        db.prepare(
+          `INSERT INTO booth_events
+            (id, booth_id, owner_id, category, severity, code, message, order_id, metadata_json, occurred_at, received_at)
+           VALUES (?, ?, ?, 'system', ?, ?, ?, NULL, ?, ?, ?)`,
+        ).run(
+          crypto.randomUUID(),
+          req.booth.id,
+          req.booth.owner_id || null,
+          eventSeverity,
+          eventCode,
+          eventMsg,
+          JSON.stringify({
+            commandId,
+            command: existing.command,
+            ok: Boolean(resultOk),
+            details: detailsObj,
+          }),
+          now,
+          now,
+        );
+      }
+      return true;
+    });
+
+    const updated = updateTx();
+    if (!updated) {
+      return res.status(409).json({ error: 'remote_command_already_completed', status: existing.status });
+    }
+
+    return res.json({
+      ok: true,
+      id: commandId,
+      command: existing.command,
+      status: finalStatus,
+      resultOk: Boolean(resultOk),
+      summary,
     });
   });
 

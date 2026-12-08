@@ -468,6 +468,40 @@ export function migrateDatabase(db) {
 
     runMigrationV7();
   }
+
+  if (currentVersion < 8) {
+    const runMigrationV8 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS booth_remote_commands (
+          id TEXT PRIMARY KEY,
+          booth_id TEXT NOT NULL REFERENCES booths(id) ON DELETE CASCADE,
+          owner_id TEXT REFERENCES owners(id) ON DELETE SET NULL,
+          command TEXT NOT NULL CHECK (command IN ('close_camera_conflicts', 'repair_ssh', 'restart_kiosk')),
+          requested_by_role TEXT NOT NULL DEFAULT 'superadmin',
+          requested_by_label TEXT NOT NULL DEFAULT 'admin',
+          confirmed INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+          result_ok INTEGER,
+          summary TEXT NOT NULL DEFAULT '',
+          details_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          started_at TEXT,
+          completed_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_booth_remote_commands_booth_created
+          ON booth_remote_commands(booth_id, created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_booth_remote_commands_pending
+          ON booth_remote_commands(booth_id, created_at ASC)
+          WHERE status IN ('queued', 'running');
+      `);
+
+      db.pragma('user_version = 8');
+    });
+
+    runMigrationV8();
+  }
 }
 
 export const DEFAULT_EMERGENCY_MAINTENANCE = {

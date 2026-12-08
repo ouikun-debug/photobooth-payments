@@ -203,6 +203,16 @@ export function deepMerge(base, override) {
   return out;
 }
 
+export const ALLOWED_REMOTE_COMMANDS = Object.freeze([
+  'close_camera_conflicts',
+  'repair_ssh',
+  'restart_kiosk',
+]);
+
+export function isAllowedRemoteCommand(command) {
+  return typeof command === 'string' && ALLOWED_REMOTE_COMMANDS.includes(command);
+}
+
 export function mergeBoothConfig(globalConfig, boothOverride) {
   return deepMerge(deepMerge(DEFAULT_BOOTH_CONFIG, globalConfig || {}), boothOverride || {});
 }

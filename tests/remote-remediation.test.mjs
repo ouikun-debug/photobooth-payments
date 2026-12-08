@@ -1,0 +1,475 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { openDatabase } from '../src/server/db.mjs';
+import { createMediaStore } from '../src/server/storage.mjs';
+import { createAlertEngine } from '../src/server/alerts.mjs';
+import { createApp } from '../src/server/app.mjs';
+import { sha256 } from '../src/server/auth.mjs';
+import {
+  ALLOWED_CONFLICT_PROCESSES,
+  ALLOWED_REMOTE_COMMANDS,
+  backupStartupEntries,
+  createRemoteCommandRunner,
+  filterWhitelistedConflictProcesses,
+  parseStructuredCommandResult,
+} from '../src/bridge/remote-commands.mjs';
+
+const ADMIN_TOKEN = 'remote-remediation-admin-token-0123456789abc';
+
+async function startServer(app) {
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  return { server, baseUrl: `http://127.0.0.1:${addr.port}` };
+}
+
+test('filterWhitelistedConflictProcesses allows ONLY known camera conflict apps and rejects all unrelated processes', () => {
+  assert.deepEqual(
+    [...ALLOWED_CONFLICT_PROCESSES],
+    [
+      'LumaBooth',
+      'dslrBooth',
+      'EOSUtility',
+      'EOSUtility2',
+      'EOSUtility3',
+      'CaptureOne',
+      'Lightroom',
+      'ms-teams',
+      'Teams',
+    ],
+  );
+
+  const { allowed, rejected } = filterWhitelistedConflictProcesses([
+    { processName: 'LumaBooth', pid: 1736 },
+    { processName: 'dslrBooth.exe', pid: 2201 },
+    { processName: 'EOSUtility3', pid: 3100 },
+    { processName: 'ms-teams', pid: 4004 },
+    { processName: 'explorer', pid: 500 },
+    { processName: 'sshd', pid: 600 },
+    { processName: 'cloudflared', pid: 700 },
+    { processName: 'node', pid: 800 },
+    { processName: 'CameraControl', pid: 900 },
+    { processName: 'svchost.exe', pid: 1000 },
+  ]);
+
+  assert.deepEqual(
+    allowed.map((p) => `${p.processName}:${p.pid}`),
+    ['LumaBooth:1736', 'dslrBooth:2201', 'EOSUtility3:3100', 'ms-teams:4004'],
+  );
+  assert.deepEqual(
+    rejected.map((p) => p.processName),
+    ['explorer', 'sshd', 'cloudflared', 'node', 'CameraControl', 'svchost.exe'],
+  );
+  assert.ok(rejected.every((p) => p.reason === 'not_in_allowlist'));
+});
+
+test('backupStartupEntries writes reversible startup-backup.json and preserves prior entries idempotently', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-startup-backup-'));
+  const backupPath = path.join(tmpDir, 'data', 'bridge', 'startup-backup.json');
+  try {
+    const first = backupStartupEntries(
+      backupPath,
+      [
+        {
+          hive: 'HKCU',
+          keyPath: 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run',
+          valueName: 'LumaBooth',
+          valueData: '"C:\\Program Files\\LumaBooth\\LumaBooth.exe"',
+          appName: 'LumaBooth',
+        },
+      ],
+      '2026-12-08T10:00:00.000Z',
+    );
+    assert.equal(fs.existsSync(backupPath), true);
+    assert.equal(first.entries.length, 1);
+
+    const second = backupStartupEntries(
+      backupPath,
+      [
+        {
+          hive: 'HKLM',
+          keyPath: 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run',
+          valueName: 'EOSUtility',
+          valueData: '"C:\\Program Files (x86)\\Canon\\EOS Utility\\EOSUtility.exe"',
+          appName: 'EOSUtility',
+        },
+      ],
+      '2026-12-08T10:05:00.000Z',
+    );
+    assert.equal(second.entries.length, 2);
+
+    const rawBuf = fs.readFileSync(backupPath);
+    assert.equal(rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf, false);
+    const parsed = JSON.parse(rawBuf.toString('utf8'));
+    assert.equal(parsed.entries.length, 2);
+    assert.equal(parsed.entries[0].valueName, 'LumaBooth');
+    assert.equal(parsed.entries[1].valueName, 'EOSUtility');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createRemoteCommandRunner rejects non-whitelisted commands, uses detached:false, and reports structured results', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-remote-runner-'));
+  fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'scripts', 'windows-bootstrap.ps1'), '# mock', 'utf8');
+
+  const spawns = [];
+  const reports = [];
+  const mockSpawn = (cmd, args, opts) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    spawns.push({ cmd, args, opts, child });
+    queueMicrotask(() => {
+      child.stdout.emit(
+        'data',
+        'log line\n__PB_CMD_RESULT__:{"ok":true,"summary":"ปิด LumaBooth (PID 1736) สำเร็จ","details":{"closedProcesses":["LumaBooth (PID 1736)"]}}\n',
+      );
+      child.emit('exit', 0, null);
+    });
+    return child;
+  };
+
+  try {
+    const runner = createRemoteCommandRunner({
+      repoRoot: tmpDir,
+      platform: 'win32',
+      spawnImpl: mockSpawn,
+      onReport: async (r) => reports.push(r),
+    });
+
+    // Arbitrary/non-whitelisted commands MUST be rejected before ever spawning
+    for (const bad of ['exec_shell', 'powershell', 'cmd /c whoami', 'rm -rf /', '']) {
+      const res = await runner.execute({ id: `bad-${bad}`, command: bad });
+      assert.equal(res.ok, false);
+      assert.equal(res.error, 'invalid_remote_command');
+    }
+    assert.equal(spawns.length, 0);
+
+    // Valid whitelisted command executes with detached:false + -Action CleanupConflicts -NonInteractive -AutoApprove
+    const okRes = await runner.execute({ id: 'cmd-1', command: 'close_camera_conflicts' });
+    assert.equal(okRes.ok, true);
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].opts.detached, false, 'Must keep detached:false for Windows PS 5.1 reliability');
+    assert.equal(spawns[0].opts.windowsHide, true);
+    assert.ok(spawns[0].args.includes('CleanupConflicts'));
+    assert.ok(spawns[0].args.includes('-AutoApprove'));
+    assert.equal(reports.length, 2);
+    assert.equal(reports[0].status, 'running');
+    assert.equal(reports[1].status, 'succeeded');
+    assert.equal(reports[1].summary, 'ปิด LumaBooth (PID 1736) สำเร็จ');
+
+    // Duplicate command ID is safely skipped
+    const dupRes = await runner.execute({ id: 'cmd-1', command: 'close_camera_conflicts' });
+    assert.equal(dupRes.skipped, true);
+    assert.equal(spawns.length, 1);
+
+    // repair_ssh maps strictly to -Action RepairSsh
+    const sshRes = await runner.execute({ id: 'cmd-2', command: 'repair_ssh' });
+    assert.equal(sshRes.ok, true);
+    assert.ok(spawns[1].args.includes('RepairSsh'));
+
+    // restart_kiosk maps strictly to -Action RestartKiosk and reports succeeded with preservedRemoteSsh
+    const restartRes = await runner.execute({ id: 'cmd-3', command: 'restart_kiosk' });
+    assert.equal(restartRes.ok, true);
+    assert.ok(spawns[2].args.includes('RestartKiosk'));
+    assert.ok(
+      reports.some(
+        (r) => r.id === 'cmd-3' && r.status === 'succeeded' && r.details?.preservedRemoteSsh === true,
+      ),
+    );
+
+    assert.deepEqual(
+      parseStructuredCommandResult('foo\n__PB_CMD_RESULT__:{"ok":false,"summary":"port22 down"}\n'),
+      { ok: false, summary: 'port22 down' },
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Central remote remediation API enforces whitelist (400), confirmation (400), RBAC isolation (404), heartbeat delivery, and audit trail', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-remote-api-'));
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(path.join(tmpDir, 'media'));
+  const alertEngine = createAlertEngine({ db });
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    alertEngine,
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://photobooth.example.com',
+      webhookSecret: 'whsec_remote_cmd_test',
+      adminToken: ADMIN_TOKEN,
+      enableRateLimit: false,
+      secureCookie: false,
+    },
+  });
+  const { server, baseUrl } = await startServer(app);
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' };
+
+  try {
+    // Verify SQLite migration v8 created booth_remote_commands
+    assert.equal(db.pragma('user_version', { simple: true }), 8);
+
+    // Register Owner A (booth-a) and Owner B (booth-b) for strict multi-tenant isolation checks
+    const codeA = await (
+      await fetch(`${baseUrl}/api/admin/activation-codes`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ note: 'Owner A' }),
+      })
+    ).json();
+    const regA = await fetch(`${baseUrl}/api/admin/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        activationCode: codeA.code,
+        email: 'rem-a@example.com',
+        password: 'Password1234!',
+        displayName: 'Owner Rem A',
+        boothName: 'Columbo Booth',
+        boothId: 'columbo',
+      }),
+    });
+    assert.equal(regA.status, 201);
+    const ownerACookie = regA.headers.get('set-cookie').split(';')[0];
+    const boothTokenA = 'tok-columbo-secret-token-1234567890';
+    db.prepare(`UPDATE booths SET token_hash = ? WHERE id = 'columbo'`).run(sha256(boothTokenA));
+
+    const codeB = await (
+      await fetch(`${baseUrl}/api/admin/activation-codes`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ note: 'Owner B' }),
+      })
+    ).json();
+    const regB = await fetch(`${baseUrl}/api/admin/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        activationCode: codeB.code,
+        email: 'rem-b@example.com',
+        password: 'Password1234!',
+        displayName: 'Owner Rem B',
+        boothName: 'Other Booth',
+        boothId: 'other-booth',
+      }),
+    });
+    assert.equal(regB.status, 201);
+    const ownerBCookie = regB.headers.get('set-cookie').split(';')[0];
+    const boothTokenB = 'tok-other-secret-token-1234567890';
+    db.prepare(`UPDATE booths SET token_hash = ? WHERE id = 'other-booth'`).run(sha256(boothTokenB));
+
+    // 1. Unauthenticated request -> 401
+    const unauth = await fetch(`${baseUrl}/api/admin/booths/columbo/remote-command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'repair_ssh', confirmed: true }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // 2. Non-whitelisted arbitrary command -> 400
+    const badCmd = await fetch(`${baseUrl}/api/admin/booths/columbo/remote-command`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ command: 'exec_powershell', confirmed: true }),
+    });
+    assert.equal(badCmd.status, 400);
+    const badCmdBody = await badCmd.json();
+    assert.equal(badCmdBody.error, 'invalid_remote_command');
+    assert.deepEqual(badCmdBody.allowed, [...ALLOWED_REMOTE_COMMANDS]);
+
+    // 3. Missing explicit confirmation -> 400
+    const unconfirmed = await fetch(`${baseUrl}/api/admin/booths/columbo/remote-command`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ command: 'repair_ssh', confirmed: false }),
+    });
+    assert.equal(unconfirmed.status, 400);
+    assert.equal((await unconfirmed.json()).error, 'confirmation_required');
+
+    // 4. Multi-tenant isolation: Owner B CANNOT command or read Owner A's booth -> 404
+    const crossPost = await fetch(`${baseUrl}/api/admin/booths/columbo/remote-command`, {
+      method: 'POST',
+      headers: { Cookie: ownerBCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'repair_ssh', confirmed: true }),
+    });
+    assert.equal(crossPost.status, 404);
+    const crossGet = await fetch(`${baseUrl}/api/admin/booths/columbo/remote-commands`, {
+      headers: { Cookie: ownerBCookie },
+    });
+    assert.equal(crossGet.status, 404);
+
+    // 5. Owner A queues repair_ssh on own booth -> 201 + audit trail
+    const qRes = await fetch(`${baseUrl}/api/admin/booths/columbo/remote-command`, {
+      method: 'POST',
+      headers: { Cookie: ownerACookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'repair_ssh', confirmed: true }),
+    });
+    assert.equal(qRes.status, 201);
+    const queued = await qRes.json();
+    assert.equal(queued.ok, true);
+    assert.equal(queued.command.command, 'repair_ssh');
+    assert.equal(queued.command.status, 'queued');
+
+    // Duplicate same command while still queued -> 409
+    const dupQ = await fetch(`${baseUrl}/api/admin/booths/columbo/remote-command`, {
+      method: 'POST',
+      headers: { Cookie: ownerACookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'repair_ssh', confirmed: true }),
+    });
+    assert.equal(dupQ.status, 409);
+
+    // 6. Booth heartbeat delivers pendingRemoteCommand even when SSH is down
+    const hbRes = await fetch(`${baseUrl}/api/booths/columbo/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothTokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cameraReady: true, printerReady: true, bridgeVersion: '1.2.22' }),
+    });
+    assert.equal(hbRes.status, 200);
+    const hb = await hbRes.json();
+    assert.equal(hb.pendingRemoteCommand.id, queued.command.id);
+    assert.equal(hb.pendingRemoteCommand.command, 'repair_ssh');
+
+    // Cross-booth result tamper attempt -> 404
+    const crossResult = await fetch(
+      `${baseUrl}/api/booths/other-booth/remote-commands/${queued.command.id}/result`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${boothTokenB}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'succeeded', ok: true, summary: 'spoofed' }),
+      },
+    );
+    assert.equal(crossResult.status, 404);
+
+    // 7. Booth reports running -> succeeded with structured details
+    const runRes = await fetch(`${baseUrl}/api/booths/columbo/remote-commands/${queued.command.id}/result`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothTokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'running', summary: 'กำลังซ่อม sshd' }),
+    });
+    assert.equal(runRes.status, 200);
+
+    const doneRes = await fetch(`${baseUrl}/api/booths/columbo/remote-commands/${queued.command.id}/result`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothTokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        status: 'succeeded',
+        ok: true,
+        summary: 'ซ่อม OpenSSH Server สำเร็จ: sshd Running + Port 22 LISTENING',
+        details: { port22Listening: true, serviceStatus: 'Running' },
+      }),
+    });
+    assert.equal(doneRes.status, 200);
+
+    // State machine guard: completed command cannot regress -> 409
+    const regressRes = await fetch(
+      `${baseUrl}/api/booths/columbo/remote-commands/${queued.command.id}/result`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${boothTokenA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'failed', ok: false, summary: 'regress' }),
+      },
+    );
+    assert.equal(regressRes.status, 409);
+
+    // Next heartbeat has pendingRemoteCommand === null
+    const hbAfter = await (
+      await fetch(`${baseUrl}/api/booths/columbo/heartbeat`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${boothTokenA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cameraReady: true, printerReady: true }),
+      })
+    ).json();
+    assert.equal(hbAfter.pendingRemoteCommand, null);
+
+    // GET /api/admin/booths exposes latestRemoteCommand & audit events exist in booth_events
+    const boothsA = await (
+      await fetch(`${baseUrl}/api/admin/booths`, { headers: { Cookie: ownerACookie } })
+    ).json();
+    const columbo = boothsA.find((b) => b.id === 'columbo');
+    assert.equal(columbo.latestRemoteCommand.status, 'succeeded');
+    assert.equal(columbo.latestRemoteCommand.ok, true);
+    assert.match(columbo.latestRemoteCommand.summary, /Port 22 LISTENING/);
+
+    const auditRows = db
+      .prepare(`SELECT code FROM booth_events WHERE booth_id = 'columbo' AND code LIKE 'remote_command_%'`)
+      .all()
+      .map((r) => r.code);
+    assert.ok(auditRows.includes('remote_command_queued'));
+    assert.ok(auditRows.includes('remote_command_succeeded'));
+  } finally {
+    app.closeRateLimiters();
+    server.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('windows-bootstrap.ps1 OpenSSH MSI-1603 guard, StartPending recovery, duplicate cleanup, and startup-backup invariants', () => {
+  const bootstrapPath = path.join(process.cwd(), 'scripts', 'windows-bootstrap.ps1');
+  const bootstrapSrc = fs.readFileSync(bootstrapPath, 'utf8');
+
+  // 1. Never runs Win32-OpenSSH MSI when sshd service already exists (prevents MSI exit 1603 on Windows Inbox OpenSSH)
+  assert.match(bootstrapSrc, /function Get-OpenSshInstallationState[\s\S]*?sc\.exe qc sshd/);
+  assert.match(bootstrapSrc, /System32\\OpenSSH\\sshd\.exe/);
+  assert.match(
+    bootstrapSrc,
+    /function Install-Win32OpenSshStableMsi[\s\S]*?Get-Service -Name "sshd"[\s\S]*?1603/,
+  );
+
+  // 2. Recovers StartPending / StopPending automatically via sc.exe queryex sshd + Stop-Process -Force + wait 2s + Start-Service sshd
+  assert.match(
+    bootstrapSrc,
+    /function Stop-StuckSshdService[\s\S]*?StartPending[\s\S]*?sc\.exe queryex sshd[\s\S]*?Stop-Process -Id \$stuckPid -Force[\s\S]*?Start-Sleep -Seconds 2/,
+  );
+  assert.match(
+    bootstrapSrc,
+    /function Repair-OpenSshServerAndStart[\s\S]*?Stop-StuckSshdService[\s\S]*?Start-Service -Name "sshd"/,
+  );
+  assert.match(
+    bootstrapSrc,
+    /administrators_authorized_keys[\s\S]*?icacls\.exe[\s\S]*?\*S-1-5-32-544:F[\s\S]*?\*S-1-5-18:F/,
+  );
+
+  // 3. Duplicate OpenSSH cleanup requires confirmation (interactive prompt or explicit -AutoApprove)
+  assert.match(
+    bootstrapSrc,
+    /function Resolve-DuplicateOpenSshConflict[\s\S]*?Read-Host[\s\S]*?uninstall-sshd\.ps1/,
+  );
+
+  // 4. Conflict cleanup uses strict allowlist, interactive confirmation, reversible startup-backup.json BEFORE Remove-ItemProperty, and re-checks 5513
+  assert.match(
+    bootstrapSrc,
+    /function Invoke-CleanupConflicts[\s\S]*?"LumaBooth"[\s\S]*?"dslrBooth"[\s\S]*?"EOSUtility"/,
+  );
+  assert.match(bootstrapSrc, /Found conflicting apps[\s\S]*?\[Y\/n\]/);
+  const backupIdx = bootstrapSrc.indexOf('Write-Utf8NoBom $backupFile');
+  const removePropIdx = bootstrapSrc.indexOf('Remove-ItemProperty -Path $s.keyPath -Name $s.valueName');
+  assert.ok(
+    backupIdx > 0 && removePropIdx > backupIdx,
+    'startup-backup.json MUST be written BEFORE Remove-ItemProperty',
+  );
+  assert.match(bootstrapSrc, /function Invoke-CleanupConflicts[\s\S]*?slc=list&param1=cameras/);
+
+  // 5. RepairSsh + RestartKiosk wired into dispatcher; RestartKiosk uses Invoke-StopAll (preserving PhotoBooth-RemoteSSH)
+  assert.match(
+    bootstrapSrc,
+    /function Invoke-RepairSsh[\s\S]*?Ensure-WindowsOpenSsh[\s\S]*?__PB_CMD_RESULT__:/,
+  );
+  assert.match(bootstrapSrc, /function Invoke-RestartKiosk[\s\S]*?Invoke-StopAll[\s\S]*?preservedRemoteSsh/);
+  assert.match(bootstrapSrc, /"CleanupConflicts"\s*\{\s*Invoke-CleanupConflicts -Approve:\$AutoApprove\s*\}/);
+  assert.match(bootstrapSrc, /"RepairSsh"\s*\{\s*Invoke-RepairSsh\s*\}/);
+  assert.match(bootstrapSrc, /"RestartKiosk"\s*\{\s*Invoke-RestartKiosk\s*\}/);
+});

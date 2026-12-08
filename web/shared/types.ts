@@ -297,6 +297,41 @@ export interface EmergencyMaintenanceState {
   updatedBy: string | null;
 }
 
+export type RemoteCommandType = 'close_camera_conflicts' | 'repair_ssh' | 'restart_kiosk';
+
+export interface RemoteCommandRecord {
+  id: string;
+  boothId: string;
+  command: RemoteCommandType;
+  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  ok: boolean | null;
+  summary: string;
+  details?: Record<string, unknown>;
+  requestedByRole: string;
+  requestedByLabel: string;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface DiagnosticScorecardReport {
+  scannedAt?: string;
+  source?: string;
+  summary?: {
+    pass: number;
+    warn: number;
+    fail: number;
+  };
+  checks?: Array<{
+    id: string;
+    category: string;
+    status: 'pass' | 'warn' | 'fail';
+    title: string;
+    detail?: string;
+    fixHint?: string;
+  }>;
+}
+
 export interface BoothIncident {
   id: string;
   boothId: string;

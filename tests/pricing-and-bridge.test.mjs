@@ -1521,6 +1521,7 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
     'Copy-Item',
     'Move-Item',
     'Remove-Item',
+    'Remove-ItemProperty',
     'New-Item',
     'New-Object',
     'New-TimeSpan',

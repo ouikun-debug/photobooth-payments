@@ -22,6 +22,7 @@ import {
   resolveEmergencyBackoffReset,
 } from './ota-eligibility.mjs';
 import { createCfTunnelManager } from './cf-tunnel.mjs';
+import { createRemoteCommandRunner } from './remote-commands.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
@@ -387,6 +388,28 @@ const otaRunner = createWindowsOtaRunner({
     }
   },
 });
+
+const remoteCommandRunner = createRemoteCommandRunner({
+  repoRoot,
+  envFilePath: envStore.envPath,
+  nodeExecPath: process.execPath,
+  async onReport({ id, status, ok, summary, details }) {
+    if (!centralClient) return;
+    try {
+      await centralClient.request(
+        centralClient.boothPath(`/remote-commands/${encodeURIComponent(id)}/result`),
+        {
+          method: 'POST',
+          body: { status, ok, summary, details },
+          timeoutMs: 10_000,
+        },
+      );
+    } catch (err) {
+      console.warn(`[remote-cmd] Failed to report status for ${id}: ${err.message}`);
+    }
+  },
+});
+
 let latestPrinterHealth = null;
 let latestHardwareReport = null;
 let lastHardwareSignature = '';
@@ -1629,6 +1652,21 @@ async function syncHeartbeat() {
     centralReachable = true;
     await telemetry.flush();
     await centralClient.flushQueue();
+
+    // Execute strictly whitelisted Admin-confirmed remote remediation command (works even when SSH is down!)
+    if (hb?.pendingRemoteCommand?.id && hb?.pendingRemoteCommand?.command) {
+      const pendingCmd = hb.pendingRemoteCommand;
+      void remoteCommandRunner
+        .execute({ id: pendingCmd.id, command: pendingCmd.command })
+        .then((outcome) => {
+          if (outcome && !outcome.skipped && pendingCmd.command === 'close_camera_conflicts') {
+            void runHardwareScan({ reason: 'post_conflict_cleanup', logAlways: true }).catch(() => {});
+          }
+        })
+        .catch((err) => {
+          console.warn(`[remote-cmd] Execution error (${pendingCmd.command}): ${err.message}`);
+        });
+    }
 
     // Auto-apply OTA cleanly when pushed from central (or immediate/emergency override)
     if (!pendingUpdate) {

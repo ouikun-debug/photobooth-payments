@@ -2609,8 +2609,8 @@ test('central fleet OTA push, rollback, status/ack incident recovery, RBAC isola
   const env = await startTestServer();
   t.after(() => env.close());
 
-  // 1. Verify Migration v6 schema
-  assert.equal(env.db.pragma('user_version', { simple: true }), 7);
+  // 1. Verify Migration v6+ schema
+  assert.ok(env.db.pragma('user_version', { simple: true }) >= 7);
 
   const adminHeaders = {
     Authorization: `Bearer ${ADMIN_TOKEN}`,

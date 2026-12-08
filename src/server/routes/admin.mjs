@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import express from 'express';
 import QRCode from 'qrcode';
-import { DEFAULT_BOOTH_CONFIG, FRAME_PRESETS, mergeBoothConfig } from '../defaults.mjs';
+import {
+  ALLOWED_REMOTE_COMMANDS,
+  DEFAULT_BOOTH_CONFIG,
+  FRAME_PRESETS,
+  isAllowedRemoteCommand,
+  mergeBoothConfig,
+} from '../defaults.mjs';
 import { getGlobalBoothConfig, nowIso, saveGlobalBoothConfig } from '../db.mjs';
 import { sha256, verifyPassword } from '../auth.mjs';
 
@@ -856,6 +862,35 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
           )
           .all();
 
+    const latestCmdRows = db
+      .prepare(
+        `SELECT rc.*
+         FROM booth_remote_commands rc
+         INNER JOIN (
+           SELECT booth_id, MAX(created_at) AS max_created
+           FROM booth_remote_commands
+           GROUP BY booth_id
+         ) latest ON latest.booth_id = rc.booth_id AND latest.max_created = rc.created_at`,
+      )
+      .all();
+    const latestCmdByBooth = new Map();
+    for (const rc of latestCmdRows) {
+      latestCmdByBooth.set(rc.booth_id, {
+        id: rc.id,
+        boothId: rc.booth_id,
+        command: rc.command,
+        status: rc.status,
+        ok: rc.result_ok === null || rc.result_ok === undefined ? null : Boolean(rc.result_ok),
+        summary: rc.summary || '',
+        details: parseJsonSafe(rc.details_json, {}),
+        requestedByRole: rc.requested_by_role,
+        requestedByLabel: rc.requested_by_label,
+        createdAt: rc.created_at,
+        startedAt: rc.started_at || null,
+        completedAt: rc.completed_at || null,
+      });
+    }
+
     const booths = rows.map((b) => {
       const override = parseJsonSafe(b.config_json, {});
       return {
@@ -880,6 +915,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
         configOverride: override,
         effectiveConfig: mergeBoothConfig(globalCfg, override),
         hardwareStatus: parseJsonSafe(b.status_json, {}),
+        latestRemoteCommand: latestCmdByBooth.get(b.id) || null,
       };
     });
     return res.json(booths);
@@ -992,6 +1028,123 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       id: booth.id,
       deviceToken: token,
       warning: 'Previous booth token has been revoked. Save this token now; it will not be shown again.',
+    });
+  });
+
+  // --- Whitelisted Remote Remediation Commands (No arbitrary shell execution!) ---
+  function serializeRemoteCommandRow(rc) {
+    return {
+      id: rc.id,
+      boothId: rc.booth_id,
+      command: rc.command,
+      status: rc.status,
+      ok: rc.result_ok === null || rc.result_ok === undefined ? null : Boolean(rc.result_ok),
+      summary: rc.summary || '',
+      details: parseJsonSafe(rc.details_json, {}),
+      requestedByRole: rc.requested_by_role,
+      requestedByLabel: rc.requested_by_label,
+      createdAt: rc.created_at,
+      startedAt: rc.started_at || null,
+      completedAt: rc.completed_at || null,
+    };
+  }
+
+  router.get('/booths/:id/remote-commands', (req, res) => {
+    const booth = db.prepare(`SELECT id, owner_id FROM booths WHERE id = ?`).get(req.params.id);
+    if (!booth || (isOwner(req) && booth.owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'booth_not_found' });
+    }
+    const rows = db
+      .prepare(
+        `SELECT * FROM booth_remote_commands
+         WHERE booth_id = ?
+         ORDER BY created_at DESC
+         LIMIT 10`,
+      )
+      .all(booth.id);
+    return res.json({
+      boothId: booth.id,
+      commands: rows.map(serializeRemoteCommandRow),
+    });
+  });
+
+  router.post('/booths/:id/remote-command', (req, res) => {
+    const booth = db.prepare(`SELECT id, name, owner_id FROM booths WHERE id = ?`).get(req.params.id);
+    if (!booth || (isOwner(req) && booth.owner_id !== req.actor.ownerId)) {
+      return res.status(404).json({ error: 'booth_not_found' });
+    }
+
+    const command = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
+    if (!isAllowedRemoteCommand(command)) {
+      return res.status(400).json({
+        error: 'invalid_remote_command',
+        allowed: ALLOWED_REMOTE_COMMANDS,
+      });
+    }
+    if (req.body?.confirmed !== true) {
+      return res.status(400).json({ error: 'confirmation_required' });
+    }
+
+    const now = nowIso();
+    const staleCutoff = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    db.prepare(
+      `UPDATE booth_remote_commands
+       SET status = 'failed', result_ok = 0, summary = 'หมดเวลารอตู้รับคำสั่ง (เกิน 10 นาที)', completed_at = ?
+       WHERE booth_id = ? AND status IN ('queued', 'running') AND created_at < ?`,
+    ).run(now, booth.id, staleCutoff);
+
+    const existingPending = db
+      .prepare(
+        `SELECT * FROM booth_remote_commands
+         WHERE booth_id = ? AND command = ? AND status IN ('queued', 'running')
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(booth.id, command);
+    if (existingPending) {
+      return res.status(409).json({
+        error: 'remote_command_already_pending',
+        pendingCommand: serializeRemoteCommandRow(existingPending),
+      });
+    }
+
+    const cmdId = crypto.randomUUID();
+    const actorRole = isOwner(req) ? 'owner' : 'superadmin';
+    const actorLabel = isOwner(req)
+      ? String(req.actor?.email || req.actor?.displayName || req.actor?.ownerId || 'owner').slice(0, 120)
+      : 'superadmin';
+
+    const insertTx = db.transaction(() => {
+      db.prepare(
+        `INSERT INTO booth_remote_commands
+          (id, booth_id, owner_id, command, requested_by_role, requested_by_label, confirmed, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, 'queued', ?)`,
+      ).run(cmdId, booth.id, booth.owner_id || null, command, actorRole, actorLabel, now);
+
+      db.prepare(
+        `INSERT INTO booth_events
+          (id, booth_id, owner_id, category, severity, code, message, order_id, metadata_json, occurred_at, received_at)
+         VALUES (?, ?, ?, 'system', 'info', 'remote_command_queued', ?, NULL, ?, ?, ?)`,
+      ).run(
+        crypto.randomUUID(),
+        booth.id,
+        booth.owner_id || null,
+        `Admin (${actorLabel}) สั่งคำสั่งซ่อมบำรุงระยะไกล: ${command}`,
+        JSON.stringify({
+          commandId: cmdId,
+          command,
+          requestedByRole: actorRole,
+          requestedByLabel: actorLabel,
+        }),
+        now,
+        now,
+      );
+    });
+    insertTx();
+
+    const created = db.prepare(`SELECT * FROM booth_remote_commands WHERE id = ?`).get(cmdId);
+    return res.status(201).json({
+      ok: true,
+      command: serializeRemoteCommandRow(created),
     });
   });
 
