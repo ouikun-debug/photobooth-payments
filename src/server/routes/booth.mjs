@@ -134,6 +134,7 @@ export function createBoothRouter({
       remoteMode: report.mode,
       remoteRunning: report.running,
       remoteSshdStatus: report.sshdStatus,
+      remoteSshdMode: report.sshdMode || prevCf.remoteSshdMode || null,
       remoteSshUser: report.sshUser || sanitizeCfSshUser(prevCf.remoteSshUser),
       remoteUpdatedAt: report.updatedAt,
       serviceStatus: typeof prevCf.serviceStatus === 'string' ? prevCf.serviceStatus : null,
@@ -163,6 +164,8 @@ export function createBoothRouter({
       typeof body.sshdStatus === 'string' && body.sshdStatus.trim()
         ? body.sshdStatus.trim().slice(0, 32)
         : null;
+    const sshdMode =
+      typeof body.sshdMode === 'string' && body.sshdMode.trim() ? body.sshdMode.trim().slice(0, 32) : null;
     const sshUser = sanitizeCfSshUser(body.sshUser ?? body.remoteSshUser ?? body.windowsUsername);
     const error =
       typeof body.error === 'string' && body.error.trim() ? body.error.trim().slice(0, 360) : null;
@@ -176,6 +179,7 @@ export function createBoothRouter({
       remoteUrl,
       running,
       sshdStatus,
+      sshdMode,
       sshUser,
       error,
       updatedAt,
@@ -332,6 +336,12 @@ export function createBoothRouter({
                     : typeof prevCf?.remoteSshdStatus === 'string'
                       ? prevCf.remoteSshdStatus
                       : null,
+                remoteSshdMode:
+                  typeof rawCf.remoteSshdMode === 'string'
+                    ? rawCf.remoteSshdMode.trim().slice(0, 32)
+                    : typeof prevCf?.remoteSshdMode === 'string'
+                      ? prevCf.remoteSshdMode
+                      : null,
                 remoteUpdatedAt:
                   typeof rawCf.remoteUpdatedAt === 'string' ? rawCf.remoteUpdatedAt.slice(0, 40) : nowIso(),
               }
@@ -415,6 +425,8 @@ export function createBoothRouter({
       ...(hardwareHealth ? { hardwareHealth } : {}),
       ...(hardwareInventory ? { hardwareInventory } : {}),
       ...(cloudflareTunnel ? { cloudflareTunnel } : {}),
+      // Preserve Doctor scorecard across heartbeats (never wipe lastDiagnostics)
+      ...(prevStatus.lastDiagnostics ? { lastDiagnostics: prevStatus.lastDiagnostics } : {}),
       updatedAt: nowIso(),
     });
 

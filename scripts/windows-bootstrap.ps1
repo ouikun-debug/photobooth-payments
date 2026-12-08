@@ -716,7 +716,8 @@ function Ensure-CloudflaredInstalled {
     $binDir = Join-Path $RepoRoot "bin"
     if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
     $localCf = Join-Path $binDir "cloudflared.exe"
-    $exeUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+    $cfArch = if ((Get-WindowsInfo).Arch -eq "arm64") { "arm64" } else { "amd64" }
+    $exeUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-$cfArch.exe"
     Write-Info "กำลังดาวน์โหลด cloudflared แบบพกพา ($exeUrl) ..."
     Invoke-WebRequest -Uri $exeUrl -OutFile "$localCf.tmp" -UseBasicParsing -TimeoutSec 180
     Unblock-File -Path "$localCf.tmp" -ErrorAction SilentlyContinue
@@ -729,78 +730,12 @@ function Ensure-CloudflaredInstalled {
   }
 }
 
-function Test-LocalSshPort22 {
-  try {
-    $tcp = New-Object System.Net.Sockets.TcpClient
-    $iar = $tcp.BeginConnect("127.0.0.1", 22, $null, $null)
-    $ok = $iar.AsyncWaitHandle.WaitOne(1500, $false)
-    if ($ok -and $tcp.Connected) {
-      $tcp.EndConnect($iar)
-      $tcp.Close()
-      return $true
-    }
-    $tcp.Close()
-  } catch {}
-  return $false
+# --- OpenSSH single healer (SSOT) ---
+$OpenSshHealPath = Join-Path $PSScriptRoot "openssh-heal.ps1"
+if (-not (Test-Path $OpenSshHealPath)) {
+  throw "Missing OpenSSH healer: $OpenSshHealPath"
 }
-
-function Get-OpenSshInstallationState {
-  $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-  $inboxExe = Join-Path $env:SystemRoot "System32\OpenSSH\sshd.exe"
-  $msiExe = Join-Path $env:ProgramFiles "OpenSSH\sshd.exe"
-  $hasInbox = Test-Path $inboxExe
-  $hasWin32 = Test-Path $msiExe
-  $serviceBinPath = $null
-
-  if ($svc) {
-    $prevEap = $ErrorActionPreference
-    try {
-      $ErrorActionPreference = "Continue"
-      $qcOut = (& sc.exe qc sshd 2>$null | Out-String)
-      if ($qcOut -match 'BINARY_PATH_NAME\s*:\s*(.+)') {
-        $rawBin = $Matches[1].Trim()
-        if ($rawBin -match '^"([^"]+)"') { $serviceBinPath = $Matches[1] }
-        else { $serviceBinPath = ($rawBin -split "\s+")[0] }
-      }
-    } catch {} finally {
-      $ErrorActionPreference = $prevEap
-    }
-    if (-not $serviceBinPath) {
-      try {
-        $cimSvc = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-        if ($cimSvc -and $cimSvc.PathName) {
-          $rp = $cimSvc.PathName.Trim()
-          if ($rp -match '^"([^"]+)"') { $serviceBinPath = $Matches[1] }
-          else { $serviceBinPath = ($rp -split "\s+")[0] }
-        }
-      } catch {}
-    }
-  }
-
-  $port22OwnerPid = $null
-  $port22OwnerName = $null
-  try {
-    $conn = Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($conn -and $conn.OwningProcess -gt 0) {
-      $port22OwnerPid = [int]$conn.OwningProcess
-      $ownerProc = Get-Process -Id $port22OwnerPid -ErrorAction SilentlyContinue
-      if ($ownerProc) { $port22OwnerName = $ownerProc.ProcessName }
-    }
-  } catch {}
-
-  return @{
-    ServiceExists    = [bool]$svc
-    ServiceStatus    = if ($svc) { [string]$svc.Status } else { "NotInstalled" }
-    ServiceBinPath   = $serviceBinPath
-    HasInboxOpenSsh  = $hasInbox
-    InboxExe         = $inboxExe
-    HasWin32OpenSsh  = $hasWin32
-    Win32Exe         = $msiExe
-    HasDuplicate     = [bool]($hasInbox -and $hasWin32)
-    Port22OwnerPid   = $port22OwnerPid
-    Port22OwnerName  = $port22OwnerName
-  }
-}
+. $OpenSshHealPath
 
 function Install-Win32OpenSshStableMsi {
   # Guard against MSI exit code 1603: NEVER run Win32-OpenSSH MSI on top of an existing sshd service!
@@ -827,516 +762,6 @@ function Install-Win32OpenSshStableMsi {
     Remove-Item $msiFile -Force -ErrorAction SilentlyContinue
   }
   return $null
-}
-
-function Stop-StuckSshdService {
-  $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-  if (-not $svc) { return }
-  if ($svc.Status -ne "StartPending" -and $svc.Status -ne "StopPending") { return }
-
-  Write-Warn "ตรวจพบ service sshd ค้างสถานะ $($svc.Status) — กำลังดึง PID และเคลียร์โปรเซสค้างอัตโนมัติ..."
-  $stuckPid = 0
-  $prevEap = $ErrorActionPreference
-  try {
-    $ErrorActionPreference = "Continue"
-    $qOut = (& sc.exe queryex sshd 2>$null | Out-String)
-    if ($qOut -match 'PID\s*:\s*(\d+)') {
-      $stuckPid = [int]$Matches[1]
-    }
-  } catch {} finally {
-    $ErrorActionPreference = $prevEap
-  }
-  if ($stuckPid -le 0) {
-    try {
-      $cim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-      if ($cim -and [int]$cim.ProcessId -gt 0) { $stuckPid = [int]$cim.ProcessId }
-    } catch {}
-  }
-  if ($stuckPid -gt 0) {
-    Write-Info "กำลังหยุดโปรเซส sshd ที่ค้าง (PID $stuckPid)..."
-    Stop-Process -Id $stuckPid -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-  } else {
-    $prevEap2 = $ErrorActionPreference
-    try {
-      $ErrorActionPreference = "Continue"
-      & sc.exe stop sshd 2>$null | Out-Null
-    } finally {
-      $ErrorActionPreference = $prevEap2
-    }
-    Start-Sleep -Seconds 2
-  }
-}
-
-$script:LastSshdDiagnosticError = ""
-
-function Get-SshdFailureDiagnostics {
-  param(
-    [string]$SshdExe = "",
-    [object]$ExceptionObj = $null
-  )
-  $parts = New-Object System.Collections.Generic.List[string]
-  $sshdTestOut = ""
-  $eventMsgs = New-Object System.Collections.Generic.List[string]
-
-  if ($ExceptionObj) {
-    try {
-      $inner = $ExceptionObj.InnerException
-      while ($inner -and $inner.InnerException) { $inner = $inner.InnerException }
-      if ($inner -and $inner.Message) {
-        $parts.Add("Inner: $($inner.Message.Trim())")
-      } elseif ($ExceptionObj.Message) {
-        $parts.Add("Err: $($ExceptionObj.Message.Trim())")
-      }
-    } catch {}
-  }
-
-  $resolvedExe = $SshdExe
-  if (-not $resolvedExe -or -not (Test-Path $resolvedExe)) {
-    try {
-      $cimD = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-      if ($cimD -and $cimD.PathName) {
-        if ($cimD.PathName -match '^"([^"]+)"') { $resolvedExe = $Matches[1] } else { $resolvedExe = ($cimD.PathName -split "\s+")[0] }
-      }
-    } catch {}
-  }
-
-  if ($resolvedExe -and (Test-Path $resolvedExe)) {
-    $prevEap = $ErrorActionPreference
-    try {
-      $ErrorActionPreference = "Continue"
-      $sshdTestOut = (& $resolvedExe -t 2>&1 | Out-String).Trim()
-      if ($sshdTestOut) {
-        $oneLine = ($sshdTestOut -replace "\s+", " ").Trim()
-        Write-Warn "sshd -t output: $oneLine"
-        $parts.Add("sshd -t: $oneLine")
-      }
-    } catch {} finally {
-      $ErrorActionPreference = $prevEap
-    }
-  }
-
-  try {
-    $evts = @(Get-WinEvent -LogName "OpenSSH/Operational" -MaxEvents 3 -ErrorAction SilentlyContinue)
-    foreach ($ev in $evts) {
-      if ($ev -and $ev.Message) {
-        $m = ($ev.Message -replace "\s+", " ").Trim()
-        if ($m.Length -gt 140) { $m = $m.Substring(0, 140) }
-        $eventMsgs.Add("[$($ev.Id)] $m")
-      }
-    }
-  } catch {}
-
-  if ($eventMsgs.Count -eq 0) {
-    try {
-      $scmEvts = @(Get-WinEvent -FilterHashtable @{ LogName = "System"; ProviderName = "Service Control Manager" } -MaxEvents 15 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match "sshd|OpenSSH" } | Select-Object -First 3)
-      foreach ($ev in $scmEvts) {
-        if ($ev -and $ev.Message) {
-          $m = ($ev.Message -replace "\s+", " ").Trim()
-          if ($m.Length -gt 140) { $m = $m.Substring(0, 140) }
-          $eventMsgs.Add("[SCM:$($ev.Id)] $m")
-        }
-      }
-    } catch {}
-  }
-
-  if ($eventMsgs.Count -gt 0) {
-    $evJoined = ($eventMsgs -join "; ")
-    Write-Warn "OpenSSH/Operational Event Log: $evJoined"
-    $parts.Add("Events: $evJoined")
-  }
-
-  $summary = ($parts -join " | ")
-  if ($summary.Length -gt 340) { $summary = $summary.Substring(0, 340) }
-  $script:LastSshdDiagnosticError = $summary
-  return [pscustomobject]@{
-    Summary        = $summary
-    SshdTestOutput = $sshdTestOut
-    EventLogErrors = @($eventMsgs)
-  }
-}
-
-function Invoke-SshdDeepRecovery {
-  param(
-    [string]$SshdExe = "",
-    [object]$TriggerException = $null
-  )
-  if (-not (Test-IsAdministrator)) { return $false }
-
-  $inboxExe = Join-Path $env:SystemRoot "System32\OpenSSH\sshd.exe"
-  $win32Exe = Join-Path $env:ProgramFiles "OpenSSH\sshd.exe"
-  $exe = $SshdExe
-  if (-not $exe -or -not (Test-Path $exe)) {
-    if (Test-Path $inboxExe) { $exe = $inboxExe } elseif (Test-Path $win32Exe) { $exe = $win32Exe }
-  }
-  if (-not $exe -or -not (Test-Path $exe)) {
-    Get-SshdFailureDiagnostics -SshdExe "" -ExceptionObj $TriggerException | Out-Null
-    return $false
-  }
-
-  $exeDir = Split-Path -Path $exe -Parent
-  $sshProgData = Join-Path $env:ProgramData "ssh"
-  $sshLogsDir = Join-Path $sshProgData "logs"
-  $sshdCfg = Join-Path $sshProgData "sshd_config"
-  $sshdBak = Join-Path $sshProgData "sshd_config.bak"
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
-  Write-Warn "Start-Service sshd or sshd -t failed - running deep OpenSSH config & host-key ACL recovery ($exe)..."
-  Get-SshdFailureDiagnostics -SshdExe $exe -ExceptionObj $TriggerException | Out-Null
-
-  $prevEap = $ErrorActionPreference
-  try {
-    $ErrorActionPreference = "Continue"
-
-    # 1. Stop stuck sshd process and clear stale PID file
-    Stop-StuckSshdService
-    Stop-Service -Name "sshd" -Force -ErrorAction SilentlyContinue
-    $pidFile = Join-Path $sshProgData "sshd.pid"
-    if (Test-Path $pidFile) { Remove-Item -Path $pidFile -Force -ErrorAction SilentlyContinue }
-
-    # 2. Ensure C:\ProgramData\ssh and C:\ProgramData\ssh\logs exist
-    if (-not (Test-Path $sshProgData)) { New-Item -ItemType Directory -Path $sshProgData -Force | Out-Null }
-    if (-not (Test-Path $sshLogsDir)) { New-Item -ItemType Directory -Path $sshLogsDir -Force | Out-Null }
-
-    # 3. Back up C:\ProgramData\ssh\sshd_config to sshd_config.bak and reset from sshd_config_default
-    if (Test-Path $sshdCfg) {
-      Copy-Item -Path $sshdCfg -Destination $sshdBak -Force -ErrorAction SilentlyContinue
-      Write-Info "Backed up existing sshd_config to $sshdBak"
-    }
-    $defaultCfgPath = Join-Path $exeDir "sshd_config_default"
-    if (Test-Path $defaultCfgPath) {
-      Copy-Item -Path $defaultCfgPath -Destination $sshdCfg -Force -ErrorAction SilentlyContinue
-      Write-Info "Reset C:\ProgramData\ssh\sshd_config from $defaultCfgPath"
-    } else {
-      $minimalCfg = "Port 22`r`nPubkeyAuthentication yes`r`nPasswordAuthentication yes`r`nAuthorizedKeysFile .ssh/authorized_keys`r`nSubsystem sftp sftp-server.exe`r`n`r`nMatch Group administrators`r`n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n"
-      [System.IO.File]::WriteAllText($sshdCfg, $minimalCfg, $utf8NoBom)
-      Write-Info "Wrote clean UTF-8 no-BOM default sshd_config"
-    }
-
-    # 4. Generate host keys via ssh-keygen.exe -A if no valid C:\ProgramData\ssh\ssh_host_*_key exist
-    $existingHostKeys = @(Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 64 })
-    $keygenExe = Join-Path $exeDir "ssh-keygen.exe"
-    if (-not (Test-Path $keygenExe)) {
-      $kgCmd = Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue
-      if ($kgCmd) { $keygenExe = $kgCmd.Source }
-    }
-    if ($existingHostKeys.Count -eq 0 -and $keygenExe -and (Test-Path $keygenExe)) {
-      # Remove any 0-byte corrupt key stubs before regenerating
-      foreach ($badKey in (Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key*" -ErrorAction SilentlyContinue)) {
-        if ($badKey.Length -lt 64) { Remove-Item -Path $badKey.FullName -Force -ErrorAction SilentlyContinue }
-      }
-      Write-Info "Generating OpenSSH host keys via $keygenExe -A..."
-      & $keygenExe -A 2>$null | Out-Null
-      $afterKeys = @(Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 64 })
-      if ($afterKeys.Count -eq 0) {
-        foreach ($kt in @("rsa", "ecdsa", "ed25519")) {
-          $kPath = Join-Path $sshProgData "ssh_host_${kt}_key"
-          if (-not (Test-Path $kPath)) {
-            & $keygenExe -t $kt -f $kPath -N "" -q 2>$null | Out-Null
-          }
-        }
-      }
-    }
-
-    # 5. Fix strict Windows OpenSSH ACLs (never deleting existing keys in administrators_authorized_keys)
-    # Use locale-independent SIDs (*S-1-5-18 = SYSTEM, *S-1-5-32-544 = Administrators) with English name fallback
-    & icacls.exe $sshProgData /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>$null | Out-Null
-    & icacls.exe $sshLogsDir /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>$null | Out-Null
-    if (Test-Path $sshdCfg) {
-      & icacls.exe $sshdCfg /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" /grant "*S-1-5-11:R" 2>$null | Out-Null
-    }
-    foreach ($privKey in (Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue)) {
-      & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" 2>$null | Out-Null
-      if ($LASTEXITCODE -ne 0) {
-        & icacls.exe $privKey.FullName /inheritance:r /grant "SYSTEM:F" /grant "Administrators:F" 2>$null | Out-Null
-      }
-    }
-    $adminAuthKeys = Join-Path $sshProgData "administrators_authorized_keys"
-    if (Test-Path $adminAuthKeys) {
-      & icacls.exe $adminAuthKeys /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" 2>$null | Out-Null
-      if ($LASTEXITCODE -ne 0) {
-        & icacls.exe $adminAuthKeys /inheritance:r /grant "SYSTEM:F" /grant "Administrators:F" 2>$null | Out-Null
-      }
-    }
-
-    # 6. Ensure service binary path, startup type, and LocalSystem account are clean
-    & sc.exe config sshd binPath= "`"$exe`"" start= auto obj= LocalSystem 2>$null | Out-Null
-    Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
-    $fw = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
-    if (-not $fw) {
-      New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any -ErrorAction SilentlyContinue | Out-Null
-    } else {
-      Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Out-Null
-    }
-
-    # 7. Re-validate sshd -t, start sshd, and wait up to 5s verifying Running + 127.0.0.1:22 LISTENING
-    $postCfgTest = (& $exe -t 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -and $postCfgTest) {
-      Write-Warn "Post-reset sshd -t still reported: $postCfgTest"
-    }
-
-    $startErr = $null
-    try {
-      Start-Service -Name "sshd" -ErrorAction Stop
-    } catch {
-      $startErr = $_.Exception
-      Write-Warn "Post-recovery Start-Service sshd failed: $($_.Exception.Message)"
-    }
-
-    $deadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $deadline) {
-      $svcChk = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-      if ($svcChk -and $svcChk.Status -eq "Running" -and (Test-LocalSshPort22)) {
-        $script:LastSshdDiagnosticError = ""
-        Write-Ok "Deep OpenSSH recovery succeeded: sshd Running + TCP 127.0.0.1:22 LISTENING ($exe)"
-        return $true
-      }
-      Start-Sleep -Milliseconds 500
-    }
-
-    # 8. Still failed - capture final sshd -t and OpenSSH/Operational diagnostics
-    Get-SshdFailureDiagnostics -SshdExe $exe -ExceptionObj $startErr | Out-Null
-    return $false
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
-}
-
-function Repair-OpenSshServerAndStart {
-  $script:LastSshdDiagnosticError = ""
-  $isAdmin = Test-IsAdministrator
-  $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-  if (-not $sshdSvc) { return $false }
-
-  # Resolve sshd.exe binary directory from the registered Windows Service
-  $sshdBinDir = $null
-  $sshdExe = $null
-  try {
-    $cimSvc = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-    if ($cimSvc -and $cimSvc.PathName) {
-      $rawPath = $cimSvc.PathName.Trim()
-      if ($rawPath -match '^"([^"]+)"') { $sshdExe = $Matches[1] }
-      else { $sshdExe = ($rawPath -split "\s+")[0] }
-      if ($sshdExe -and (Test-Path $sshdExe)) {
-        $sshdBinDir = Split-Path -Parent $sshdExe
-      }
-    }
-  } catch {}
-  if (-not $sshdBinDir) {
-    foreach ($dir in @((Join-Path $env:ProgramFiles "OpenSSH"), (Join-Path $env:SystemRoot "System32\OpenSSH"))) {
-      if (Test-Path (Join-Path $dir "sshd.exe")) {
-        $sshdBinDir = $dir
-        $sshdExe = Join-Path $dir "sshd.exe"
-        break
-      }
-    }
-  }
-
-  $sshProgData = Join-Path $env:ProgramData "ssh"
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
-  if ($isAdmin) {
-    try {
-      # Fix missing/broken sshd binPath, Disabled StartupType, and Inbox LocalSystem service account
-      $inboxSshd = Join-Path $env:SystemRoot "System32\OpenSSH\sshd.exe"
-      $win32Sshd = Join-Path $env:ProgramFiles "OpenSSH\sshd.exe"
-      $goodSshd = if (Test-Path $inboxSshd) { $inboxSshd } elseif (Test-Path $win32Sshd) { $win32Sshd } else { $null }
-      $prevEapSvc = $ErrorActionPreference
-      try {
-        $ErrorActionPreference = "Continue"
-        $cimSvc = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-        if ($cimSvc) {
-          if ($goodSshd -and (-not $sshdExe -or -not (Test-Path $sshdExe))) {
-            Write-Warn "sshd binPath missing - re-pointing service to $goodSshd"
-            & sc.exe config sshd binPath= "`"$goodSshd`"" start= auto obj= LocalSystem 2>$null | Out-Null
-            $sshdExe = $goodSshd
-            $sshdBinDir = Split-Path -Parent $goodSshd
-          } else {
-            & sc.exe config sshd start= auto 2>$null | Out-Null
-            if ($sshdExe -ieq $inboxSshd -and $cimSvc.StartName -notmatch "LocalSystem") {
-              & sc.exe config sshd obj= LocalSystem 2>$null | Out-Null
-            }
-          }
-        }
-      } finally {
-        $ErrorActionPreference = $prevEapSvc
-      }
-
-      if (-not (Test-Path $sshProgData)) {
-        New-Item -ItemType Directory -Path $sshProgData -Force | Out-Null
-      }
-      $sshLogsDir = Join-Path $sshProgData "logs"
-      if (-not (Test-Path $sshLogsDir)) {
-        New-Item -ItemType Directory -Path $sshLogsDir -Force | Out-Null
-      }
-
-      # Ensure C:\ProgramData\ssh\sshd_config exists and is non-empty
-      $sshdCfg = Join-Path $sshProgData "sshd_config"
-      $needsCfg = (-not (Test-Path $sshdCfg)) -or ((Get-Item $sshdCfg -ErrorAction SilentlyContinue).Length -lt 20)
-      if ($needsCfg) {
-        $defaultCfg = if ($sshdBinDir) { Join-Path $sshdBinDir "sshd_config_default" } else { $null }
-        if ($defaultCfg -and (Test-Path $defaultCfg)) {
-          Copy-Item -Path $defaultCfg -Destination $sshdCfg -Force
-        } else {
-          $minimalCfg = @"
-Port 22
-PubkeyAuthentication yes
-PasswordAuthentication yes
-AuthorizedKeysFile .ssh/authorized_keys
-Subsystem sftp sftp-server.exe
-
-Match Group administrators
-       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
-"@
-          [System.IO.File]::WriteAllText($sshdCfg, ($minimalCfg -replace "`r?`n", "`r`n"), $utf8NoBom)
-        }
-      }
-
-      # Generate missing or 0-byte SSH host keys into C:\ProgramData\ssh
-      $keygenExe = if ($sshdBinDir -and (Test-Path (Join-Path $sshdBinDir "ssh-keygen.exe"))) {
-        Join-Path $sshdBinDir "ssh-keygen.exe"
-      } else {
-        $kg = Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue
-        if ($kg) { $kg.Source } else { $null }
-      }
-      if ($keygenExe) {
-        $prevEap = $ErrorActionPreference
-        try {
-          $ErrorActionPreference = "Continue"
-          foreach ($kt in @("rsa", "ecdsa", "ed25519")) {
-            $keyPath = Join-Path $sshProgData "ssh_host_${kt}_key"
-            $needsKey = (-not (Test-Path $keyPath))
-            if (-not $needsKey) {
-              try {
-                if ((Get-Item $keyPath -ErrorAction SilentlyContinue).Length -lt 64) {
-                  Remove-Item -Path $keyPath -Force -ErrorAction SilentlyContinue
-                  Remove-Item -Path "$keyPath.pub" -Force -ErrorAction SilentlyContinue
-                  $needsKey = $true
-                }
-              } catch {}
-            }
-            if ($needsKey) {
-              & $keygenExe -t $kt -f $keyPath -N "" -q 2>$null | Out-Null
-            }
-          }
-        } finally {
-          $ErrorActionPreference = $prevEap
-        }
-      }
-
-      # Fix NTFS permissions on C:\ProgramData\ssh, logs, and host private keys (handles both LocalSystem and NT SERVICE\sshd)
-      $fixPermScript = if ($sshdBinDir) { Join-Path $sshdBinDir "FixHostFilePermissions.ps1" } else { $null }
-      $cimAcl = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-      $usesNtSvc = ($cimAcl -and $cimAcl.StartName -match "NT SERVICE\\sshd")
-      $prevEap = $ErrorActionPreference
-      try {
-        $ErrorActionPreference = "Continue"
-        if ($fixPermScript -and (Test-Path $fixPermScript)) {
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fixPermScript -Confirm:$false 2>$null | Out-Null
-        }
-        & icacls.exe $sshProgData /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>$null | Out-Null
-        & icacls.exe $sshLogsDir /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>$null | Out-Null
-        if ($usesNtSvc) {
-          & icacls.exe $sshLogsDir /grant "NT SERVICE\sshd:(OI)(CI)M" 2>$null | Out-Null
-        }
-        foreach ($privKey in (Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue)) {
-          if ($usesNtSvc) {
-            & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" /grant "NT SERVICE\sshd:R" 2>$null | Out-Null
-          } else {
-            & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" 2>$null | Out-Null
-          }
-        }
-        $adminAuthKeys = Join-Path $sshProgData "administrators_authorized_keys"
-        if (Test-Path $adminAuthKeys) {
-          & icacls.exe $adminAuthKeys /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" 2>$null | Out-Null
-        }
-      } finally {
-        $ErrorActionPreference = $prevEap
-      }
-
-      # Ensure startup types & Firewall rule TCP port 22
-      Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
-      $agentSvc = Get-Service -Name "ssh-agent" -ErrorAction SilentlyContinue
-      if ($agentSvc) {
-        Set-Service -Name "ssh-agent" -StartupType Automatic -ErrorAction SilentlyContinue
-        if ($agentSvc.Status -ne "Running") {
-          Start-Service -Name "ssh-agent" -ErrorAction SilentlyContinue
-        }
-      }
-      $fw = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
-      if (-not $fw) {
-        New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any -ErrorAction SilentlyContinue | Out-Null
-      } else {
-        Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Out-Null
-      }
-
-      # Run sshd.exe -t syntax/ACL validation before starting; trigger deep recovery if non-zero
-      if ($sshdExe -and (Test-Path $sshdExe)) {
-        $prevEap2 = $ErrorActionPreference
-        try {
-          $ErrorActionPreference = "Continue"
-          $cfgTestOut = (& $sshdExe -t 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warn "sshd -t failed (exit $LASTEXITCODE): $cfgTestOut"
-            if (Invoke-SshdDeepRecovery -SshdExe $sshdExe) {
-              return $true
-            }
-          }
-        } finally {
-          $ErrorActionPreference = $prevEap2
-        }
-      }
-    } catch {
-      Write-Warn "OpenSSH configuration repair warning: $($_.Exception.Message)"
-    }
-  }
-
-  # Recover sshd stuck in StartPending or StopPending BEFORE calling Start-Service
-  if ($isAdmin) {
-    Stop-StuckSshdService
-  }
-
-  $startExc = $null
-  try {
-    $svcNow = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-    if ($svcNow -and ($svcNow.Status -eq "StartPending" -or $svcNow.Status -eq "StopPending")) {
-      Stop-StuckSshdService
-      $svcNow = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-    }
-    if ($svcNow -and $svcNow.Status -ne "Running") {
-      Start-Service -Name "sshd" -ErrorAction Stop
-      $waitUntil = (Get-Date).AddSeconds(5)
-      while ((Get-Date) -lt $waitUntil) {
-        $chk = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-        if ($chk -and $chk.Status -eq "Running" -and (Test-LocalSshPort22)) {
-          $script:LastSshdDiagnosticError = ""
-          return $true
-        }
-        Start-Sleep -Milliseconds 500
-      }
-    }
-  } catch {
-    $startExc = $_.Exception
-    Write-Warn "Start-Service sshd failed: $($_.Exception.Message)"
-  }
-
-  $finalSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-  if ($finalSvc -and $finalSvc.Status -eq "Running" -and (Test-LocalSshPort22)) {
-    $script:LastSshdDiagnosticError = ""
-    return $true
-  }
-
-  # Deep recovery fallback whenever Start-Service sshd failed or Port 22 is still not LISTENING
-  if ($isAdmin) {
-    if (Invoke-SshdDeepRecovery -SshdExe $sshdExe -TriggerException $startExc) {
-      return $true
-    }
-  } else {
-    Get-SshdFailureDiagnostics -SshdExe $sshdExe -ExceptionObj $startExc | Out-Null
-  }
-
-  $finalSvc2 = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-  return [bool]($finalSvc2 -and $finalSvc2.Status -eq "Running" -and (Test-LocalSshPort22))
 }
 
 function Install-SupportSshPublicKeys {
@@ -1602,25 +1027,58 @@ function Ensure-OpenSshServerInstalled {
     return $false
   }
 
-  # Repair config/host-keys/ACLs, recover StartPending/StopPending, configure Firewall port 22, start sshd, and verify TCP 127.0.0.1:22
-  $startedOk = Repair-OpenSshServerAndStart
+  # Single OpenSSH healer SSOT (Detect -> CaptureDiag -> Quarantine -> Reset -> Start -> VerifyPort22 -> optional managed_fallback)
+  $heal = Invoke-OpenSshHeal -AutoApprove:$AutoApprove -AllowManagedFallback:$false -RepoRootHint $RepoRoot -Source "Ensure-OpenSshServerInstalled"
+  $startedOk = [bool]($heal -and $heal.ok -and $heal.port22 -and ($heal.sshdMode -eq "service" -or $heal.sshdMode -eq "managed_fallback"))
 
-  # Smart conflict resolution: NEVER run Win32-OpenSSH MSI on top of an existing Inbox sshd (prevents MSI exit 1603!).
-  # Only resolve duplicate OpenSSH installations with explicit confirmation (or -AutoApprove from Admin Dashboard).
   if (-not $startedOk -and $isAdmin) {
     $sshState = Get-OpenSshInstallationState
-    if ($sshState.HasDuplicate -or ($sshState.Port22OwnerName -and $sshState.Port22OwnerName -notmatch '^sshd$')) {
-      $startedOk = Resolve-DuplicateOpenSshConflict -ApproveRemoval:$AutoApprove
-    } elseif (-not $sshState.ServiceExists) {
+    if (-not $sshState.ServiceExists) {
       $winNow = Get-WindowsInfo
       if ($winNow.Arch -ne "arm64") {
         $repairedSvc = Install-Win32OpenSshStableMsi
         if ($repairedSvc) {
-          $startedOk = Repair-OpenSshServerAndStart
+          $heal = Invoke-OpenSshHeal -AutoApprove:$AutoApprove -AllowManagedFallback:$false -RepoRootHint $RepoRoot -Source "EnsureOpenSshAfterMsi"
+          $startedOk = [bool]($heal -and $heal.ok -and $heal.port22)
         }
       }
+    } elseif ($sshState.HasDuplicate -or $sshState.HasWin32OnDisk) {
+      Write-Warn "OpenSSH heal incomplete after duplicate quarantine (binPath=$($sshState.ServiceBinPath))"
     } else {
-      Write-Warn "Service sshd ($($sshState.ServiceBinPath)) already exists but failed to start - skipping Win32-OpenSSH MSI to prevent exit 1603 (check Event Viewer or C:\ProgramData\ssh ACLs)"
+      Write-Warn "Service sshd ($($sshState.ServiceBinPath)) exists but failed heal - skipping Win32-OpenSSH MSI to prevent exit 1603"
+    }
+  }
+
+  # Offline OpenSSH zip from OTA bundle (vendor/OpenSSH) when Capability/MSI/GitHub all failed
+  if (-not (Get-Service -Name "sshd" -ErrorAction SilentlyContinue) -and $isAdmin) {
+    $offlineZip = Join-Path $RepoRoot "vendor\OpenSSH\OpenSSH-Win64.zip"
+    $offlineArm = Join-Path $RepoRoot "vendor\OpenSSH\OpenSSH-ARM64.zip"
+    $winArch = (Get-WindowsInfo).Arch
+    $pickZip = if ($winArch -eq "arm64" -and (Test-Path $offlineArm)) { $offlineArm } elseif (Test-Path $offlineZip) { $offlineZip } else { $null }
+    if ($pickZip) {
+      Write-Info "Installing OpenSSH from offline OTA bundle: $pickZip"
+      $tmpDir = Join-Path $env:TEMP ("OpenSSH-Offline-" + [Guid]::NewGuid().ToString("N"))
+      try {
+        Expand-Archive -Path $pickZip -DestinationPath $tmpDir -Force
+        $srcOpenSsh = $tmpDir
+        if (-not (Test-Path (Join-Path $srcOpenSsh "sshd.exe"))) {
+          $nested = Get-ChildItem $tmpDir -Directory | Select-Object -First 1
+          if ($nested) { $srcOpenSsh = $nested.FullName }
+        }
+        $destOpenSsh = Join-Path $env:ProgramFiles "OpenSSH"
+        if (-not (Test-Path $destOpenSsh)) { New-Item -ItemType Directory -Path $destOpenSsh -Force | Out-Null }
+        Copy-Item -Path (Join-Path $srcOpenSsh "*") -Destination $destOpenSsh -Recurse -Force
+        $installScript = Join-Path $destOpenSsh "install-sshd.ps1"
+        if (Test-Path $installScript) {
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript | Out-Null
+          $heal = Invoke-OpenSshHeal -AutoApprove:$true -AllowManagedFallback:$false -RepoRootHint $RepoRoot -Source "EnsureOpenSshOffline"
+          $startedOk = [bool]($heal -and $heal.ok -and $heal.port22)
+        }
+      } catch {
+        Write-Warn "Offline OpenSSH install failed: $($_.Exception.Message)"
+      } finally {
+        Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+      }
     }
   }
 
@@ -1633,81 +1091,20 @@ function Ensure-OpenSshServerInstalled {
 
   $finalSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
   $portOpen = Test-LocalSshPort22
+  $healReport = Read-LastSshdHealReport -RepoRootHint $RepoRoot
+  $fallbackOk = [bool]($healReport -and $healReport.sshdMode -eq "managed_fallback" -and $healReport.port22)
   if ($finalSvc -and $finalSvc.Status -eq "Running" -and $portOpen) {
     Write-Ok "OpenSSH Server (sshd): Running + TCP 127.0.0.1:22 LISTENING"
     return $true
-  } elseif ($finalSvc -and $finalSvc.Status -eq "Running") {
-    Write-Ok "OpenSSH Server (sshd): Running"
+  }
+  if ($fallbackOk -and $portOpen) {
+    Write-Warn "OpenSSH managed_fallback loopback sshd -D listening on 127.0.0.1:22 (Windows service still broken)"
     return $true
   }
   $st = if ($finalSvc) { $finalSvc.Status } else { "NotInstalled" }
   $diagNote = if ($script:LastSshdDiagnosticError) { " | $($script:LastSshdDiagnosticError)" } else { "" }
   Write-Warn "OpenSSH Server (sshd) not ready (Status=$st, Port22=$portOpen$diagNote)"
   return $false
-}
-
-function Resolve-DuplicateOpenSshConflict {
-  param([switch]$ApproveRemoval)
-  if (-not (Test-IsAdministrator)) { return $false }
-
-  $state = Get-OpenSshInstallationState
-  $port22Conflict = ($state.Port22OwnerName -and $state.Port22OwnerName -notmatch '^sshd$')
-  if (-not $state.HasDuplicate -and -not $port22Conflict) {
-    return $false
-  }
-
-  $desc = if ($state.HasDuplicate) {
-    "Detected 2 conflicting OpenSSH installs (Inbox: $($state.InboxExe) AND Win32: $($state.Win32Exe)) causing sshd to fail"
-  } else {
-    "Detected another process ($($state.Port22OwnerName) PID $($state.Port22OwnerPid)) occupying TCP port 22"
-  }
-  Write-Warn $desc
-
-  $confirmed = [bool]$ApproveRemoval
-  if (-not $confirmed) {
-    if ($NonInteractive) {
-      Write-Warn "Skipping duplicate OpenSSH removal in NonInteractive mode (requires -AutoApprove)"
-      return $false
-    }
-    $ans = (Read-Host "  Duplicate/conflicting OpenSSH detected. Remove the duplicate Win32-OpenSSH service and keep ONE clean Inbox sshd? [Y/n]").Trim().ToLower()
-    $confirmed = ($ans -ne "n")
-  }
-  if (-not $confirmed) {
-    Write-Info "User skipped duplicate OpenSSH cleanup - keeping current configuration"
-    return $false
-  }
-
-  $prevEap = $ErrorActionPreference
-  try {
-    $ErrorActionPreference = "Continue"
-    Stop-StuckSshdService
-    Stop-Service -Name "sshd" -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 1
-
-    if ($state.HasDuplicate -and $state.HasInboxOpenSsh) {
-      # Keep clean Windows Inbox OpenSSH (C:\Windows\System32\OpenSSH\sshd.exe) and remove duplicate Win32-OpenSSH MSI/folder
-      $win32Dir = Split-Path -Parent $state.Win32Exe
-      $uninstScript = Join-Path $win32Dir "uninstall-sshd.ps1"
-      if (Test-Path $uninstScript) {
-        Write-Info "Removing duplicate Win32-OpenSSH service registration..."
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $uninstScript 2>$null | Out-Null
-      }
-      # Re-point or recreate sshd service cleanly pointing to Windows Inbox sshd.exe (LocalSystem)
-      $svcNow = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-      if ($svcNow) {
-        & sc.exe config sshd binPath= "`"$($state.InboxExe)`"" start= auto obj= LocalSystem 2>$null | Out-Null
-      } else {
-        & sc.exe create sshd binPath= "`"$($state.InboxExe)`"" start= auto obj= LocalSystem DisplayName= "OpenSSH SSH Server" 2>$null | Out-Null
-      }
-      Write-Ok "Configured clean single sshd service pointing to $($state.InboxExe)"
-    }
-  } catch {
-    Write-Warn "Duplicate OpenSSH cleanup warning: $($_.Exception.Message)"
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
-
-  return (Repair-OpenSshServerAndStart)
 }
 
 function Ensure-WindowsOpenSsh {
@@ -2105,13 +1502,56 @@ function Invoke-Doctor {
   $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
   $sshdRunning = [bool]($sshdSvc -and $sshdSvc.Status -eq "Running")
   $port22Open = Test-LocalSshPort22
+  $healSnap = Read-LastSshdHealReport -RepoRootHint $RepoRoot
+  $fallbackMode = [bool]($healSnap -and $healSnap.sshdMode -eq "managed_fallback" -and $port22Open)
   if ($sshdRunning -and $port22Open) {
     & $addCheck "sshd_port22" "services" "pass" "OpenSSH Server (sshd) ready (127.0.0.1:22 LISTENING)" "Status: Running" ""
+  } elseif ($fallbackMode) {
+    $fbDetail = if ($healSnap.diagnosticError) { [string]$healSnap.diagnosticError } else { "sshdMode=managed_fallback" }
+    & $addCheck "sshd_port22" "services" "warn" "OpenSSH managed_fallback (loopback sshd -D) — Windows service still broken" $fbDetail "Investigate SCM Event 7009 / Antivirus; service must return to Running"
   } else {
     $stTxt = if ($sshdSvc) { $sshdSvc.Status } else { "NotInstalled" }
-    $sshDiagObj = Get-SshdFailureDiagnostics
+    $sshDiagObj = Get-SshdFailureDiagnostics -IncludeProbe
     $sshDetail = if ($sshDiagObj -and $sshDiagObj.Summary) { "Status=$stTxt, Port22=$port22Open | $($sshDiagObj.Summary)" } else { "Status=$stTxt, Port22=$port22Open" }
     & $addCheck "sshd_port22" "services" "fail" "OpenSSH Server (sshd) not ready" $sshDetail "Run Setup-OneClick.bat (Admin) or Admin Dashboard 'Repair OpenSSH'"
+  }
+
+  # PhotoBooth-RemoteSSH must run as NT AUTHORITY\SYSTEM (hard-fail when task exists but not SYSTEM)
+  $remoteTaskOk = $false
+  $remoteTaskDetail = "Not registered"
+  try {
+    $rst = Get-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+    if ($rst) {
+      $principalUser = [string]$rst.Principal.UserId
+      if ($principalUser -match 'SYSTEM|S-1-5-18') {
+        $remoteTaskOk = $true
+        $remoteTaskDetail = "Principal=SYSTEM"
+      } else {
+        $remoteTaskDetail = "Principal=$principalUser (expected NT AUTHORITY\SYSTEM)"
+      }
+    } else {
+      $schOut = (& schtasks.exe /Query /TN "PhotoBooth-RemoteSSH" /V /FO LIST 2>$null | Out-String)
+      if ($schOut -match "PhotoBooth-RemoteSSH") {
+        if ($schOut -match "Run As User:\s*(.+)") {
+          $ru = $Matches[1].Trim()
+          if ($ru -match "SYSTEM") {
+            $remoteTaskOk = $true
+            $remoteTaskDetail = "Principal=SYSTEM (schtasks)"
+          } else {
+            $remoteTaskDetail = "Principal=$ru (expected SYSTEM)"
+          }
+        } else {
+          $remoteTaskDetail = "Task found via schtasks but Run As User unknown"
+        }
+      }
+    }
+  } catch {}
+  if ($remoteTaskOk) {
+    & $addCheck "remote_ssh_task_system" "services" "pass" "PhotoBooth-RemoteSSH Scheduled Task runs as SYSTEM" $remoteTaskDetail ""
+  } elseif ($remoteTaskDetail -eq "Not registered") {
+    & $addCheck "remote_ssh_task_system" "services" "fail" "PhotoBooth-RemoteSSH Scheduled Task not registered" $remoteTaskDetail "Run Setup-OneClick.bat as Administrator"
+  } else {
+    & $addCheck "remote_ssh_task_system" "services" "fail" "PhotoBooth-RemoteSSH is NOT running as SYSTEM" $remoteTaskDetail "Re-run Setup-OneClick.bat as Administrator so task uses NT AUTHORITY\SYSTEM"
   }
 
   if ($dccReachable) {
@@ -3126,7 +2566,11 @@ function Invoke-RepairSsh {
 
   if ($isAdmin) {
     try {
-      $ok = [bool](Ensure-WindowsOpenSsh)
+      $healResult = Invoke-OpenSshHeal -AutoApprove:$true -AllowManagedFallback:$true -RepoRootHint $RepoRoot -Source "RepairSsh"
+      $ok = [bool]($healResult -and $healResult.ok -and $healResult.port22)
+      if (-not $ok -and $healResult -and $healResult.diagnosticError) {
+        $errText = [string]$healResult.diagnosticError
+      }
     } catch {
       $errText = $_.Exception.Message
       Write-Warn "Ensure-WindowsOpenSsh warning: $errText"
@@ -3173,21 +2617,41 @@ function Invoke-RepairSsh {
 
   $finalState = Get-OpenSshInstallationState
   $port22 = Test-LocalSshPort22
-  $repaired = [bool]($finalState.ServiceStatus -eq "Running" -and $port22)
+  $healSnap = Read-LastSshdHealReport -RepoRootHint $RepoRoot
+  $fallbackOk = [bool]($healSnap -and $healSnap.sshdMode -eq "managed_fallback" -and $port22)
+  $repaired = [bool](($finalState.ServiceStatus -eq "Running" -and $port22) -or $fallbackOk)
   $diagDetail = $script:LastSshdDiagnosticError
+  if (-not $diagDetail -and $healSnap -and $healSnap.diagnosticError) {
+    $diagDetail = [string]$healSnap.diagnosticError
+  }
   if (-not $repaired -and -not $diagDetail) {
-    $diagObj = Get-SshdFailureDiagnostics -SshdExe $finalState.ServiceBinPath
+    $diagObj = Get-SshdFailureDiagnostics -SshdExe $finalState.ServiceBinPath -IncludeProbe
     if ($diagObj -and $diagObj.Summary) { $diagDetail = $diagObj.Summary }
   }
   $combinedErr = @($errText, $diagDetail) | Where-Object { $_ } | Select-Object -Unique
   $errSuffix = if ($combinedErr.Count -gt 0) { " | " + ($combinedErr -join " | ") } else { "" }
-  $sumText = if ($repaired) {
+  $modeLabel = if ($fallbackOk) { "managed_fallback" } elseif ($finalState.ServiceStatus -eq "Running") { "service" } else { "failed" }
+  $sumText = if ($repaired -and $fallbackOk) {
+    "OpenSSH WARN managed_fallback: loopback sshd -D on 127.0.0.1:22 (Windows service still broken)$errSuffix"
+  } elseif ($repaired) {
     "OpenSSH repaired: sshd Running + Port 22 LISTENING ($($finalState.ServiceBinPath))"
   } else {
     "OpenSSH not ready (Status=$($finalState.ServiceStatus), Port22=$port22$errSuffix)"
   }
   if ($sumText.Length -gt 380) { $sumText = $sumText.Substring(0, 380) }
-  if ($repaired) { Write-Ok $sumText } else { Write-Warn $sumText }
+  if ($repaired -and -not $fallbackOk) { Write-Ok $sumText } else { Write-Warn $sumText }
+
+  $scmIds = @()
+  if ($healSnap -and $healSnap.scmEvents) {
+    foreach ($ev in @($healSnap.scmEvents)) {
+      if ($ev.id) { $scmIds += [int]$ev.id }
+    }
+  }
+  $probeErr = $null
+  if ($healSnap -and $healSnap.foregroundProbe) {
+    $probeErr = [string]$healSnap.foregroundProbe.stderr
+    if (-not $probeErr) { $probeErr = [string]$healSnap.foregroundProbe.stdout }
+  }
 
   $resPayload = @{
     ok      = $repaired
@@ -3200,9 +2664,14 @@ function Invoke-RepairSsh {
       port22Listening = $port22
       hasDuplicate    = $finalState.HasDuplicate
       diagnosticError = $diagDetail
+      sshdMode        = $modeLabel
+      scmEventIds     = $scmIds
+      foregroundProbe = $probeErr
+      fallbackRunning = $fallbackOk
     }
-  } | ConvertTo-Json -Depth 5 -Compress
+  } | ConvertTo-Json -Depth 6 -Compress
   Write-BootstrapLine "__PB_CMD_RESULT__:$resPayload"
+  if (-not $repaired) { $global:LASTEXITCODE = 1 }
   return $repaired
 }
 
@@ -3235,7 +2704,7 @@ function Invoke-ProvisionAll {
     $uacHandoff = $null
     try {
       $selfScript = Join-Path $RepoRoot "scripts\windows-bootstrap.ps1"
-      $uacArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$selfScript`"", "-Action", "ProvisionAll", "-AutoInstall")
+      $uacArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$selfScript`"", "-Action", "ProvisionAll", "-AutoInstall", "-AutoApprove")
       if ($env:PB_BOOTH_ID -or $env:PB_BOOTH_TOKEN -or $env:PB_CENTRAL_URL -or $env:PB_INSTALL_DIR) {
         $uacHandoff = Join-Path $env:TEMP ("pb-uac-handoff-" + [Guid]::NewGuid().ToString("N") + ".json")
         $payload = @{
@@ -3256,9 +2725,14 @@ function Invoke-ProvisionAll {
       if ($p -and $p.ExitCode -eq 0) {
         return
       }
-      Write-Warn "Elevated run exited with code $(if ($p) { $p.ExitCode } else { -1 }) - continuing with current privileges"
+      if ($p -and $p.ExitCode -ne 0) {
+        Write-Warn "Elevated ProvisionAll exited with code $($p.ExitCode) (sshd/tunnel Doctor FAIL)"
+        exit $p.ExitCode
+      }
+      Write-Warn "Elevated run did not return an exit code - continuing with current privileges"
     } catch {
-      Write-Warn "UAC elevation declined ($($_.Exception.Message)) - continuing as standard user (sshd/Firewall/USB tuning require Admin)"
+      Write-Warn "UAC elevation declined ($($_.Exception.Message)) - FAIL: OpenSSH/Firewall/RemoteSSH require Administrator. Re-run Setup-OneClick.bat and accept UAC."
+      exit 1
     } finally {
       if ($uacHandoff -and (Test-Path $uacHandoff)) {
         Remove-Item $uacHandoff -Force -ErrorAction SilentlyContinue
@@ -3268,6 +2742,9 @@ function Invoke-ProvisionAll {
 
   $script:AutoInstall = $true
   $AutoInstall = $true
+  $script:AutoApprove = $true
+  $AutoApprove = $true
+  $provisionFailed = $false
 
   # Step 1: Core Runtime (Node.js 22 LTS + Bridge deps + .env.agent idempotent preservation)
   Ensure-Node22 | Out-Null
@@ -3308,11 +2785,13 @@ BOOTH_BUNDLE_URL=
   }
 
   # Step 2: OpenSSH Server (sshd) + Firewall 22 + Support SSH Public Keys + Active TCP 22 verification
+  $sshOk = $false
   try {
-    Ensure-WindowsOpenSsh | Out-Null
+    $sshOk = [bool](Ensure-WindowsOpenSsh)
   } catch {
     Write-Warn "OpenSSH Server setup warning: $($_.Exception.Message)"
   }
+  if (-not $sshOk) { $provisionFailed = $true }
 
   # Step 3: digiCamControl Auto-Install + settings.xml (5513 + StartMinimized) + launch & verify HTTP 200
   try {
@@ -3327,6 +2806,7 @@ BOOTH_BUNDLE_URL=
     Invoke-InstallRemoteSsh
   } catch {
     Write-Warn "PhotoBooth-RemoteSSH setup warning: $($_.Exception.Message)"
+    $provisionFailed = $true
   }
 
   # Step 5: Windows Power Plan / USB Selective Suspend Stability Tuning + Kiosk Auto-Start
@@ -3337,19 +2817,42 @@ BOOTH_BUNDLE_URL=
     Write-Warn "Kiosk Auto-Start setup warning: $($_.Exception.Message)"
   }
 
-  # Step 5b: Interactive whitelisted camera-conflict cleanup (asks confirmation before closing LumaBooth/dslrBooth/etc.)
+  # Step 5b: Whitelisted camera-conflict cleanup (AutoApprove during ProvisionAll)
   try {
-    Invoke-CleanupConflicts | Out-Null
+    Invoke-CleanupConflicts -Approve:$true | Out-Null
   } catch {
     Write-Warn "Camera conflict cleanup warning: $($_.Exception.Message)"
   }
 
   # Step 6: Full-System Hardware & Readiness Audit (Scorecard + JSON report to Central)
+  $doctorFail = 0
   try {
-    Invoke-Doctor -Source "provision_all" | Out-Null
+    $doctorReport = Invoke-Doctor -Source "provision_all"
+    if ($doctorReport -and $doctorReport.summary) {
+      $doctorFail = [int]$doctorReport.summary.fail
+    }
   } catch {
     Write-Warn "Doctor audit warning: $($_.Exception.Message)"
   }
+
+  # Hard-fail ProvisionAll when sshd/tunnel Doctor checks FAIL (no more false-success exit 0)
+  $port22Ok = Test-LocalSshPort22
+  $sshStatePath = Join-Path $RepoRoot "data\bridge\remote-ssh-state.json"
+  $tunnelOk = $false
+  if (Test-Path $sshStatePath) {
+    try {
+      $st = Get-Content $sshStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+      $tunnelOk = [bool]($st.running -and $st.hostname)
+    } catch {}
+  }
+  if (-not $port22Ok -or -not $tunnelOk -or $doctorFail -gt 0) {
+    $provisionFailed = $true
+  }
+  if ($provisionFailed) {
+    Write-Warn "ProvisionAll completed with FAIL (sshd Port22=$port22Ok, tunnel=$tunnelOk, doctorFail=$doctorFail)"
+    exit 1
+  }
+  Write-Ok "ProvisionAll completed successfully (sshd + RemoteSSH Doctor PASS)"
 }
 
 function Ensure-CloudflareTunnelService($envMap) {
@@ -3528,7 +3031,10 @@ try {
     "InstallRemoteSsh" { Invoke-InstallRemoteSsh }
     "ProvisionAll"     { Invoke-ProvisionAll }
     "CleanupConflicts" { Invoke-CleanupConflicts -Approve:$AutoApprove }
-    "RepairSsh"        { Invoke-RepairSsh }
+    "RepairSsh"        {
+      $repairOk = Invoke-RepairSsh
+      if (-not $repairOk) { exit 1 }
+    }
     "RestartKiosk"     { Invoke-RestartKiosk }
     "SetupCustomerCF"  { Invoke-SetupCustomerCloudflare }
     "Stop"             { Invoke-StopAll }

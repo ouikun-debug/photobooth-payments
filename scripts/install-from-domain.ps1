@@ -291,7 +291,10 @@ try {
     $env:PB_AUTO_INSTALL = "1"
     if ($IsAdmin) {
       Write-Host "  [INFO] Running as Administrator - executing One-Click ProvisionAll + Full System Doctor..." -ForegroundColor Cyan
-      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BootstrapPath -Action ProvisionAll -AutoInstall
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BootstrapPath -Action ProvisionAll -AutoInstall -AutoApprove
+      if ($LASTEXITCODE -ne 0) {
+        throw "ProvisionAll failed with exit code $LASTEXITCODE (sshd/tunnel Doctor FAIL)"
+      }
     } else {
       Write-Host "  [INFO] Requesting Administrator permission (UAC) for One-Click ProvisionAll (sshd, Firewall 22, digiCamControl, cloudflared, 24/7 Remote SSH, USB tuning)..." -ForegroundColor Cyan
       $ElevatedOk = $false
@@ -310,7 +313,7 @@ try {
         } catch {}
 
         $AdminProc = Start-Process -FilePath "powershell.exe" `
-          -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$BootstrapPath`"", "-Action", "ProvisionAll", "-AutoInstall", "-HandoffFile", "`"$HandoffFile`"" `
+          -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$BootstrapPath`"", "-Action", "ProvisionAll", "-AutoInstall", "-AutoApprove", "-HandoffFile", "`"$HandoffFile`"" `
           -WorkingDirectory $InstallDir `
           -Verb RunAs `
           -Wait `
@@ -320,17 +323,18 @@ try {
           Write-Host "  [OK]   One-Click elevated ProvisionAll completed (sshd + digiCamControl + 24/7 Remote SSH + Power/USB tuning + Doctor)" -ForegroundColor Green
         } else {
           $code = if ($AdminProc) { $AdminProc.ExitCode } else { -1 }
-          Write-Host "  [WARN] Elevated setup exited with code $code - running fallback user-level setup..." -ForegroundColor Yellow
+          Write-Host "  [FAIL] Elevated ProvisionAll exited with code $code (sshd/tunnel not ready). OpenSSH was NOT installed." -ForegroundColor Red
         }
       } catch {
-        Write-Host "  [WARN] UAC elevation was declined or unavailable ($($_.Exception.Message)) - sshd/firewall require Admin; running user-level setup..." -ForegroundColor Yellow
+        Write-Host "  [FAIL] UAC elevation declined or unavailable ($($_.Exception.Message)). OpenSSH/Firewall/RemoteSSH REQUIRE Administrator - re-run and accept UAC." -ForegroundColor Red
       } finally {
         if ($HandoffFile -and (Test-Path $HandoffFile)) {
           Remove-Item $HandoffFile -Force -ErrorAction SilentlyContinue
         }
       }
       if (-not $ElevatedOk) {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BootstrapPath -Action InstallAutoStart -AutoInstall
+        Write-Host "  [FAIL] Skipping silent AutoStart-only fallback (would hide missing sshd). Fix UAC/Admin and re-run installer." -ForegroundColor Red
+        throw "ProvisionAll requires Administrator (UAC). sshd was not installed."
       }
     }
   } catch {

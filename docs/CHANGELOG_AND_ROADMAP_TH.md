@@ -16,16 +16,28 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.24` Live (`151eeca`) / `v1.2.25` Ready Locally** | `v1.2.25` เพิ่ม **Deep OpenSSH Config & Host-Key ACL Recovery** (`Invoke-SshdDeepRecovery` + `Get-SshdFailureDiagnostics`) ใน `scripts/windows-bootstrap.ps1` และ `remote-ssh-tunnel.ps1` (จับ `sshd -t` + `OpenSSH/Operational` Event Log 3 รายการล่าสุด, สำรอง `sshd_config.bak` และรีเซ็ตจาก `sshd_config_default`, สร้าง host keys ด้วย `ssh-keygen.exe -A`, ล็อก ACL `ssh_host_*_key` + `administrators_authorized_keys`, ตั้ง `sc.exe config sshd ... obj= LocalSystem`, รอ 5s ยืนยันพอร์ต 22) + แก้ heartbeat ไม่ลบ `sshd` error ของ standalone tunnel (**รอยืนยัน commit / push / deploy VPS / publish OTA**) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.25` Live (`eb87c1b`) / `v1.2.26` Ready Locally** | `v1.2.26` รวม **Single OpenSSH Healer SSOT** (`scripts/openssh-heal.ps1`), SCM Event 7000/7009/7023/7024 + foreground `sshd -d -e -p 2222` probe, loopback `sshd -D` `managed_fallback`, observability fixes (`getPublicStatus` / `lastDiagnostics` / Admin badges), และ One-Click fail-on-sshd (**รอยืนยัน commit / push / deploy / OTA**) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 8`** | WAL mode, Foreign Keys ON, Migration v8 (ตาราง `booth_remote_commands`) |
-| **Automated Test Suite** | 🟢 **62 / 62 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (62 suites รวม Deep OpenSSH Recovery & UTF-8 BOM invariants + PS 5.1 Static Syntax Auditor), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **63 / 63 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint, Prettier, `tsc`, `node:test` (63 suites รวม SSOT heal / SCM 7009 fallback / observability), Vite Admin+Kiosk |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.24` Published / `v1.2.25` Ready** | `v1.2.25` พร้อมเผยแพร่ขึ้น Central OTA Hub หลังผู้ใช้ยืนยัน |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.25` Published / `v1.2.26` Ready** | `v1.2.26` พร้อมเผยแพร่หลังยืนยัน — คาดว่าแก้ Event 7009 บน `columboo` ด้วย `managed_fallback` หรือ visibility เต็ม |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.26` Single OpenSSH Healer + SCM 7009 CaptureDiag/Probe + loopback `sshd -D` fallback + One-Click fail-closed
+**หัวข้อ:** แก้สถาปัตยกรรมซ่อม `sshd` ที่ซ้อนหลายชั้น + เคส `columboo` ที่ `sshd -t` ผ่านแต่ `Start-Service` ติด **SCM Event 7009**
+- **`scripts/openssh-heal.ps1` (SSOT, UTF-8 BOM)**: state machine `Detect → CaptureDiag → QuarantineDuplicate → ResetProgramData → ConfigureService → Start → VerifyPort22 → WriteReport` + optional `managed_fallback`
+  - นิยาม `HasDuplicate` ใหม่ (Inbox+Win32 **และ** service ชี้ Win32/ambiguous) + quarantine `OpenSSH.bak-<timestamp>`
+  - CaptureDiag: `sshd -t` + System SCM **7000/7009/7023/7024** + foreground probe `sshd.exe -d -e -p 2222` (3s)
+  - Emergency: `sshd.exe -D -o ListenAddress=127.0.0.1` เมื่อ 7009 และ binary รันได้ → `sshdMode=managed_fallback`
+  - SSOT artifact: `data/bridge/last-sshd-heal.json` (+ netsh firewall fallback, SID-only icacls)
+- **`windows-bootstrap.ps1` / `remote-ssh-tunnel.ps1`**: dotsource healer เดียว; ProvisionAll/`install-from-domain` **exit ≠ 0** เมื่อ sshd/tunnel FAIL; `-AutoApprove`; UAC decline = FAIL ชัด; ARM64 cloudflared; Doctor hard-fail ถ้า RemoteSSH ไม่ใช่ SYSTEM; offline `vendor/OpenSSH`
+- **Bridge / Central / Admin**: `getPublicStatus` ใช้ `standalone.error ?? state.error`; heartbeat เก็บ `lastDiagnostics` + `remoteSshdMode`; แยก badge Tunnel 24/7 vs sshd ready vs sshd `[WARN] fallback`; RemoteRemediationBar โชว์ `diagnosticError` / SCM / probe
+- **Tests**: SSOT schema, 7009+fallback fixtures, observability, One-Click exit semantics
+- **Evidence gate (`columboo`)**: หลัง OTA ต้องได้ `Running+Port22` หรือ `sshdMode=managed_fallback` + Port22 + Admin `[WARN]` พร้อม `last-sshd-heal.json` มี 7009 + probe
 
 ### 2026-12-08 — `v1.2.25` Deep OpenSSH Config/ACL Auto-Recovery (`sshd_config_default` + `ssh-keygen -A` + `OpenSSH/Operational` Event Log Diagnostics)
 **หัวข้อ:** ปิดปัญหาที่พบจริงบนตู้ `columboo` (`v1.2.24`) หลังจากสลับ `sshd` กลับไปชี้ `C:\Windows\System32\OpenSSH\sshd.exe` แต่ `Start-Service sshd` ยังล้มเหลว (`Status=Stopped, Port22=False`) จาก `sshd_config` / `ssh_host_*_key` ACLs ที่ค้างมาจาก Win32-OpenSSH MSI โดยไม่แสดงสาเหตุจริงจาก `sshd -t` / Event Log
@@ -436,6 +448,8 @@
 - [x] **ตรวจเช็ก Nginx & Cloudflare Caching/Brotli บน `bsm`**: ตรวจสอบ `/opt/bsm-costing/nginx/conf.d/photobooth.conf` และยิงตรวจโดเมนจริงแล้ว — ส่ง `content-encoding: br` (`12.3 KB` สำหรับ `index-*.js`), `cache-control: public, max-age=31536000, immutable`, `COOP: same-origin` และ `HSTS` ครบถ้วน
 - [x] **Embed Git Commit SHA ใน `/health`**: เพิ่ม `resolveServerBuildInfo()` + `Dockerfile` `ARG BUILD_COMMIT` + `compose.yaml` + Automated Tests (พร้อมทำงานทันทีเมื่อ Deploy รอบถัดไป)
 - [x] **Commit, Push, Deploy `v1.2.3` + Publish Windows Booth OTA (`npm run release:publish`)**: Deploy ขึ้น VPS (`Host bsm`) พร้อม `BUILD_COMMIT` และเผยแพร่ Windows Booth OTA `v1.2.3` (`stable`) เรียบร้อยแล้ว
+- [x] **OpenSSH Single Healer + SCM 7009 hardening (`v1.2.26` local)**: `openssh-heal.ps1` SSOT, CaptureDiag (SCM+probe), loopback `managed_fallback`, observability + One-Click fail-closed
+- [ ] **Ship `v1.2.26` + verify on `columboo`**: commit/push/deploy/OTA แล้วพิสูจน์ `Running+Port22` หรือ `sshdMode=managed_fallback` + Admin `[WARN]` + `last-sshd-heal.json`
 
 ### ระยะสั้น (P1 — 1–2 สัปดาห์)
 - [ ] **Scheduled Automated Reports (LINE / Email Daily & Weekly Digest)**: สรุปยอดขาย, อันดับกรอบขายดี, อัตราปิดการขาย และสถานะกระดาษปริ้นเตอร์ส่งเข้า LINE/อีเมลเจ้าของตู้ทุกคืนเวลา 23:00 น. (UTC+7)

@@ -282,10 +282,13 @@ export interface CloudflareTunnelStatus {
   remoteMode?: 'named' | 'quick' | 'stopped';
   remoteRunning?: boolean;
   remoteSshdStatus?: string | null;
+  remoteSshdMode?: 'service' | 'managed_fallback' | 'failed' | string | null;
   remoteSshUser?: string | null;
   remoteUpdatedAt?: string | null;
   serviceStatus: string | null;
   error: string | null;
+  tunnelError?: string | null;
+  sshdError?: string | null;
   updatedAt?: string;
 }
 

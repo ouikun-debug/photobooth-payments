@@ -124,9 +124,13 @@ export function readStandaloneRemoteSshState(
       hostname: alive ? hostname : null,
       remoteProtocol: 'ssh',
       sshdStatus: typeof parsed.sshdStatus === 'string' ? parsed.sshdStatus.trim().slice(0, 32) : null,
+      sshdMode:
+        typeof parsed.sshdMode === 'string' && parsed.sshdMode.trim()
+          ? parsed.sshdMode.trim().slice(0, 32)
+          : null,
       sshUser: sanitizeSshUser(parsed.sshUser ?? parsed.windowsUsername),
       error:
-        typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error.trim().slice(0, 200) : null,
+        typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error.trim().slice(0, 360) : null,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt.slice(0, 40) : null,
       watchdogPid,
       cloudflaredPid,
@@ -924,10 +928,14 @@ export function createCfTunnelManager({
         remoteMode: standalone.mode,
         remoteRunning: standalone.running,
         remoteSshdStatus: standalone.sshdStatus,
+        remoteSshdMode: standalone.sshdMode || null,
         remoteSshUser: standalone.sshUser || localSshUser,
         remoteUpdatedAt: standalone.updatedAt,
         serviceStatus: state.serviceStatus,
-        error: state.error,
+        // Prefer standalone sshd/watchdog error over Kiosk tunnel error when RemoteSSH is active
+        error: standalone.error ?? state.error,
+        tunnelError: state.error,
+        sshdError: standalone.error,
         binaryFound: Boolean(resolvedBinary || standalone.alive),
         updatedAt: state.updatedAt,
       };

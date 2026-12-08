@@ -67,6 +67,11 @@ export function CfTunnelBadge({
   const standaloneSshLive = Boolean(
     cf.remoteStandalone && cf.remoteUrl && cf.remoteMode !== 'stopped' && cf.remoteRunning !== false,
   );
+  const sshdReady = cf.remoteSshdStatus === 'Running' && cf.remoteSshdMode !== 'managed_fallback';
+  const sshdFallback = cf.remoteSshdMode === 'managed_fallback';
+  const sshdBroken = Boolean(
+    standaloneSshLive && cf.remoteSshdStatus && cf.remoteSshdStatus !== 'Running' && !sshdFallback,
+  );
   const anyTunnelHealthy = Boolean(cf.running || standaloneSshLive);
 
   async function copyText(key: 'web' | 'remote', text: string) {
@@ -86,10 +91,36 @@ export function CfTunnelBadge({
           <span
             className="badge ok"
             style={{ fontSize: 11 }}
-            title={`Remote SSH ทำงานแยกจาก Kiosk 24/7 (${cf.remoteMode === 'named' ? 'Named Tunnel' : 'Quick Tunnel'})`}
+            title={`Tunnel 24/7 (${cf.remoteMode === 'named' ? 'Named Tunnel' : 'Quick Tunnel'}) — ไม่รวมสถานะ sshd`}
+          >
+            <Globe size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+            Tunnel 24/7
+          </span>
+        )}
+        {sshdReady && (
+          <span className="badge ok" style={{ fontSize: 11 }} title="Windows sshd Running + Port 22">
+            <Terminal size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+            sshd ready
+          </span>
+        )}
+        {sshdFallback && (
+          <span
+            className="badge warn"
+            style={{ fontSize: 11 }}
+            title={cf.error || 'sshd managed_fallback (loopback -D) — Windows service ยังพัง'}
           >
             <Terminal size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
-            SSH 24/7
+            sshd [WARN] fallback
+          </span>
+        )}
+        {sshdBroken && (
+          <span
+            className="badge"
+            style={{ fontSize: 11, background: '#fee2e2', color: '#991b1b' }}
+            title={cf.error || `sshd: ${cf.remoteSshdStatus}`}
+          >
+            <Terminal size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+            sshd {cf.remoteSshdStatus}
           </span>
         )}
         {(cf.running || cf.publicUrl || !standaloneSshLive) && (
@@ -149,7 +180,22 @@ export function CfTunnelBadge({
           <span>Cloudflare Tunnel</span>
           {standaloneSshLive && (
             <span className="badge ok" style={{ fontSize: 11 }}>
-              SSH 24/7 ({cf.remoteMode === 'named' ? 'Named Tunnel' : 'Quick Tunnel'})
+              Tunnel 24/7 ({cf.remoteMode === 'named' ? 'Named Tunnel' : 'Quick Tunnel'})
+            </span>
+          )}
+          {sshdReady && (
+            <span className="badge ok" style={{ fontSize: 11 }}>
+              sshd ready
+            </span>
+          )}
+          {sshdFallback && (
+            <span className="badge warn" style={{ fontSize: 11 }} title={cf.error || undefined}>
+              sshd [WARN] fallback
+            </span>
+          )}
+          {sshdBroken && (
+            <span className="badge" style={{ fontSize: 11, background: '#fee2e2', color: '#991b1b' }}>
+              sshd {cf.remoteSshdStatus}
             </span>
           )}
           {(cf.running || cf.publicUrl || !standaloneSshLive) && (
@@ -200,8 +246,16 @@ export function CfTunnelBadge({
             <code style={{ fontSize: 11, color: '#334155', wordBreak: 'break-all' }}>
               {cf.remoteSshUser ? `${cf.remoteSshUser}@` : ''}
               {extractHostname(cf.remoteUrl)} ({(cf.remoteProtocol || 'ssh').toUpperCase()}
-              {cf.remoteSshdStatus ? ` · sshd: ${cf.remoteSshdStatus}` : ''})
+              {cf.remoteSshdStatus
+                ? ` · sshd: ${cf.remoteSshdStatus}${cf.remoteSshdMode ? `/${cf.remoteSshdMode}` : ''}`
+                : ''}
+              )
             </code>
+            {cf.error && (
+              <span style={{ fontSize: 11, color: '#991b1b', wordBreak: 'break-word' }} title={cf.error}>
+                {cf.error.length > 120 ? `${cf.error.slice(0, 120)}…` : cf.error}
+              </span>
+            )}
             {cf.remoteSshUser && (
               <span className="badge" style={{ fontSize: 11, background: '#e2e8f0', color: '#0f172a' }}>
                 User: {cf.remoteSshUser}

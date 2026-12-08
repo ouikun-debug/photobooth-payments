@@ -1348,7 +1348,7 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   const bootstrapSrc = fs.readFileSync(bootstrapPath, 'utf8');
   const remoteSshSrc = fs.readFileSync(remoteSshPath, 'utf8');
 
-  // 2. install-from-domain.ps1 must verify existing .env.agent, upsert credentials immediately after /provision (before ZIP download!), preserve bin/, run InstallAutoStart -AutoInstall, and detach Start
+  // 2. install-from-domain.ps1 must verify existing .env.agent, upsert credentials immediately after /provision (before ZIP download!), preserve bin/, require Admin ProvisionAll, and detach Start
   assert.match(installSrc, /function Upsert-EnvAgent/);
   assert.match(installSrc, /releases\/latest/);
   const provisionIdx = installSrc.indexOf('/api/public/booths/provision');
@@ -1359,7 +1359,7 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
     'Upsert-EnvAgent must run IMMEDIATELY after /provision and BEFORE ZIP download so BOOTH_TOKEN is never lost',
   );
   assert.match(installSrc, /\$Preserve = @\("\.env\.agent", "data", "logs", "bin"\)/);
-  assert.match(installSrc, /-Action InstallAutoStart -AutoInstall/);
+  assert.match(installSrc, /-Action ProvisionAll -AutoInstall/);
   assert.match(
     installSrc,
     /Start-Process -FilePath "powershell\.exe"[\s\S]*?-Action", "Start", "-AutoInstall"/,
@@ -1368,7 +1368,7 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   // 3. windows-bootstrap.ps1 must support -AutoInstall, install cloudflared (with portable bin\cloudflared.exe fallback) + OpenSSH.Server, preserve bin/ during OTA, and use multi-process Test-KioskBrowserRunning watchdog
   assert.match(bootstrapSrc, /\[switch\]\$AutoInstall/);
   assert.match(bootstrapSrc, /function Find-CloudflaredExe[\s\S]*?bin\\cloudflared\.exe/);
-  assert.match(bootstrapSrc, /function Ensure-CloudflaredInstalled[\s\S]*?cloudflared-windows-amd64\.exe/);
+  assert.match(bootstrapSrc, /function Ensure-CloudflaredInstalled[\s\S]*?cloudflared-windows-\$cfArch\.exe/);
   assert.match(bootstrapSrc, /function Invoke-InstallRemoteSsh[\s\S]*?Ensure-CloudflaredInstalled/);
   assert.match(bootstrapSrc, /Get-WindowsCapability -Online -Name "OpenSSH\.Server\*"/);
   assert.match(bootstrapSrc, /Add-WindowsCapability -Online -Name \$capName/);
@@ -1393,17 +1393,19 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   assert.match(bootstrapSrc, /function Copy-CloudflaredToLocalBin/);
   assert.match(bootstrapSrc, /Start-Process -FilePath \$psExe[\s\S]*?watchdogScript/);
 
-  // 5. v1.2.18–v1.2.21 full one-click ProvisionAll & auto-elevation invariants:
+  // 5. v1.2.18–v1.2.26 full one-click ProvisionAll & auto-elevation invariants:
   //    - install-from-domain.ps1 auto-elevates via UAC (-Verb RunAs -Wait -PassThru) passing PB_* env via temp -HandoffFile
-  //      and invokes -Action ProvisionAll -AutoInstall (with graceful non-Admin fallback)
+  //      and invokes -Action ProvisionAll -AutoInstall -AutoApprove (UAC decline = hard FAIL, no silent AutoStart-only)
   assert.match(installSrc, /WindowsBuiltInRole\]::Administrator/);
   assert.match(
     installSrc,
-    /Start-Process -FilePath "powershell\.exe"[\s\S]*?-Action", "ProvisionAll", "-AutoInstall"[\s\S]*?-Verb RunAs[\s\S]*?-Wait[\s\S]*?-PassThru/,
+    /Start-Process -FilePath "powershell\.exe"[\s\S]*?-Action", "ProvisionAll", "-AutoInstall", "-AutoApprove"[\s\S]*?-Verb RunAs[\s\S]*?-Wait[\s\S]*?-PassThru/,
   );
   assert.match(installSrc, /-HandoffFile/);
   assert.match(installSrc, /pb-uac-handoff-/);
   assert.match(installSrc, /if \(-not \$ElevatedOk\)/);
+  assert.match(installSrc, /ProvisionAll requires Administrator/);
+  assert.doesNotMatch(installSrc, /-Action InstallAutoStart -AutoInstall/);
   assert.match(installSrc, /Get-Service -Name "sshd"/);
   assert.match(installSrc, /remote-ssh-state\.json/);
 
@@ -1429,14 +1431,17 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
 
   //    - windows-bootstrap.ps1 has 3-stage Ensure-OpenSshServerInstalled, ProvisionAll, digiCamControl auto-install + 5513 + StartMinimized,
   //      Power/USB Selective Suspend tuning, and upgraded Doctor scorecard + Central /diagnostics upload
-  assert.match(bootstrapSrc, /function Test-LocalSshPort22/);
+  assert.match(bootstrapSrc, /openssh-heal\.ps1/);
   assert.match(bootstrapSrc, /function Ensure-OpenSshServerInstalled/);
   assert.match(
     bootstrapSrc,
     /https:\/\/github\.com\/PowerShell\/Win32-OpenSSH\/releases\/latest\/download\//,
   );
   assert.match(bootstrapSrc, /install-sshd\.ps1/);
-  assert.match(bootstrapSrc, /New-NetFirewallRule -Name "OpenSSH-Server-In-TCP"[\s\S]*?-LocalPort 22/);
+  const healSrc = fs.readFileSync(path.join(process.cwd(), 'scripts', 'openssh-heal.ps1'), 'utf8');
+  assert.match(healSrc, /function Test-LocalSshPort22/);
+  assert.match(healSrc, /New-NetFirewallRule -Name "OpenSSH-Server-In-TCP"[\s\S]*?-LocalPort 22/);
+  assert.match(healSrc, /netsh\.exe advfirewall/);
   assert.match(bootstrapSrc, /Invoke-InstallRemoteSsh[\s\S]*?Ensure-OpenSshServerInstalled/);
   assert.match(bootstrapSrc, /\$ErrorActionPreference = "Continue"[\s\S]*?& schtasks\.exe \/Create/);
   assert.match(bootstrapSrc, /if \(\$watchdogPids\.Count -gt 0 -and -not \$stateHealthy\)/);
@@ -1444,7 +1449,7 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   assert.match(bootstrapSrc, /GetFolderPath\("CommonStartup"\)/);
   assert.match(bootstrapSrc, /function Test-IsAdministrator/);
   assert.match(bootstrapSrc, /function Install-Win32OpenSshStableMsi[\s\S]*?OpenSSH-Win64-v9\.5\.0\.0\.msi/);
-  assert.match(bootstrapSrc, /function Repair-OpenSshServerAndStart[\s\S]*?sshd_config/);
+  assert.match(healSrc, /function Repair-OpenSshServerAndStart[\s\S]*?Reset-OpenSshProgramData|sshd_config/);
   assert.match(bootstrapSrc, /function Install-SupportSshPublicKeys[\s\S]*?administrators_authorized_keys/);
   assert.match(bootstrapSrc, /\*S-1-5-32-544:F[\s\S]*?\*S-1-5-18:F/);
   assert.match(bootstrapSrc, /function Ensure-WindowsOpenSsh/);
@@ -1472,7 +1477,7 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   assert.match(bootstrapSrc, /function Invoke-StopAll[\s\S]*?Get-ProtectedRemoteSshPids/);
   assert.match(remoteSshSrc, /function Sync-SupportSshPublicKeys[\s\S]*?administrators_authorized_keys/);
   assert.match(remoteSshSrc, /windowsUsername\s*=\s*\$SshUser/);
-  assert.match(remoteSshSrc, /Set-Service -Name "sshd" -StartupType Automatic/);
+  assert.match(remoteSshSrc, /Set-Service -Name "sshd" -StartupType Automatic|Invoke-OpenSshHeal/);
 
   // 6. Static undefined-function auditor across ALL scripts/*.ps1:
   //    Ensures no custom Verb-Noun PowerShell function is ever called without being defined
@@ -1566,6 +1571,16 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   for (const psFile of [installPath, bootstrapPath, remoteSshPath]) {
     const src = fs.readFileSync(psFile, 'utf8');
     const definedFns = new Set([...src.matchAll(/^\s*function\s+([A-Za-z0-9_-]+)/gm)].map((m) => m[1]));
+    // Merge functions from dotsourced companions (OpenSSH SSOT healer)
+    if (src.includes('openssh-heal.ps1')) {
+      const healCompanion = path.join(path.dirname(psFile), 'openssh-heal.ps1');
+      if (fs.existsSync(healCompanion)) {
+        const companionSrc = fs.readFileSync(healCompanion, 'utf8');
+        for (const fn of companionSrc.matchAll(/^\s*function\s+([A-Za-z0-9_-]+)/gm)) {
+          definedFns.add(fn[1]);
+        }
+      }
+    }
     const invokedFns = new Set(
       [
         ...src.matchAll(

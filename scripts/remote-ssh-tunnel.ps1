@@ -38,6 +38,13 @@ $BackoffSeconds = @(5, 15, 30)
 $KeepaliveIntervalSec = 120
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
+$OpenSshHealPath = Join-Path $PSScriptRoot "openssh-heal.ps1"
+if (Test-Path $OpenSshHealPath) {
+  . $OpenSshHealPath
+} else {
+  Write-Host "[WARN] openssh-heal.ps1 missing at $OpenSshHealPath"
+}
+
 function Ensure-Dir([string]$Path) {
   if ($Path -and -not (Test-Path $Path)) {
     New-Item -ItemType Directory -Path $Path -Force | Out-Null
@@ -417,152 +424,8 @@ function Get-SshdDiagnosticDetail {
 
 function Repair-SshdAsSystem {
   if (-not (Test-IsAdministrator)) { return $false }
-  $prevEap = $ErrorActionPreference
-  try {
-    $ErrorActionPreference = "Continue"
-    Write-WatchdogLog "INFO" "Running SYSTEM self-heal for Windows OpenSSH Server (sshd)..."
-
-    $inboxExe = Join-Path $env:SystemRoot "System32\OpenSSH\sshd.exe"
-    $win32Exe = Join-Path $env:ProgramFiles "OpenSSH\sshd.exe"
-    $goodExe = $null
-    if (Test-Path $inboxExe) { $goodExe = $inboxExe } elseif (Test-Path $win32Exe) { $goodExe = $win32Exe }
-
-    $cim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-    $curExe = ""
-    if ($cim -and $cim.PathName) {
-      if ($cim.PathName -match '^"([^"]+)"') { $curExe = $Matches[1] } else { $curExe = ($cim.PathName -split "\s+")[0] }
-    }
-
-    Stop-StuckSshdProcess
-    Stop-Service -Name "sshd" -Force -ErrorAction SilentlyContinue
-
-    # 1. Fix missing/broken binPath, Disabled startup type, and Inbox LocalSystem service account
-    if (-not $cim -and $goodExe) {
-      & sc.exe create sshd binPath= "`"$goodExe`"" start= auto obj= LocalSystem DisplayName= "OpenSSH SSH Server" 2>$null | Out-Null
-      $curExe = $goodExe
-    } elseif ($cim) {
-      if ($goodExe -and (-not $curExe -or -not (Test-Path $curExe))) {
-        Write-WatchdogLog "WARN" "sshd binPath '$curExe' missing - re-pointing to '$goodExe'"
-        & sc.exe config sshd binPath= "`"$goodExe`"" start= auto obj= LocalSystem 2>$null | Out-Null
-        $curExe = $goodExe
-      } else {
-        & sc.exe config sshd start= auto 2>$null | Out-Null
-        if ($curExe -ieq $inboxExe -and $cim.StartName -notmatch "LocalSystem") {
-          & sc.exe config sshd obj= LocalSystem 2>$null | Out-Null
-        }
-      }
-    }
-
-    $sshdExe = if ($curExe -and (Test-Path $curExe)) { $curExe } else { $goodExe }
-    $sshdDir = if ($sshdExe) { Split-Path -Parent $sshdExe } else { $null }
-
-    # 2. Ensure C:\ProgramData\ssh, logs folder, valid UTF-8 no-BOM sshd_config, host keys, and strict ACLs
-    $sshProgData = Join-Path $env:ProgramData "ssh"
-    Ensure-Dir $sshProgData
-    $sshLogsDir = Join-Path $sshProgData "logs"
-    Ensure-Dir $sshLogsDir
-
-    $sshdCfg = Join-Path $sshProgData "sshd_config"
-    $sshdBak = Join-Path $sshProgData "sshd_config.bak"
-    $defaultCfg = if ($sshdDir) { Join-Path $sshdDir "sshd_config_default" } else { $null }
-    # When running deep self-heal, back up existing sshd_config and reset from sshd_config_default so incompatible Win32/Inbox directives are cleared
-    if (Test-Path $sshdCfg) {
-      Copy-Item -Path $sshdCfg -Destination $sshdBak -Force -ErrorAction SilentlyContinue
-    }
-    if ($defaultCfg -and (Test-Path $defaultCfg)) {
-      Copy-Item -Path $defaultCfg -Destination $sshdCfg -Force -ErrorAction SilentlyContinue
-    } elseif (-not (Test-Path $sshdCfg)) {
-      $minimalCfg = "Port 22`r`nPubkeyAuthentication yes`r`nPasswordAuthentication yes`r`nAuthorizedKeysFile .ssh/authorized_keys`r`nSubsystem sftp sftp-server.exe`r`n`r`nMatch Group administrators`r`n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n"
-      [System.IO.File]::WriteAllText($sshdCfg, $minimalCfg, $Utf8NoBom)
-    }
-
-    # Generate missing or 0-byte host keys (ssh-keygen -A first, then per-type fallback)
-    $keygenExe = if ($sshdDir -and (Test-Path (Join-Path $sshdDir "ssh-keygen.exe"))) {
-      Join-Path $sshdDir "ssh-keygen.exe"
-    } else {
-      $cmd = Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue
-      if ($cmd) { $cmd.Source } else { $null }
-    }
-    $validHostKeys = @(Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 64 })
-    if ($keygenExe -and $validHostKeys.Count -eq 0) {
-      & $keygenExe -A 2>$null | Out-Null
-    }
-    if ($keygenExe) {
-      foreach ($kType in @("rsa", "ecdsa", "ed25519")) {
-        $kFile = Join-Path $sshProgData "ssh_host_${kType}_key"
-        $needsKey = (-not (Test-Path $kFile))
-        if (-not $needsKey) {
-          try {
-            if ((Get-Item $kFile -ErrorAction SilentlyContinue).Length -lt 64) {
-              Remove-Item -Path $kFile -Force -ErrorAction SilentlyContinue
-              Remove-Item -Path "$kFile.pub" -Force -ErrorAction SilentlyContinue
-              $needsKey = $true
-            }
-          } catch {}
-        }
-        if ($needsKey) {
-          & $keygenExe -t $kType -f $kFile -N "" -q 2>$null | Out-Null
-        }
-      }
-    }
-
-    # Fix ACLs (handle both LocalSystem and NT SERVICE\sshd)
-    $cimAfter = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-    $usesNtService = ($cimAfter -and $cimAfter.StartName -match "NT SERVICE\\sshd")
-    & icacls.exe $sshProgData /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>$null | Out-Null
-    & icacls.exe $sshLogsDir /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>$null | Out-Null
-    if ($usesNtService) {
-      & icacls.exe $sshLogsDir /grant "NT SERVICE\sshd:(OI)(CI)M" 2>$null | Out-Null
-    }
-    foreach ($privKey in (Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue)) {
-      if ($usesNtService) {
-        & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" /grant "NT SERVICE\sshd:R" 2>$null | Out-Null
-      } else {
-        & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" 2>$null | Out-Null
-      }
-    }
-    $adminKeys = Join-Path $sshProgData "administrators_authorized_keys"
-    if (Test-Path $adminKeys) {
-      & icacls.exe $adminKeys /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" 2>$null | Out-Null
-    }
-
-    # 3. Validate sshd -t and recover corrupt/BOM sshd_config safely
-    if ($sshdExe -and (Test-Path $sshdExe)) {
-      $cfgTestOut = (& $sshdExe -t 2>&1 | Out-String).Trim()
-      if ($LASTEXITCODE -ne 0) {
-        Write-WatchdogLog "WARN" "sshd -t failed ($cfgTestOut) - backing up sshd_config and restoring clean UTF-8 no-BOM config"
-        if (Test-Path $sshdCfg) {
-          $bak = "$sshdCfg.bak." + (Get-Date).ToString("yyyyMMddHHmmss")
-          Copy-Item -Path $sshdCfg -Destination $bak -Force -ErrorAction SilentlyContinue
-        }
-        $cleanCfg = "Port 22`r`nPubkeyAuthentication yes`r`nPasswordAuthentication yes`r`nAuthorizedKeysFile .ssh/authorized_keys`r`nSubsystem sftp sftp-server.exe`r`n`r`nMatch Group administrators`r`n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n"
-        [System.IO.File]::WriteAllText($sshdCfg, $cleanCfg, $Utf8NoBom)
-      }
-    }
-
-    # 4. Ensure Firewall TCP 22 Inbound rule
-    $fw = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
-    if (-not $fw) {
-      New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any -ErrorAction SilentlyContinue | Out-Null
-    } else {
-      Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Out-Null
-    }
-
-    Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
-    Start-Service -Name "sshd" -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    $svcNow = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-    if ($svcNow -and $svcNow.Status -eq "Running" -and (Test-LocalSshPort22)) {
-      Write-WatchdogLog "INFO" "SYSTEM self-heal succeeded: sshd is Running + 127.0.0.1:22 LISTENING"
-      return $true
-    }
-    return $false
-  } catch {
-    Write-WatchdogLog "WARN" "SYSTEM self-heal warning: $($_.Exception.Message)"
-    return $false
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
+  $heal = Invoke-OpenSshHeal -AutoApprove:$true -AllowManagedFallback:$true -RepoRootHint $RepoRoot -Source "Repair-SshdAsSystem"
+  return [bool]($heal -and $heal.ok -and $heal.port22)
 }
 
 function Ensure-SshdRunning {
@@ -570,17 +433,42 @@ function Ensure-SshdRunning {
   $isAdmin = Test-IsAdministrator
   try {
     $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-    if (-not $svc) {
-      if ($isAdmin -and ($ForceRepair -or ((Get-Date) - $script:LastSshdAutoRepairAt).TotalSeconds -ge 180)) {
-        $script:LastSshdAutoRepairAt = Get-Date
-        if (Repair-SshdAsSystem) {
-          return @{ status = "Running"; error = $null; isAdmin = $isAdmin }
+    $portOk = Test-LocalSshPort22
+    $healSnap = Read-LastSshdHealReport -RepoRootHint $RepoRoot
+    $fallbackAlive = Test-SshdManagedFallbackAlive
+    if ($fallbackAlive -and $portOk) {
+      return @{
+        status = "Running"
+        error = $null
+        isAdmin = $isAdmin
+        sshdMode = "managed_fallback"
+      }
+    }
+    if ($svc -and $svc.Status -eq "Running" -and $portOk) {
+      Stop-SshdManagedFallback
+      return @{ status = "Running"; error = $null; isAdmin = $isAdmin; sshdMode = "service" }
+    }
+
+    $shouldRepair = $ForceRepair -or ((Get-Date) - $script:LastSshdAutoRepairAt).TotalSeconds -ge 180
+    if ($isAdmin -and $shouldRepair) {
+      $script:LastSshdAutoRepairAt = Get-Date
+      $heal = Invoke-OpenSshHeal -AutoApprove:$true -AllowManagedFallback:$true -RepoRootHint $RepoRoot -Source "Ensure-SshdRunning"
+      if ($heal -and $heal.ok -and $heal.port22) {
+        return @{
+          status = "Running"
+          error = if ($heal.sshdMode -eq "managed_fallback") { [string]$heal.diagnosticError } else { $null }
+          isAdmin = $isAdmin
+          sshdMode = [string]$heal.sshdMode
         }
       }
-      return @{ status = "NotInstalled"; error = "OpenSSH Server (sshd) is not installed"; isAdmin = $isAdmin }
+      $msg = if ($heal -and $heal.diagnosticError) { [string]$heal.diagnosticError } else { "sshd heal failed" }
+      if ($msg.Length -gt 350) { $msg = $msg.Substring(0, 350) }
+      Write-WatchdogLog "WARN" $msg
+      return @{ status = "Error"; error = $msg; isAdmin = $isAdmin; sshdMode = "failed" }
     }
-    if ($svc.Status -eq "Running" -and (Test-LocalSshPort22)) {
-      return @{ status = "Running"; error = $null; isAdmin = $isAdmin }
+
+    if (-not $svc) {
+      return @{ status = "NotInstalled"; error = "OpenSSH Server (sshd) is not installed"; isAdmin = $isAdmin; sshdMode = "failed" }
     }
 
     if (-not $isAdmin) {
@@ -588,60 +476,41 @@ function Ensure-SshdRunning {
       try {
         Start-Service -Name "sshd" -ErrorAction Stop
         Start-Sleep -Milliseconds 600
-        $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-        if ($svc -and $svc.Status -eq "Running" -and (Test-LocalSshPort22)) {
-          return @{ status = "Running"; error = $null; isAdmin = $false }
+        if ((Get-Service -Name "sshd" -ErrorAction SilentlyContinue).Status -eq "Running" -and (Test-LocalSshPort22)) {
+          return @{ status = "Running"; error = $null; isAdmin = $false; sshdMode = "service" }
         }
       } catch {
         $innerMsg = Get-SshdDiagnosticDetail $_.Exception
         $msg = "sshd: $($svc.Status) (PhotoBooth-RemoteSSH running without Administrator as '$curUser' - run Setup-OneClick.bat as Admin once on booth) [$innerMsg]"
         if ($msg.Length -gt 350) { $msg = $msg.Substring(0, 350) }
         Write-WatchdogLog "WARN" $msg
-        return @{ status = "Error"; error = $msg; isAdmin = $false }
+        return @{ status = "Error"; error = $msg; isAdmin = $false; sshdMode = "failed" }
       }
     }
 
-    Write-WatchdogLog "INFO" "Windows OpenSSH Server (sshd) is $($svc.Status) - starting service..."
-    Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
+    # Non-forced path: try Start-Service once
     try {
+      Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
       Start-Service -Name "sshd" -ErrorAction Stop
       Start-Sleep -Milliseconds 800
-      $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-      if ($svc -and $svc.Status -eq "Running" -and (Test-LocalSshPort22)) {
-        Write-WatchdogLog "INFO" "Windows OpenSSH Server (sshd) started successfully"
-        return @{ status = "Running"; error = $null; isAdmin = $isAdmin }
+      if ((Get-Service -Name "sshd" -ErrorAction SilentlyContinue).Status -eq "Running" -and (Test-LocalSshPort22)) {
+        return @{ status = "Running"; error = $null; isAdmin = $isAdmin; sshdMode = "service" }
       }
     } catch {
-      $firstErr = $_.Exception
-      $canRepair = $isAdmin -and ($ForceRepair -or ((Get-Date) - $script:LastSshdAutoRepairAt).TotalSeconds -ge 180)
-      if ($canRepair) {
-        $script:LastSshdAutoRepairAt = Get-Date
-        if (Repair-SshdAsSystem) {
-          return @{ status = "Running"; error = $null; isAdmin = $isAdmin }
-        }
-      }
-      $diag = Get-SshdDiagnosticDetail $firstErr
+      $diag = Get-SshdDiagnosticDetail $_.Exception
       $msg = "sshd: $diag"
       if ($msg.Length -gt 350) { $msg = $msg.Substring(0, 350) }
-      Write-WatchdogLog "WARN" "Could not start sshd service: $msg"
-      return @{ status = "Error"; error = $msg; isAdmin = $isAdmin }
+      return @{ status = "Error"; error = $msg; isAdmin = $isAdmin; sshdMode = "failed" }
     }
 
-    # Running but port 22 closed or stuck state -> attempt SYSTEM self-heal
-    if ($isAdmin -and ($ForceRepair -or ((Get-Date) - $script:LastSshdAutoRepairAt).TotalSeconds -ge 180)) {
-      $script:LastSshdAutoRepairAt = Get-Date
-      if (Repair-SshdAsSystem) {
-        return @{ status = "Running"; error = $null; isAdmin = $isAdmin }
-      }
-    }
     $svcFinal = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
     $stText = if ($svcFinal) { [string]$svcFinal.Status } else { "Unknown" }
     $diagFinal = Get-SshdDiagnosticDetail $null
-    return @{ status = $stText; error = "sshd status=$stText, port22=false ($diagFinal)"; isAdmin = $isAdmin }
+    return @{ status = $stText; error = "sshd status=$stText, port22=false ($diagFinal)"; isAdmin = $isAdmin; sshdMode = "failed" }
   } catch {
     $diag = Get-SshdDiagnosticDetail $_.Exception
     Write-WatchdogLog "WARN" "Could not start sshd service: $diag"
-    return @{ status = "Error"; error = "sshd: $diag"; isAdmin = $isAdmin }
+    return @{ status = "Error"; error = "sshd: $diag"; isAdmin = $isAdmin; sshdMode = "failed" }
   }
 }
 
@@ -655,7 +524,8 @@ function Write-RemoteSshState {
     [bool]$Running = $false,
     [string]$SshdStatus = "Unknown",
     [string]$SshUser = $null,
-    [string]$ErrorMessage = $null
+    [string]$ErrorMessage = $null,
+    [string]$SshdMode = "service"
   )
   try {
     Ensure-Dir (Split-Path -Parent $StateFilePath)
@@ -668,6 +538,7 @@ function Write-RemoteSshState {
       remoteProtocol  = "ssh"
       running         = $Running
       sshdStatus      = $SshdStatus
+      sshdMode        = $SshdMode
       sshUser         = $SshUser
       windowsUsername = $SshUser
       error           = $ErrorMessage
@@ -691,7 +562,8 @@ function Send-RemoteAccessReport {
     [bool]$Running = $false,
     [string]$SshdStatus = "Unknown",
     [string]$SshUser = $null,
-    [string]$ErrorMessage = $null
+    [string]$ErrorMessage = $null,
+    [string]$SshdMode = "service"
   )
   $centralUrl = if ($EnvMap["CENTRAL_API_URL"]) { $EnvMap["CENTRAL_API_URL"].Trim().TrimEnd("/") } else { "" }
   $boothId    = if ($EnvMap["BOOTH_ID"]) { $EnvMap["BOOTH_ID"].Trim() } else { "" }
@@ -709,6 +581,7 @@ function Send-RemoteAccessReport {
     hostname       = $Hostname
     remoteProtocol = "ssh"
     sshdStatus     = $SshdStatus
+    sshdMode       = $SshdMode
     sshUser        = $SshUser
     error          = $ErrorMessage
     updatedAt      = (Get-Date).ToUniversalTime().ToString("o")
@@ -760,6 +633,7 @@ while ($true) {
   $sshdInfo = Ensure-SshdRunning
   $sshdStatus = $sshdInfo.status
   $sshdError = $sshdInfo.error
+  $sshdMode = if ($sshdInfo.sshdMode) { [string]$sshdInfo.sshdMode } else { "service" }
   $sshUser = Find-WindowsSshUser $envMap
   $cfExe = Find-CloudflaredExe
   if (-not $cfExe) {
@@ -768,7 +642,8 @@ while ($true) {
       $binDir = Join-Path $RepoRoot "bin"
       Ensure-Dir $binDir
       $localCf = Join-Path $binDir "cloudflared.exe"
-      $cfUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+      $cfArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "arm64" } else { "amd64" }
+      $cfUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-$cfArch.exe"
       Write-WatchdogLog "INFO" "cloudflared.exe missing - downloading portable binary from $cfUrl"
       Invoke-WebRequest -Uri $cfUrl -OutFile "$localCf.tmp" -UseBasicParsing -TimeoutSec 180
       Unblock-File -Path "$localCf.tmp" -ErrorAction SilentlyContinue
@@ -781,8 +656,8 @@ while ($true) {
   if (-not $cfExe) {
     $errMsg = "cloudflared.exe not found"
     Write-WatchdogLog "WARN" "$errMsg - retrying in 30s"
-    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
-    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg -SshdMode $sshdMode
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg -SshdMode $sshdMode
     Start-Sleep -Seconds 30
     continue
   }
@@ -824,7 +699,7 @@ while ($true) {
       throw "cloudflared process failed to start"
     }
 
-    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
 
     $stdoutTask = $proc.StandardOutput.ReadLineAsync()
     $stderrTask = $proc.StandardError.ReadLineAsync()
@@ -861,8 +736,8 @@ while ($true) {
           if (-not $isConnected -and $line -match "Registered tunnel connection|Connection .* registered") {
             $isConnected = $true
             Write-WatchdogLog "INFO" "Named SSH tunnel connected (PID=$($proc.Id), host=$currentHost, user=$sshUser)"
-            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
-            Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
+            Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
             $lastReportAt = Get-Date
           }
         } else {
@@ -872,8 +747,8 @@ while ($true) {
             $currentHost = Normalize-Hostname $foundUrl
             $isConnected = $true
             Write-WatchdogLog "INFO" "Quick SSH tunnel live: $currentHost (PID=$($proc.Id), user=$sshUser)"
-            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
-            Send-RemoteAccessReport -EnvMap $envMap -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
+            Send-RemoteAccessReport -EnvMap $envMap -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
             $lastReportAt = Get-Date
           }
         }
@@ -882,8 +757,8 @@ while ($true) {
       # Optimistically mark Named Tunnel running after 4s alive
       if ($isNamed -and -not $isConnected -and ((Get-Date) - $startedAt).TotalSeconds -ge 4) {
         $isConnected = $true
-        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
-        Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
+        Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
         $lastReportAt = Get-Date
       }
 
@@ -910,8 +785,8 @@ while ($true) {
             [System.IO.File]::WriteAllText($repairResultFile, ($resObj | ConvertTo-Json -Depth 4), $Utf8NoBom)
           } catch {}
           if ($isConnected) {
-            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
-            Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
+            Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
             $lastReportAt = Get-Date
           }
         }
@@ -923,8 +798,8 @@ while ($true) {
         $sshdStatus = $sshdInfo.status
         $sshdError = $sshdInfo.error
         $sshUser = Find-WindowsSshUser $envMap
-        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
-        Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
+        Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError -SshdMode $sshdMode
         $lastReportAt = Get-Date
 
         # Safe self-reload after OTA if script changed on disk AND Port 22 is closed (zero active SSH sessions)
@@ -952,14 +827,14 @@ while ($true) {
     }
     $errMsg = "cloudflared exited (code $exitCode)"
     Write-WatchdogLog "WARN" "$errMsg after $([Math]::Round($uptimeSec, 1))s"
-    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
-    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg -SshdMode $sshdMode
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg -SshdMode $sshdMode
   } catch {
     $failCount += 1
     $errMsg = "Watchdog error: $($_.Exception.Message)"
     Write-WatchdogLog "ERROR" $errMsg
-    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
-    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid 0 -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg -SshdMode $sshdMode
+    Send-RemoteAccessReport -EnvMap $envMap -Mode "stopped" -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $errMsg -SshdMode $sshdMode
   } finally {
     try {
       if ($proc -and -not $proc.HasExited) {

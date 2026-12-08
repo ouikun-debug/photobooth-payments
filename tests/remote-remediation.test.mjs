@@ -420,10 +420,16 @@ test('Central remote remediation API enforces whitelist (400), confirmation (400
 test('windows-bootstrap.ps1 OpenSSH MSI-1603 guard, StartPending recovery, duplicate cleanup, and startup-backup invariants', () => {
   const bootstrapPath = path.join(process.cwd(), 'scripts', 'windows-bootstrap.ps1');
   const bootstrapSrc = fs.readFileSync(bootstrapPath, 'utf8');
+  const healPath = path.join(process.cwd(), 'scripts', 'openssh-heal.ps1');
+  const healSrc = fs.readFileSync(healPath, 'utf8');
+
+  // 0. Bootstrap dotsources the single OpenSSH healer SSOT
+  assert.match(bootstrapSrc, /openssh-heal\.ps1/);
+  assert.match(healSrc, /function Get-OpenSshServiceBinPath[\s\S]*?sc\.exe qc sshd/);
+  assert.match(healSrc, /function Get-OpenSshInstallationState[\s\S]*?Get-OpenSshServiceBinPath/);
+  assert.match(healSrc, /System32\\OpenSSH\\sshd\.exe/);
 
   // 1. Never runs Win32-OpenSSH MSI when sshd service already exists (prevents MSI exit 1603 on Windows Inbox OpenSSH)
-  assert.match(bootstrapSrc, /function Get-OpenSshInstallationState[\s\S]*?sc\.exe qc sshd/);
-  assert.match(bootstrapSrc, /System32\\OpenSSH\\sshd\.exe/);
   assert.match(
     bootstrapSrc,
     /function Install-Win32OpenSshStableMsi[\s\S]*?Get-Service -Name "sshd"[\s\S]*?1603/,
@@ -431,23 +437,27 @@ test('windows-bootstrap.ps1 OpenSSH MSI-1603 guard, StartPending recovery, dupli
 
   // 2. Recovers StartPending / StopPending automatically via sc.exe queryex sshd + Stop-Process -Force + wait 2s + Start-Service sshd
   assert.match(
-    bootstrapSrc,
+    healSrc,
     /function Stop-StuckSshdService[\s\S]*?StartPending[\s\S]*?sc\.exe queryex sshd[\s\S]*?Stop-Process -Id \$stuckPid -Force[\s\S]*?Start-Sleep -Seconds 2/,
   );
   assert.match(
-    bootstrapSrc,
+    healSrc,
     /function Repair-OpenSshServerAndStart[\s\S]*?Stop-StuckSshdService[\s\S]*?Start-Service -Name "sshd"/,
   );
   assert.match(
-    bootstrapSrc,
-    /administrators_authorized_keys[\s\S]*?icacls\.exe[\s\S]*?\*S-1-5-32-544:F[\s\S]*?\*S-1-5-18:F/,
+    healSrc,
+    /administrators_authorized_keys[\s\S]*?icacls\.exe[\s\S]*?\*S-1-5-18:F[\s\S]*?\*S-1-5-32-544:F/,
   );
 
-  // 3. Duplicate OpenSSH cleanup requires confirmation (interactive prompt or explicit -AutoApprove)
+  // 3. Duplicate OpenSSH cleanup requires confirmation (interactive prompt or explicit -AutoApprove) + quarantines Win32 folder
   assert.match(
-    bootstrapSrc,
-    /function Resolve-DuplicateOpenSshConflict[\s\S]*?Read-Host[\s\S]*?uninstall-sshd\.ps1/,
+    healSrc,
+    /function Resolve-DuplicateOpenSshConflict[\s\S]*?Read-Host[\s\S]*?Invoke-QuarantineWin32OpenSsh/,
   );
+  assert.match(healSrc, /function Invoke-QuarantineWin32OpenSsh[\s\S]*?uninstall-sshd\.ps1/);
+  assert.match(healSrc, /OpenSSH\.bak-/);
+  assert.match(healSrc, /ServicePointsWin32/);
+  assert.match(healSrc, /ServicePointsInbox/);
 
   // 4. Conflict cleanup uses strict allowlist, interactive confirmation, reversible startup-backup.json BEFORE Remove-ItemProperty, and re-checks 5513
   assert.match(
@@ -464,13 +474,10 @@ test('windows-bootstrap.ps1 OpenSSH MSI-1603 guard, StartPending recovery, dupli
   assert.match(bootstrapSrc, /function Invoke-CleanupConflicts[\s\S]*?slc=list&param1=cameras/);
 
   // 5. RepairSsh + RestartKiosk wired into dispatcher; RestartKiosk uses Invoke-StopAll (preserving PhotoBooth-RemoteSSH)
-  assert.match(
-    bootstrapSrc,
-    /function Invoke-RepairSsh[\s\S]*?Ensure-WindowsOpenSsh[\s\S]*?__PB_CMD_RESULT__:/,
-  );
+  assert.match(bootstrapSrc, /function Invoke-RepairSsh[\s\S]*?Invoke-OpenSshHeal[\s\S]*?__PB_CMD_RESULT__:/);
   assert.match(bootstrapSrc, /function Invoke-RestartKiosk[\s\S]*?Invoke-StopAll[\s\S]*?preservedRemoteSsh/);
   assert.match(bootstrapSrc, /"CleanupConflicts"\s*\{\s*Invoke-CleanupConflicts -Approve:\$AutoApprove\s*\}/);
-  assert.match(bootstrapSrc, /"RepairSsh"\s*\{\s*Invoke-RepairSsh\s*\}/);
+  assert.match(bootstrapSrc, /"RepairSsh"[\s\S]*?Invoke-RepairSsh/);
   assert.match(bootstrapSrc, /"RestartKiosk"\s*\{\s*Invoke-RestartKiosk\s*\}/);
 
   // 6. SYSTEM delegation via repair-ssh.trigger + LocalSystem service account + safe OTA RemoteSSH refresh when port 22 closed
@@ -478,7 +485,7 @@ test('windows-bootstrap.ps1 OpenSSH MSI-1603 guard, StartPending recovery, dupli
     bootstrapSrc,
     /function Invoke-RepairSsh[\s\S]*?repair-ssh\.trigger[\s\S]*?repair-ssh-result\.json/,
   );
-  assert.match(bootstrapSrc, /sc\.exe config sshd[\s\S]*?obj= LocalSystem/);
+  assert.match(healSrc, /sc\.exe config sshd[\s\S]*?obj= LocalSystem/);
   assert.match(
     bootstrapSrc,
     /if \(-not \(Test-LocalSshPort22\)\)[\s\S]*?Stop-ScheduledTask -TaskName "PhotoBooth-RemoteSSH"[\s\S]*?Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH"/,
@@ -489,11 +496,12 @@ test('remote-ssh-tunnel.ps1 SYSTEM self-heal, InnerException diagnostics, trigge
   const tunnelPath = path.join(process.cwd(), 'scripts', 'remote-ssh-tunnel.ps1');
   const tunnelSrc = fs.readFileSync(tunnelPath, 'utf8');
 
+  assert.match(tunnelSrc, /openssh-heal\.ps1/);
   assert.match(tunnelSrc, /function Test-IsAdministrator/);
   assert.match(tunnelSrc, /function Get-SshdDiagnosticDetail[\s\S]*?InnerException[\s\S]*?Win32_Service/);
   assert.match(
     tunnelSrc,
-    /function Repair-SshdAsSystem[\s\S]*?sc\.exe config sshd[\s\S]*?obj= LocalSystem[\s\S]*?NT SERVICE\\sshd/,
+    /function Repair-SshdAsSystem[\s\S]*?Invoke-OpenSshHeal[\s\S]*?AllowManagedFallback/,
   );
   assert.match(tunnelSrc, /repair-ssh\.trigger/);
   assert.match(tunnelSrc, /repair-ssh-result\.json/);
@@ -503,6 +511,7 @@ test('remote-ssh-tunnel.ps1 SYSTEM self-heal, InnerException diagnostics, trigge
   );
   assert.match(tunnelSrc, /if \(-not \$isAdmin\)[\s\S]*?Setup-OneClick\.bat/);
   assert.match(tunnelSrc, /-not \(Test-LocalSshPort22\)[\s\S]*?Detected updated remote-ssh-tunnel\.ps1/);
+  assert.match(tunnelSrc, /sshdMode/);
 
   // RemoteRemediationBar must NOT freeze on stale queued localCmd via createdAt >= comparison, and must auto-poll while pending
   const barPath = path.join(process.cwd(), 'web', 'admin', 'src', 'components', 'RemoteRemediationBar.tsx');
@@ -514,6 +523,9 @@ test('remote-ssh-tunnel.ps1 SYSTEM self-heal, InnerException diagnostics, trigge
   );
   assert.match(barSrc, /remote-commands\?limit=5/);
   assert.match(barSrc, /onCommandCompleted/);
+  assert.match(barSrc, /diagnosticError/);
+  assert.match(barSrc, /sshdMode/);
+  assert.match(barSrc, /scmEventIds|SCM Events/);
 });
 
 test('POST /api/booths/:boothId/remote-access preserves rich 360-char sshd diagnostic errors without touching last_seen_at', async () => {
@@ -637,44 +649,139 @@ test('POST /api/booths/:boothId/remote-access preserves rich 360-char sshd diagn
   }
 });
 
-test('windows-bootstrap.ps1 deep OpenSSH recovery (sshd_config_default reset, ssh-keygen -A, icacls ACLs, Event Log diagnostics, UTF-8 BOM)', () => {
-  const bootstrapPath = path.join(process.cwd(), 'scripts', 'windows-bootstrap.ps1');
-  const rawBytes = fs.readFileSync(bootstrapPath);
-  // 1. Preserve UTF-8 BOM (EF BB BF)
-  assert.equal(rawBytes[0], 0xef, 'windows-bootstrap.ps1 MUST start with UTF-8 BOM byte 0xEF');
-  assert.equal(rawBytes[1], 0xbb, 'windows-bootstrap.ps1 MUST start with UTF-8 BOM byte 0xBB');
-  assert.equal(rawBytes[2], 0xbf, 'windows-bootstrap.ps1 MUST start with UTF-8 BOM byte 0xBF');
+test('openssh-heal.ps1 SSOT: deep recovery, SCM 7009 capture, foreground probe, managed_fallback, UTF-8 BOM', () => {
+  const healPath = path.join(process.cwd(), 'scripts', 'openssh-heal.ps1');
+  const rawBytes = fs.readFileSync(healPath);
+  assert.equal(rawBytes[0], 0xef, 'openssh-heal.ps1 MUST start with UTF-8 BOM byte 0xEF');
+  assert.equal(rawBytes[1], 0xbb, 'openssh-heal.ps1 MUST start with UTF-8 BOM byte 0xBB');
+  assert.equal(rawBytes[2], 0xbf, 'openssh-heal.ps1 MUST start with UTF-8 BOM byte 0xBF');
 
   const src = rawBytes.toString('utf8');
+  const bootstrapSrc = fs.readFileSync(path.join(process.cwd(), 'scripts', 'windows-bootstrap.ps1'), 'utf8');
 
-  // 2. Get-SshdFailureDiagnostics captures sshd -t and OpenSSH/Operational Event Log (latest 3 events)
   assert.match(
     src,
     /function Get-SshdFailureDiagnostics[\s\S]*?-t 2>&1[\s\S]*?Get-WinEvent -LogName "OpenSSH\/Operational" -MaxEvents 3/,
   );
-
-  // 3. Invoke-SshdDeepRecovery resets sshd_config from sshd_config_default after backing up to sshd_config.bak,
-  //    runs ssh-keygen.exe -A, fixes strict icacls ACLs on ssh_host_*_key and administrators_authorized_keys,
-  //    configures sc.exe config sshd ... obj= LocalSystem, re-validates sshd -t, and polls 5s for Running + Port 22
+  assert.match(src, /function Get-SshdScmEvents[\s\S]*?7000[\s\S]*?7009[\s\S]*?7023[\s\S]*?7024/);
+  assert.match(src, /function Invoke-SshdForegroundProbe[\s\S]*?TimeoutSec = 3[\s\S]*?-d -e -p/);
   assert.match(
     src,
-    /function Invoke-SshdDeepRecovery[\s\S]*?sshd_config\.bak[\s\S]*?sshd_config_default[\s\S]*?ssh-keygen\.exe[\s\S]*?-A/,
+    /function Reset-OpenSshProgramData[\s\S]*?sshd_config\.bak[\s\S]*?sshd_config_default[\s\S]*?ssh-keygen\.exe[\s\S]*?-A/,
   );
-  assert.match(
-    src,
-    /function Invoke-SshdDeepRecovery[\s\S]*?ssh_host_\*_key[\s\S]*?icacls\.exe[\s\S]*?\/inheritance:r[\s\S]*?"SYSTEM:F"[\s\S]*?"Administrators:F"/,
-  );
-  assert.match(
-    src,
-    /function Invoke-SshdDeepRecovery[\s\S]*?administrators_authorized_keys[\s\S]*?icacls\.exe[\s\S]*?\/inheritance:r[\s\S]*?"SYSTEM:F"[\s\S]*?"Administrators:F"/,
-  );
-  assert.match(
-    src,
-    /function Invoke-SshdDeepRecovery[\s\S]*?sc\.exe config sshd binPath=[\s\S]*?start= auto obj= LocalSystem[\s\S]*?AddSeconds\(5\)[\s\S]*?Test-LocalSshPort22/,
-  );
-
-  // 4. Wired into Repair-OpenSshServerAndStart, Invoke-Doctor, and Invoke-RepairSsh
+  assert.match(src, /function Invoke-SshdDeepRecovery[\s\S]*?Reset-OpenSshProgramData/);
+  assert.match(src, /icacls\.exe[\s\S]*?\*S-1-5-18:F[\s\S]*?\*S-1-5-32-544:F/);
+  assert.match(src, /function Ensure-SshdFirewallRule[\s\S]*?netsh\.exe advfirewall/);
+  assert.match(src, /function Start-SshdManagedFallback[\s\S]*?ListenAddress=127\.0\.0\.1/);
+  assert.match(src, /sshdMode\s*=\s*"managed_fallback"/);
+  assert.match(src, /last-sshd-heal\.json/);
+  assert.match(src, /function Invoke-OpenSshHeal/);
   assert.match(src, /function Repair-OpenSshServerAndStart[\s\S]*?Invoke-SshdDeepRecovery/);
-  assert.match(src, /function Invoke-Doctor[\s\S]*?Get-SshdFailureDiagnostics[\s\S]*?"sshd_port22"/);
-  assert.match(src, /function Invoke-RepairSsh[\s\S]*?diagnosticError\s*=\s*\$diagDetail/);
+  assert.match(bootstrapSrc, /function Invoke-Doctor[\s\S]*?Get-SshdFailureDiagnostics[\s\S]*?"sshd_port22"/);
+  assert.match(bootstrapSrc, /function Invoke-RepairSsh[\s\S]*?diagnosticError\s*=\s*\$diagDetail/);
+  assert.match(bootstrapSrc, /remote_ssh_task_system/);
+  assert.match(bootstrapSrc, /exit 1/);
+  assert.match(bootstrapSrc, /cloudflared-windows-\$cfArch\.exe/);
+  assert.match(bootstrapSrc, /vendor\\OpenSSH/);
+});
+
+test('OpenSSH observability: getPublicStatus prefers standalone.error; heartbeat preserves lastDiagnostics; Admin badges decouple Tunnel vs sshd', async () => {
+  const cfSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'bridge', 'cf-tunnel.mjs'), 'utf8');
+  assert.match(cfSrc, /error:\s*standalone\.error\s*\?\?\s*state\.error/);
+  assert.match(cfSrc, /remoteSshdMode/);
+  assert.match(cfSrc, /sshdError:\s*standalone\.error/);
+
+  const boothSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'server', 'routes', 'booth.mjs'), 'utf8');
+  assert.match(boothSrc, /Preserve Doctor scorecard across heartbeats[\s\S]*?lastDiagnostics/);
+  assert.match(boothSrc, /remoteSshdMode/);
+
+  const badgeSrc = fs.readFileSync(
+    path.join(process.cwd(), 'web', 'admin', 'src', 'components', 'CfTunnelBadge.tsx'),
+    'utf8',
+  );
+  assert.match(badgeSrc, /Tunnel 24\/7/);
+  assert.match(badgeSrc, /sshd \[WARN\] fallback|sshd ready/);
+  assert.match(badgeSrc, /remoteSshdMode === 'managed_fallback'/);
+
+  const packSrc = fs.readFileSync(path.join(process.cwd(), 'scripts', 'pack-windows-booth.mjs'), 'utf8');
+  assert.match(packSrc, /openssh-heal\.ps1/);
+  assert.match(packSrc, /vendor\/OpenSSH/);
+
+  // Runtime: lastDiagnostics survives heartbeat that omits it
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-lastdiag-'));
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(path.join(tmpDir, 'media'));
+  const alertEngine = createAlertEngine({ db });
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    alertEngine,
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://photobooth.example.com',
+      webhookSecret: 'whsec_lastdiag',
+      adminToken: ADMIN_TOKEN,
+      enableRateLimit: false,
+      secureCookie: false,
+    },
+  });
+  const { server, baseUrl } = await startServer(app);
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' };
+  try {
+    const created = await (
+      await fetch(`${baseUrl}/api/admin/booths`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ id: 'diag-keep', name: 'Diag Keep' }),
+      })
+    ).json();
+    const boothToken = created.deviceToken;
+
+    await fetch(`${baseUrl}/api/booths/diag-keep/diagnostics`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: 'doctor',
+        summary: { pass: 1, warn: 0, fail: 1 },
+        checks: [{ id: 'sshd_port22', category: 'services', status: 'fail', title: 'sshd down' }],
+      }),
+    });
+
+    await fetch(`${baseUrl}/api/booths/diag-keep/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cameraReady: true,
+        printerReady: true,
+        cloudflareTunnel: {
+          installed: true,
+          running: true,
+          mode: 'quick',
+          publicUrl: 'https://web.trycloudflare.com',
+          remoteUrl: 'https://ssh.trycloudflare.com',
+          remoteProtocol: 'ssh',
+          remoteStandalone: true,
+          remoteMode: 'quick',
+          remoteRunning: true,
+          remoteSshdStatus: 'Error',
+          remoteSshdMode: 'failed',
+          error: 'sshd: SCM Event 7009 timeout',
+        },
+      }),
+    });
+
+    const status = JSON.parse(
+      db.prepare(`SELECT status_json FROM booths WHERE id = 'diag-keep'`).get().status_json,
+    );
+    assert.ok(status.lastDiagnostics, 'lastDiagnostics must survive heartbeat');
+    assert.equal(status.lastDiagnostics.summary.fail, 1);
+    assert.match(status.cloudflareTunnel.error, /7009/);
+    assert.equal(status.cloudflareTunnel.remoteSshdMode, 'failed');
+  } finally {
+    server.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

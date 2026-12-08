@@ -317,6 +317,55 @@ export function RemoteRemediationBar({
               <span className="muted" style={{ fontSize: 11 }}>
                 ({formatDateTimeTh(displayedCmd.completedAt || displayedCmd.createdAt)})
               </span>
+              {(() => {
+                const details = displayedCmd.details || {};
+                const diag = typeof details.diagnosticError === 'string' ? details.diagnosticError : null;
+                const mode = typeof details.sshdMode === 'string' ? details.sshdMode : null;
+                const scm = Array.isArray(details.scmEventIds)
+                  ? details.scmEventIds.filter((n) => typeof n === 'number' || typeof n === 'string')
+                  : [];
+                const probe = typeof details.foregroundProbe === 'string' ? details.foregroundProbe : null;
+                const fallback = Boolean(details.fallbackRunning);
+                if (!diag && !mode && scm.length === 0 && !probe && !fallback) return null;
+                return (
+                  <div
+                    style={{
+                      width: '100%',
+                      fontSize: 11,
+                      color: '#7c2d12',
+                      background: '#fff7ed',
+                      border: '1px solid #fed7aa',
+                      borderRadius: 8,
+                      padding: '6px 8px',
+                      display: 'grid',
+                      gap: 3,
+                    }}
+                  >
+                    {mode && (
+                      <div>
+                        <strong>sshdMode:</strong> {mode}
+                        {fallback ? ' (loopback fallback active)' : ''}
+                      </div>
+                    )}
+                    {scm.length > 0 && (
+                      <div>
+                        <strong>SCM Events:</strong> {scm.join(', ')}
+                      </div>
+                    )}
+                    {probe && (
+                      <div style={{ wordBreak: 'break-word' }}>
+                        <strong>probe:</strong> {probe.length > 180 ? `${probe.slice(0, 180)}…` : probe}
+                      </div>
+                    )}
+                    {diag && (
+                      <div style={{ wordBreak: 'break-word' }}>
+                        <strong>diagnosticError:</strong>{' '}
+                        {diag.length > 280 ? `${diag.slice(0, 280)}…` : diag}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           );
         })()}
