@@ -16,28 +16,26 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.40` releasing** | Native camera A→D scaffold (gated); อัปเดต commit หลัง OTA/deploy |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.39` (`5fddfdf`) · OTA `v1.2.40` (`60d339e`)** | Booth OTA มี native camera scaffold; Central ยัง `1.2.39` จนกว่าจะ deploy |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
 | **Automated Test Suite** | 🟢 **`v1.2.40`** | + camera-native-policy gates (106 tests) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.40` publishing** | native camera policy + daemon backends gated; digiCam fallback ยังเปิด |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.40` (`3e716229-…`)** | stable sha256 `c4a5630d…`; digiCam fallback ยังเปิด |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` + capture loading in 1.2.39** | Chrome/stepper + `.lf-*-v2`; spinner หลังชัตเตอร์/ก่อนรีวิว |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
 
-### 2026-12-09 — `v1.2.40` Native camera A→D scaffold (releasing OTA)
+### 2026-12-09 — `v1.2.40` Native camera A→D scaffold (OTA Live)
 **บทบาท:** Senior Dev + Software Manager — วางโครงสร้างถึง Phase D โดยไม่ตัดตาข่าย digiCam
-- **Daemon:** `PB_CAMERA_BACKEND=digicam_devices|maid|edsdk` — default ยัง Devices.dll; maid/edsdk = `NativeGatedSession` (`nativeReady=false`, LoadLibrary SDK ถ้ามี)
-- **Bridge:** [`camera-native-policy.mjs`](../src/bridge/camera-native-policy.mjs) — probe ปฏิเสธ maid/edsdk จนกว่า `PB_CAMERA_MAID_RUNTIME` / `PB_CAMERA_EDSDK_RUNTIME` + `nativeReady`; `PB_CAMERA_DIGICAM_FALLBACK` default 1
-- **Phase A:** [`scripts/smoke-nikon-maid-phase-a.ps1`](../scripts/smoke-nikon-maid-phase-a.ps1) เช็กลิสต์ Windows+D5000
-- **Webcam / Payment / UI:** ไม่แตะ; Canon ยังพึ่ง digiCam จน Phase D soak
-- **Tests:** `tests/camera-native-policy.test.mjs` (106 tests)
-- **Docs:** README, `native/camera-daemon/README.md`, `docs/kiosk-and-hardware.md`, ไฟล์นี้
+- **OTA:** `id=3e716229-d495-48b9-8353-e1a17d6a7435`, channel `stable`, commit `60d339e`, sha256 `c4a5630d4f0b5b512146ffdf7e2012196199132cc3916c8649328aad8bddbfb6`
+- **Daemon:** `PB_CAMERA_BACKEND=digicam_devices|maid|edsdk` — default ยัง Devices.dll; maid/edsdk = `NativeGatedSession` (`nativeReady=false`)
+- **Bridge:** `camera-native-policy.mjs` — digiCam fallback default ON
+- **Phase A:** `scripts/smoke-nikon-maid-phase-a.ps1`
+- **Central deploy:** ยังไม่รอบนี้ (health ยัง `1.2.39`) — docs ใน Git เท่านั้นจนกว่าจะ deploy
 - **Database Migration:** ไม่มี
-- **Deploy / OTA:** Windows Booth OTA `v1.2.40` — ยังห้าม hard-cut digiCam จนกว่า soak
 
 ### 2026-12-09 — อัปเดต `README.md` ให้ตรงสถานะ `v1.2.39`
 **หัวข้อ:** README หลักสะท้อน production ปัจจุบัน
