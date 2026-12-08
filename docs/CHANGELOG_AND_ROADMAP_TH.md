@@ -16,17 +16,22 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.34` shipping** | Lobfon Figma layout rebuild + digiCamControl Live View window hide |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.34` Live (`22a9838`)** | Lobfon Figma layout rebuild + digiCamControl Live View window hide |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.34` |
 | **Automated Test Suite** | 🟢 **ผ่าน (+ UI smoke)** | รวม lobfon journey v2 + Live View OS-window hide tests; `npm run test:ui-smoke` Desktop+iPhone (lobfon preset) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.34` publishing** | Lobfon layout v2 + digiCam Live View window hide — ตู้ต้อง OTA/รีสตาร์ต Bridge |
-| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` Figma layout 01–10** | Chrome/stepper + `.lf-*-v2` screens ตาม mock |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.34` Published (`adca7f95-…`)** | sha256 `169e3bfe…`; ตู้ออนไลน์รับ OTA อัตโนมัติ — ตู้ Bridge-down ต้อง power-cycle/`Update-PhotoBooth.bat` |
+| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` Live** | Chrome/stepper + `.lf-*-v2` screens 01–10 ตาม Figma |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.34` Live on production + OTA published (`22a9838` / `adca7f95-…`)
+**หัวข้อ:** Deploy Central `v1.2.34` และเผยแพร่ Windows Booth OTA stable — Lobfon Figma layout + digiCam Live View window hide
+- **Health**: `version=1.2.34`, `commit=22a9838`
+- **OTA**: `id=adca7f95-599d-46bd-b1a1-d9924c67e1fe`, channel `stable`, sha256 `169e3bfe…`
 
 ### 2026-12-08 — `v1.2.34` Lobfon Figma layout rebuild + digiCamControl Live View window hide
 **หัวข้อ:** รีบิลด์ UX/UI Kiosk `lobfon` ให้ใกล้ Figma 01–10 และแก้หน้าต่าง digiCamControl Live View ทับจอตอนถ่าย
