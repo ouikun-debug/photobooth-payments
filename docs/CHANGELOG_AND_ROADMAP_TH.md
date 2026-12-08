@@ -16,12 +16,12 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.30` (หลัง deploy รอบนี้)** | Bridge-down recovery: RemoteSSH watchdog รับ `repair_ssh`/`restart_kiosk` เมื่อ Bridge stale + Architecture Debt `v1.2.29` |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.30` Live (`0496d4c`)** | Bridge-down recovery: RemoteSSH watchdog รับ `repair_ssh`/`restart_kiosk` เมื่อ Bridge stale + Architecture Debt `v1.2.29` |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) |
 | **Automated Test Suite** | 🟢 **73 / 73 ผ่านทั้งหมด** | รวม bridge-stale watchdog handoff; Kiosk lazy chunks: main `330 kB` + `TicketQrScanner` `132 kB` + `LocalSetupModal` `36 kB` |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.30` next / `columboo` Bridge down** | RemoteSSH ยังรายงาน (`remoteUpdatedAt` สด) แต่ Bridge `last_seen` ค้าง — หลัง OTA `1.2.30` watchdog จะสตาร์ต Bridge ให้เองเมื่อได้รับ `restart_kiosk`; ตอนนี้ต้อง power-cycle หนึ่งครั้งเพื่อขึ้นสคริปต์ใหม่ |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.30` Published (`0ed79e5b-…`) / `columboo` Bridge down** | RemoteSSH ยังรายงาน (`remoteUpdatedAt` สด) แต่ Bridge `last_seen` ค้าง — หลัง OTA `1.2.30` watchdog จะสตาร์ต Bridge ให้เองเมื่อได้รับ `restart_kiosk`; ตอนนี้ต้อง power-cycle หนึ่งครั้งเพื่อขึ้นสคริปต์ใหม่ |
 
 ---
 
