@@ -16,12 +16,12 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.26` OTA กำลังขึ้น `columboo` / Local `v1.2.29` Architecture Debt** | Production กำลัง apply OTA `v1.2.26` บน `columboo`; โค้ด local รวม **Phase B–E** (`mergeBoothStatus`, upload queue durability, Windows hygiene, owner-scope + audit + kiosk split) **รอ confirm commit/push/deploy/OTA** |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.29` Live (`cc84837`)** | Deploy แล้วบน VPS — Architecture Debt Phase B–E (`mergeBoothStatus`, durable upload queue, Windows hygiene, owner-scope/audit/kiosk split) + migration v9 |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) |
 | **Automated Test Suite** | 🟢 **72 / 72 ผ่านทั้งหมด** | รวม `tests/booth-status-and-queue.test.mjs` (merge race, 401 hold, DLQ, owner-scope, audit, vendor OpenSSH zip); Kiosk lazy chunks: main `330 kB` + `TicketQrScanner` `132 kB` + `LocalSetupModal` `36 kB` |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.26` Emergency OTA บน `columboo` / Local `v1.2.29`** | หลัง OTA `1.2.26` ต้องเก็บหลักฐาน heal; จากนั้น ship `1.2.29` สำหรับ SSOT/queue/Windows hygiene |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.29` Published (`badb0f65-…`) / `columboo` offline** | Emergency OTA + `restart_kiosk` queued แล้ว แต่ตู้ยัง `1.2.24` / `last_seen` ค้าง — ต้อง power-cycle หรือ `Update-PhotoBooth.bat` ที่หน้างาน แล้ว `repair_ssh` เก็บ evidence |
 
 ---
 
