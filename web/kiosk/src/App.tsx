@@ -27,6 +27,15 @@ import type {
   SessionUploadResponse,
 } from '../../shared/types';
 import { OtaUpdatingModal } from './components/OtaUpdatingModal';
+import { LobfonCategory } from './lobfon/LobfonCategory';
+import { LobfonCountdown } from './lobfon/LobfonCountdown';
+import { LobfonPaid } from './lobfon/LobfonPaid';
+import { LobfonPrinting } from './lobfon/LobfonPrinting';
+import { LobfonReview } from './lobfon/LobfonReview';
+import { LobfonResult } from './lobfon/LobfonResult';
+import { LobfonShell } from './lobfon/LobfonShell';
+import { LobfonTutorial } from './lobfon/LobfonTutorial';
+import { LobfonWelcome } from './lobfon/LobfonWelcome';
 import type { PayTab } from './screens/PaymentScreen';
 
 const LocalSetupModal = lazy(async () => {
@@ -121,6 +130,7 @@ export default function App() {
   const [emailStatus, setEmailStatus] = useState<string | null>(null);
   const [emailSending, setEmailSending] = useState(false);
   const [idleCountdown, setIdleCountdown] = useState<number>(0);
+  const [prepCountdown, setPrepCountdown] = useState(3);
 
   const pollTimerRef = useRef<number | null>(null);
   const pollSeqRef = useRef<number>(0);
@@ -315,7 +325,19 @@ export default function App() {
     }
   }, [activeOrder, bootstrap, screen, selectedFrame, stopPolling]);
 
-  // Enter Capture Studio safely once order is paid
+  // Enter Capture Studio (after paid interstitial / countdown for lobfon)
+  const enterCaptureStudio = useCallback(async (orderId: string) => {
+    reportUxStep('capture_started', {}, orderId);
+    await bridgeApi(`/api/orders/${encodeURIComponent(orderId)}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status: 'capturing' }),
+    }).catch(() => {});
+    setPhotos([]);
+    setRetakeIndex(null);
+    setScreen('capture');
+  }, []);
+
+  // Once order is paid: lobfon → paid interstitial; Gen Z → capture immediately
   const startCaptureForOrder = useCallback(
     async (orderId: string) => {
       stopPolling();
@@ -325,16 +347,15 @@ export default function App() {
           : prev,
       );
       reportUxStep('payment_paid', {}, orderId);
-      reportUxStep('capture_started', {}, orderId);
-      await bridgeApi(`/api/orders/${encodeURIComponent(orderId)}/status`, {
-        method: 'POST',
-        body: JSON.stringify({ status: 'capturing' }),
-      }).catch(() => {});
-      setPhotos([]);
-      setRetakeIndex(null);
-      setScreen('capture');
+      const lobfon = resolveKioskUi(bootstrap?.config).themePreset === 'lobfon';
+      if (lobfon) {
+        setPrepCountdown(3);
+        setScreen('paid');
+        return;
+      }
+      await enterCaptureStudio(orderId);
     },
-    [stopPolling],
+    [bootstrap?.config, enterCaptureStudio, stopPolling],
   );
 
   // Check order status once (supports immediate server-side Stripe sync)
@@ -600,7 +621,8 @@ export default function App() {
   async function finalizeSession() {
     if (!selectedFrame || !activeOrder || !bootstrap) return;
     reportUxStep('review_confirmed', { filter: selectedFilter, dateStampEnabled }, activeOrder.orderId);
-    setScreen('result');
+    const lobfon = resolveKioskUi(bootstrap.config).themePreset === 'lobfon';
+    setScreen(lobfon ? 'printing' : 'result');
     setResultError(null);
     setSessionResult(null);
     setPrintStatus('idle');
@@ -664,6 +686,7 @@ export default function App() {
       setSessionResult(upload);
       reportUxStep('session_completed', { printStatus: computedPrintStatus }, activeOrder.orderId);
       setIdleCountdown(bootstrap.config.studio.idleResetSeconds || 90);
+      if (lobfon) setScreen('result');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ประมวลผลรูปไม่สำเร็จ';
       setResultError(msg);
@@ -675,8 +698,35 @@ export default function App() {
         orderId: activeOrder.orderId,
       });
       setIdleCountdown(60);
+      if (lobfon) setScreen('result');
     }
   }
+
+  // Lobfon: paid interstitial → countdown → capture
+  useEffect(() => {
+    if (screen !== 'paid') return;
+    const t = window.setTimeout(() => {
+      setPrepCountdown(3);
+      setScreen('countdown');
+    }, 1500);
+    return () => window.clearTimeout(t);
+  }, [screen]);
+
+  useEffect(() => {
+    if (screen !== 'countdown' || !activeOrder) return;
+    setPrepCountdown(3);
+    let remaining = 3;
+    const iv = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        window.clearInterval(iv);
+        void enterCaptureStudio(activeOrder.orderId);
+      } else {
+        setPrepCountdown(remaining);
+      }
+    }, 1000);
+    return () => window.clearInterval(iv);
+  }, [screen, activeOrder, enterCaptureStudio]);
 
   // Idle countdown on Result screen -> auto return to Welcome
   useEffect(() => {
@@ -846,7 +896,12 @@ export default function App() {
     if (cfg.security?.snapshotOnSessionEnabled) {
       void captureSecuritySnapshot('session_start', { note: 'welcome_start' });
     }
-    setScreen(cfg.tutorial.enabled && cfg.tutorial.steps.length > 0 ? 'tutorial' : 'select-frame');
+    const lobfon = kioskUi.themePreset === 'lobfon';
+    if (cfg.tutorial.enabled && cfg.tutorial.steps.length > 0) {
+      setScreen('tutorial');
+    } else {
+      setScreen(lobfon ? 'select-category' : 'select-frame');
+    }
   }
 
   const isOffline =
@@ -865,6 +920,9 @@ export default function App() {
     { id: 'result', label: '5 รับรูป' },
   ];
   const activeStepIdx = FLOW_STEPS.findIndex((s) => s.id === screen);
+  const isLobfon = kioskUi.themePreset === 'lobfon';
+  const lobfonHomeVisible =
+    screen !== 'capture' && screen !== 'result' && screen !== 'countdown' && screen !== 'printing';
 
   return (
     <div
@@ -977,8 +1035,8 @@ export default function App() {
           </div>
         ) : (
           <>
-            {/* Top header (shown on all screens except Welcome) */}
-            {screen !== 'welcome' && (
+            {/* Top header — Gen Z only (lobfon uses LobfonShell) */}
+            {!isLobfon && screen !== 'welcome' && (
               <header className="kiosk-header">
                 <div className="row">
                   {cfg?.branding.logoUrl ? (
@@ -1013,8 +1071,222 @@ export default function App() {
               </header>
             )}
 
-            {/* SCREEN 1: WELCOME (dslrBooth Attract Mode) */}
-            {screen === 'welcome' && cfg && (
+            {/* LOBFON 01 — Welcome */}
+            {isLobfon && screen === 'welcome' && cfg && (
+              <LobfonWelcome
+                config={cfg}
+                startingPriceSatang={startingPriceSatang}
+                showPriceBadge={kioskUi.showPriceBadge}
+                touchAnywhereToStart={kioskUi.touchAnywhereToStart && !showPromo}
+                canStart={bootstrap.categories.length > 0 && bootstrap.frames.length > 0}
+                startBtnBg={startBtnBg}
+                startBtnFg={startBtnFg}
+                hardwareWarning={readiness?.hardwareWarnings?.[0]?.message || null}
+                showcaseFrames={bootstrap.frames.slice(0, 3)}
+                onStart={startSessionFromWelcome}
+              />
+            )}
+
+            {/* LOBFON 02–10 shell */}
+            {isLobfon && screen !== 'welcome' && cfg && (
+              <LobfonShell
+                screen={screen}
+                brandName={cfg.branding.brandName}
+                onHome={() => void resetToWelcome()}
+                showHome={lobfonHomeVisible}
+                eyebrow={
+                  screen === 'tutorial'
+                    ? '02 / วิธีถ่ายรูป'
+                    : screen === 'select-category'
+                      ? '03 / เลือกหมวดกรอบ'
+                      : screen === 'select-frame'
+                        ? '04 / กรอบและจำนวน'
+                        : screen === 'payment'
+                          ? '05 / ชำระเงิน'
+                          : screen === 'paid'
+                            ? '08 / ชำระเงินสำเร็จ'
+                            : screen === 'countdown'
+                              ? '06 / นับถอยหลัง'
+                              : screen === 'capture'
+                                ? '07 / กล้อง'
+                                : screen === 'review'
+                                  ? '08 / ดูและแต่งรูป'
+                                  : screen === 'printing'
+                                    ? '09 / กำลังพิมพ์'
+                                    : screen === 'result'
+                                      ? '10 / รับรูปและดาวน์โหลด'
+                                      : undefined
+                }
+                title={
+                  screen === 'tutorial'
+                    ? '3 ขั้นตอน แล้วไปโพสกัน'
+                    : screen === 'select-category'
+                      ? 'เลือกหมวดกรอบ'
+                      : screen === 'countdown'
+                        ? 'เตรียมตัว!'
+                        : screen === 'paid'
+                          ? 'ชำระเงินสำเร็จ'
+                          : screen === 'printing'
+                            ? 'กำลังพิมพ์รูป'
+                            : undefined
+                }
+                subtitle={
+                  screen === 'tutorial'
+                    ? 'เลือกกรอบ · สแกนจ่าย · ถ่ายรูป · รับไฟล์'
+                    : screen === 'select-category'
+                      ? 'เลือกประเภทกรอบที่คุณชอบ แล้วค่อยไปต่อ'
+                      : undefined
+                }
+              >
+                {screen === 'tutorial' && (
+                  <LobfonTutorial
+                    config={cfg}
+                    soundEnabled={kioskUi.soundEnabled}
+                    playTap={playTapSound}
+                    onContinue={() => setScreen('select-category')}
+                  />
+                )}
+                {screen === 'select-category' && (
+                  <LobfonCategory
+                    categories={bootstrap.categories}
+                    selectedCategoryId={selectedCategoryId || bootstrap.categories[0]?.id || ''}
+                    soundEnabled={kioskUi.soundEnabled}
+                    playTap={playTapSound}
+                    onSelect={(id) => {
+                      setSelectedCategoryId(id);
+                      setSelectedFrameId('');
+                      setExtraPrints(0);
+                      setAppliedVoucher(null);
+                    }}
+                    onContinue={() => setScreen('select-frame')}
+                  />
+                )}
+                {screen === 'select-frame' && (
+                  <Suspense fallback={<div className="panel">กำลังโหลดหน้าเลือกกรอบ…</div>}>
+                    <SelectFrameScreen
+                      variant="lobfon"
+                      categories={bootstrap.categories}
+                      categoryFrames={categoryFrames}
+                      selectedCategory={selectedCategory}
+                      selectedFrame={selectedFrame}
+                      setSelectedCategoryId={setSelectedCategoryId}
+                      setSelectedFrameId={setSelectedFrameId}
+                      extraPrints={extraPrints}
+                      setExtraPrints={setExtraPrints}
+                      estimatedTotalSatang={estimatedTotalSatang}
+                      soundEnabled={kioskUi.soundEnabled}
+                      setAppliedVoucher={setAppliedVoucher}
+                      onProceedToPayment={() => {
+                        setScreen('payment');
+                        setPayTab('promptpay');
+                        void createPromptPayOrder();
+                      }}
+                    />
+                  </Suspense>
+                )}
+                {screen === 'payment' && selectedFrame && selectedCategory && (
+                  <Suspense fallback={<div className="panel">กำลังโหลดหน้าชำระเงิน…</div>}>
+                    <PaymentScreen
+                      variant="lobfon"
+                      selectedFrame={selectedFrame}
+                      selectedCategory={selectedCategory}
+                      config={cfg}
+                      payTab={payTab}
+                      setPayTab={setPayTab}
+                      payError={payError}
+                      payBusy={payBusy}
+                      activeOrder={activeOrder}
+                      fallbackQrDataUrl={fallbackQrDataUrl}
+                      qrSecondsLeft={qrSecondsLeft}
+                      payChecking={payChecking}
+                      payCheckNote={payCheckNote}
+                      setPayChecking={setPayChecking}
+                      setPayCheckNote={setPayCheckNote}
+                      voucherInput={voucherInput}
+                      setVoucherInput={setVoucherInput}
+                      ticketInput={ticketInput}
+                      setTicketInput={setTicketInput}
+                      appliedVoucher={appliedVoucher}
+                      extraPrints={extraPrints}
+                      estimatedTotalSatang={estimatedTotalSatang}
+                      createPromptPayOrder={createPromptPayOrder}
+                      checkOrderStatusOnce={checkOrderStatusOnce}
+                      onApplyVoucher={handleApplyVoucher}
+                      redeemTicketCode={redeemTicketCode}
+                      stopPolling={stopPolling}
+                      setActiveOrder={setActiveOrder}
+                      setPayError={setPayError}
+                      onCancelToSelectFrame={() => setScreen('select-frame')}
+                    />
+                  </Suspense>
+                )}
+                {screen === 'paid' && <LobfonPaid />}
+                {screen === 'countdown' && <LobfonCountdown value={prepCountdown} />}
+                {screen === 'capture' && selectedFrame && (
+                  <Suspense fallback={<div className="panel">กำลังโหลดสตูดิโอถ่ายรูป…</div>}>
+                    <CaptureStudio
+                      variant="lobfon"
+                      totalShots={getRequiredShotCount(selectedFrame.slots)}
+                      retakeIndex={retakeIndex}
+                      existingPhotos={photos}
+                      studioConfig={cfg.studio}
+                      soundEnabled={kioskUi.soundEnabled}
+                      onComplete={(captured) => {
+                        setPhotos(captured);
+                        setRetakeIndex(null);
+                        setScreen('review');
+                      }}
+                    />
+                  </Suspense>
+                )}
+                {screen === 'review' && selectedFrame && (
+                  <LobfonReview
+                    previewComposite={previewComposite}
+                    photos={photos}
+                    selectedFilter={selectedFilter}
+                    setSelectedFilter={setSelectedFilter}
+                    dateStampEnabled={dateStampEnabled}
+                    setDateStampEnabled={setDateStampEnabled}
+                    retakeEnabled={cfg.studio.retakeEnabled}
+                    filtersEnabled={cfg.studio.filtersEnabled}
+                    soundEnabled={kioskUi.soundEnabled}
+                    playTap={playTapSound}
+                    onRetake={(idx) => {
+                      reportUxStep('photo_retake', { slotIndex: idx }, activeOrder?.orderId);
+                      setRetakeIndex(idx);
+                      setScreen('capture');
+                    }}
+                    onConfirm={() => void finalizeSession()}
+                  />
+                )}
+                {screen === 'printing' && (
+                  <LobfonPrinting
+                    printStatus={printStatus}
+                    copies={1 + (activeOrder?.pricing.extraPrints ?? extraPrints)}
+                  />
+                )}
+                {screen === 'result' && (
+                  <LobfonResult
+                    config={cfg}
+                    emailConfigured={bootstrap.emailConfigured}
+                    finalComposite={finalComposite}
+                    finalGif={finalGif}
+                    sessionResult={sessionResult}
+                    resultError={resultError}
+                    guestEmail={guestEmail}
+                    setGuestEmail={setGuestEmail}
+                    emailSending={emailSending}
+                    emailStatus={emailStatus}
+                    idleCountdown={idleCountdown}
+                    onSendEmail={handleSendEmail}
+                    onDone={() => void resetToWelcome()}
+                  />
+                )}
+              </LobfonShell>
+            )}
+
+            {/* Gen Z SCREEN 1: WELCOME */}
+            {!isLobfon && screen === 'welcome' && cfg && (
               <div
                 className={`welcome-stage ${showShowcase ? 'with-showcase' : ''}`}
                 style={{ cursor: kioskUi.touchAnywhereToStart ? 'pointer' : 'default' }}
@@ -1194,8 +1466,8 @@ export default function App() {
               </div>
             )}
 
-            {/* SCREEN 2: OPTIONAL TUTORIAL (2-Column Split) */}
-            {screen === 'tutorial' && cfg && (
+            {/* Gen Z SCREEN 2: OPTIONAL TUTORIAL */}
+            {!isLobfon && screen === 'tutorial' && cfg && (
               <div className="tutorial-layout">
                 <div className="panel tutorial-intro-card">
                   <div>
@@ -1247,7 +1519,7 @@ export default function App() {
               </div>
             )}
 
-            {screen === 'select-frame' && (
+            {!isLobfon && screen === 'select-frame' && (
               <Suspense fallback={<div className="panel">กำลังโหลดหน้าเลือกกรอบ…</div>}>
                 <SelectFrameScreen
                   categories={bootstrap.categories}
@@ -1270,7 +1542,7 @@ export default function App() {
               </Suspense>
             )}
 
-            {screen === 'payment' && selectedFrame && selectedCategory && (
+            {!isLobfon && screen === 'payment' && selectedFrame && selectedCategory && (
               <Suspense fallback={<div className="panel">กำลังโหลดหน้าชำระเงิน…</div>}>
                 <PaymentScreen
                   selectedFrame={selectedFrame}
@@ -1306,8 +1578,7 @@ export default function App() {
               </Suspense>
             )}
 
-            {/* SCREEN 5: PHOTO CAPTURE STUDIO */}
-            {screen === 'capture' && selectedFrame && cfg && (
+            {!isLobfon && screen === 'capture' && selectedFrame && cfg && (
               <Suspense fallback={<div className="panel">กำลังโหลดสตูดิโอถ่ายรูป…</div>}>
                 <CaptureStudio
                   totalShots={getRequiredShotCount(selectedFrame.slots)}
@@ -1324,8 +1595,7 @@ export default function App() {
               </Suspense>
             )}
 
-            {/* SCREEN 6: REVIEW, PER-PHOTO RETAKE, GEN Z FILTERS & FILM DATE STAMP */}
-            {screen === 'review' && selectedFrame && cfg && (
+            {!isLobfon && screen === 'review' && selectedFrame && cfg && (
               <div className="review-layout">
                 <div className="panel review-preview-card" style={{ display: 'grid', placeItems: 'center' }}>
                   {previewComposite ? (
@@ -1427,8 +1697,7 @@ export default function App() {
               </div>
             )}
 
-            {/* SCREEN 7: FINAL RESULT, AUTO-PRINT & QR/EMAIL SHARING */}
-            {screen === 'result' && cfg && (
+            {!isLobfon && screen === 'result' && cfg && (
               <div className="review-layout result-layout">
                 <div
                   className="panel result-preview-card"

@@ -17,6 +17,8 @@ export interface SelectFrameScreenProps {
   soundEnabled: boolean;
   setAppliedVoucher: (v: null) => void;
   onProceedToPayment: () => void;
+  /** Lobfon Figma layout (category tabs + design grid + qty + yellow CTA). */
+  variant?: 'default' | 'lobfon';
 }
 
 export function SelectFrameScreen({
@@ -32,9 +34,13 @@ export function SelectFrameScreen({
   soundEnabled,
   setAppliedVoucher,
   onProceedToPayment,
+  variant = 'default',
 }: SelectFrameScreenProps) {
+  const isLobfon = variant === 'lobfon';
+  const shotCount = selectedFrame ? getRequiredShotCount(selectedFrame.slots) : 0;
+
   return (
-    <div className="select-stage">
+    <div className={`select-stage ${isLobfon ? 'lf-select' : ''}`}>
       <div className="select-left">
         <div className="cat-bar">
           {categories.map((cat) => (
@@ -121,18 +127,27 @@ export function SelectFrameScreen({
         </div>
       </div>
 
-      <div className="panel select-right">
+      <div className={`panel select-right ${isLobfon ? 'lf-select-right' : ''}`}>
         {selectedFrame && (
           <div className="select-preview-block">
             <div className="select-preview-meta">
-              <div className="kiosk-eyebrow">SELECTED FRAME</div>
+              <div className="kiosk-eyebrow">{isLobfon ? '01 / เลือกกรอบ' : 'SELECTED FRAME'}</div>
               <h3 style={{ margin: '4px 0 0', fontSize: 22, fontFamily: 'var(--kb-font-display)' }}>
                 {selectedFrame.name}
               </h3>
               <div style={{ color: 'var(--kb-muted)', fontSize: 13 }}>
-                {selectedCategory?.name} · ถ่ายทั้งหมด {getRequiredShotCount(selectedFrame.slots)} รูป
+                {selectedCategory?.name} · ถ่ายทั้งหมด {shotCount} รูป
               </div>
             </div>
+            {isLobfon && (
+              <div className="lf-shot-preview-row" aria-hidden="true">
+                {Array.from({ length: Math.min(3, Math.max(1, shotCount)) }, (_, idx) => (
+                  <div key={idx} className="lf-shot-preview-slot">
+                    <span>{String(idx + 1).padStart(2, '0')}</span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             <div className="frame-hero-preview">
               {(() => {
@@ -246,7 +261,7 @@ export function SelectFrameScreen({
               onProceedToPayment();
             }}
           >
-            ดำเนินการชำระเงิน →
+            {isLobfon ? 'เลือกกรอบนี้ →' : 'ดำเนินการชำระเงิน →'}
           </button>
         </div>
       </div>

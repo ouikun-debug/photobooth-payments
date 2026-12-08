@@ -104,6 +104,26 @@ export const KIOSK_THEME_PRESETS: KioskThemeDefinition[] = [
     surfaceBorder: 'rgba(255, 255, 255, 0.16)',
     mutedText: 'rgba(250, 250, 250, 0.66)',
   },
+  {
+    // B2B “หลบฝน” Design System — synced from Figma file A1abSkKvAatulWzPg3eMcP (Brand & Tokens)
+    id: 'lobfon',
+    name: 'หลบฝน / Lobfon',
+    tagline: 'Pixel retro · Pop art · Japanese kawaii · Modern touch',
+    isDark: false,
+    branding: {
+      backgroundColor: '#fff6e5', // Warm Cream
+      primaryColor: '#102a9a', // Royal Blue
+      secondaryColor: '#ffd500', // Butter Yellow
+      textColor: '#101a3a', // Dark Navy
+    },
+    startButtonColor: '#ffd500', // Primary CTA fill (Butter Yellow)
+    buttonStyle: 'rounded',
+    fontStyle: 'modern-sans',
+    overlayOpacity: 18,
+    surface: '#ffffff',
+    surfaceBorder: '#102a9a',
+    mutedText: 'rgba(16, 26, 58, 0.62)',
+  },
 ];
 
 export const DEFAULT_KIOSK_UI: KioskUiConfig = {
@@ -127,6 +147,7 @@ export function resolveKioskUi(cfg?: Partial<BoothConfig> | null): KioskUiConfig
     'pastel-brutal',
     'y2k-chrome',
     'editorial-noir',
+    'lobfon',
   ]);
   const orientations = new Set<KioskLayoutOrientation>(['portrait', 'landscape', 'auto']);
   const btnStyles = new Set<KioskButtonStyle>(['pill', 'rounded', 'brutal', 'glass']);

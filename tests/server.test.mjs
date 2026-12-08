@@ -2451,6 +2451,70 @@ test('dslrBooth Gen Z kioskUi config: korean-cream defaults, global update, per-
   assert.equal(boot2.config.kioskUi.dateStampDefault, false);
 });
 
+test('B2B lobfon themePreset is accepted on global settings and booth bootstrap', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  const booth = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-lobfon', name: 'หลบฝน Booth' }),
+    })
+  ).json();
+
+  const putGlobal = await fetch(`${env.baseUrl}/api/admin/settings`, {
+    method: 'PUT',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      branding: {
+        brandName: 'หลบฝน',
+        logoUrl: '',
+        backgroundUrl: '',
+        backgroundColor: '#fff6e5',
+        primaryColor: '#102a9a',
+        secondaryColor: '#ffd500',
+        textColor: '#101a3a',
+      },
+      welcome: {
+        startButtonColor: '#ffd500',
+      },
+      kioskUi: {
+        themePreset: 'lobfon',
+        layoutOrientation: 'landscape',
+        buttonStyle: 'rounded',
+        fontStyle: 'modern-sans',
+        overlayOpacity: 18,
+      },
+    }),
+  });
+  assert.equal(putGlobal.status, 200);
+  const settings = await putGlobal.json();
+  assert.equal(settings.config.kioskUi.themePreset, 'lobfon');
+  assert.equal(settings.config.kioskUi.buttonStyle, 'rounded');
+  assert.equal(settings.config.kioskUi.fontStyle, 'modern-sans');
+  assert.equal(settings.config.branding.backgroundColor, '#fff6e5');
+  assert.equal(settings.config.branding.primaryColor, '#102a9a');
+  assert.equal(settings.config.branding.secondaryColor, '#ffd500');
+  assert.equal(settings.config.welcome.startButtonColor, '#ffd500');
+
+  const boot = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-lobfon/config`, {
+      headers: { Authorization: `Bearer ${booth.deviceToken}` },
+    })
+  ).json();
+  assert.equal(boot.config.kioskUi.themePreset, 'lobfon');
+  assert.equal(boot.config.branding.brandName, 'หลบฝน');
+  assert.equal(boot.config.branding.primaryColor, '#102a9a');
+  assert.equal(boot.config.branding.textColor, '#101a3a');
+  assert.equal(boot.config.welcome.startButtonColor, '#ffd500');
+});
+
 test('PromptPay fast QR inline dataUrl, throttled server-side Stripe reconciliation, tamper guards, and idempotent late webhook', async (t) => {
   const env = await startTestServer();
   t.after(() => env.close());

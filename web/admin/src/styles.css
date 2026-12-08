@@ -1,20 +1,25 @@
 :root {
-  --bg: #f4f6f9;
+  /* Lobfon Admin skin 1a (Figma page 1:6) — brand tokens; tab IA unchanged */
+  --lf-primary: #102a9a;
+  --lf-yellow: #ffd500;
+  --lf-cream: #fff6e5;
+  --lf-navy: #101a3a;
+  --bg: #fff6e5;
   --surface: #ffffff;
-  --border: #dfe5ec;
-  --text: #111827;
-  --muted: #64748b;
-  --accent: #0f766e;
-  --accent-hover: #115e59;
-  --danger: #b91c1c;
+  --border: #c9d0e3;
+  --text: #101a3a;
+  --muted: #5b647c;
+  --accent: #102a9a;
+  --accent-hover: #0c1f74;
+  --danger: #ef4438;
   --danger-bg: #fef2f2;
-  --warn: #b45309;
+  --warn: #e8a100;
   --warn-bg: #fffbeb;
-  --ok: #047857;
+  --ok: #248257;
   --ok-bg: #ecfdf5;
   font-family:
-    Inter,
     'Noto Sans Thai',
+    'Prompt',
     system-ui,
     -apple-system,
     sans-serif;
@@ -31,7 +36,7 @@ body {
 }
 
 .topbar {
-  background: #0f172a;
+  background: var(--lf-navy);
   color: #f8fafc;
   padding: 14px 24px;
   display: flex;
@@ -39,15 +44,17 @@ body {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px 16px;
+  border-bottom: 3px solid var(--lf-yellow);
 }
 .topbar h1 {
   margin: 0;
   font-size: 18px;
+  font-family: 'Prompt', 'Noto Sans Thai', system-ui, sans-serif;
 }
 .topbar p {
   margin: 2px 0 0;
   font-size: 12px;
-  color: #94a3b8;
+  color: #c7cce0;
 }
 
 .tabs {
@@ -74,14 +81,14 @@ button.tab {
   border-radius: 0;
 }
 button.tab:hover:not(:disabled) {
-  background: #f8fafc;
+  background: color-mix(in srgb, var(--lf-yellow) 22%, #ffffff);
   color: var(--text);
 }
 button.tab.active,
 button.tab.active:hover:not(:disabled) {
-  background: #f0fdfa;
-  color: var(--accent);
-  border-bottom-color: var(--accent);
+  background: color-mix(in srgb, var(--lf-yellow) 35%, #ffffff);
+  color: var(--lf-navy);
+  border-bottom-color: var(--lf-primary);
 }
 
 .container,
@@ -95,7 +102,7 @@ button.tab.active:hover:not(:disabled) {
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 16px;
   padding: 18px;
   min-width: 0;
 }
@@ -217,10 +224,10 @@ button,
 a.button {
   font: inherit;
   font-weight: 600;
-  border: 1px solid var(--accent);
-  background: var(--accent);
-  color: #fff;
-  border-radius: 8px;
+  border: 2px solid var(--lf-primary);
+  background: var(--lf-yellow);
+  color: var(--lf-navy);
+  border-radius: 12px;
   padding: 8px 14px;
   cursor: pointer;
   display: inline-flex;
@@ -228,10 +235,11 @@ a.button {
   justify-content: center;
   gap: 6px;
   text-decoration: none;
+  box-shadow: 2px 2px 0 rgba(16, 42, 154, 0.16);
 }
 button:hover:not(:disabled),
 a.button:hover {
-  background: var(--accent-hover);
+  background: #ffe566;
 }
 button:disabled {
   opacity: 0.55;
@@ -240,12 +248,13 @@ button:disabled {
 button.secondary,
 a.button.secondary {
   background: #fff;
-  color: var(--text);
-  border-color: #cbd5e1;
+  color: var(--lf-primary);
+  border-color: var(--lf-primary);
+  box-shadow: none;
 }
 button.secondary:hover:not(:disabled),
 a.button.secondary:hover {
-  background: #f8fafc;
+  background: color-mix(in srgb, var(--lf-cream) 70%, #ffffff);
 }
 button.danger,
 a.button.danger {

@@ -14,6 +14,7 @@ interface CaptureStudioProps {
   studioConfig: BoothConfig['studio'];
   soundEnabled?: boolean;
   onComplete: (photos: string[]) => void;
+  variant?: 'default' | 'lobfon';
 }
 
 export function shouldUseDslrLiveView({
@@ -37,6 +38,7 @@ export function CaptureStudio({
   studioConfig,
   soundEnabled = true,
   onComplete,
+  variant = 'default',
 }: CaptureStudioProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -269,9 +271,11 @@ export function CaptureStudio({
     return () => clearTimeout(timer);
   }, [runCaptureSequence]);
 
+  const isLobfon = variant === 'lobfon';
+
   return (
-    <div className="capture-shell">
-      <div className="studio-body">
+    <div className={`capture-shell ${isLobfon ? 'lf-capture' : ''}`}>
+      <div className={`studio-body ${isLobfon ? 'lf-studio-body' : ''}`}>
         <div className="studio-stage">
           {useDslrLiveView ? (
             <DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount />
@@ -294,10 +298,10 @@ export function CaptureStudio({
         </div>
 
         {/* Right Studio Column: Status + Film-strip shot tracker + Controls */}
-        <div className="panel studio-sidebar">
+        <div className={`panel studio-sidebar ${isLobfon ? 'lf-studio-sidebar' : ''}`}>
           <div>
             <div className="kiosk-eyebrow">
-              SHOT {currentShot + 1} OF {totalShots}
+              {isLobfon ? '03 / กำลังถ่ายรูป' : `SHOT ${currentShot + 1} OF ${totalShots}`}
             </div>
             <h2 style={{ margin: '4px 0 0', fontSize: 20, lineHeight: 1.3 }}>{statusText}</h2>
             {error && <div className="err-text">{error}</div>}

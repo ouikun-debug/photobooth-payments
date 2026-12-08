@@ -49,6 +49,7 @@ export interface PaymentScreenProps {
   setActiveOrder: (order: CreateOrderResponse | null) => void;
   setPayError: (msg: string | null) => void;
   onCancelToSelectFrame: () => void;
+  variant?: 'default' | 'lobfon';
 }
 
 export function PaymentScreen({
@@ -81,10 +82,12 @@ export function PaymentScreen({
   setActiveOrder,
   setPayError,
   onCancelToSelectFrame,
+  variant = 'default',
 }: PaymentScreenProps) {
+  const isLobfon = variant === 'lobfon';
   return (
-    <div className="pay-layout">
-      <div className="panel pay-main-card">
+    <div className={`pay-layout ${isLobfon ? 'lf-pay' : ''}`}>
+      <div className={`panel pay-main-card ${isLobfon ? 'lf-pay-main' : ''}`}>
         <div className="cat-bar" style={{ marginBottom: 16 }}>
           <button
             type="button"
@@ -242,12 +245,12 @@ export function PaymentScreen({
         )}
       </div>
 
-      <div className="panel pay-summary-card">
+      <div className={`panel pay-summary-card ${isLobfon ? 'lf-pay-summary' : ''}`}>
         <div style={{ display: 'grid', gap: 12 }}>
           <div>
-            <div className="kiosk-eyebrow">ORDER SUMMARY</div>
+            <div className="kiosk-eyebrow">{isLobfon ? '02 / ชำระเงิน' : 'ORDER SUMMARY'}</div>
             <h3 style={{ margin: '4px 0 0', fontSize: 22, fontFamily: 'var(--kb-font-display)' }}>
-              สรุปรายการของคุณ
+              {isLobfon ? 'สรุปรายการ' : 'สรุปรายการของคุณ'}
             </h3>
           </div>
           <div className="between">

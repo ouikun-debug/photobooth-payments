@@ -16,16 +16,44 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.32` Live (`55b8483`)** | UI Architecture Debt U1–U3 + P3 Low-Cost Hardware roadmap docs; Admin SSOT tunnel/sshd/heal |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.33` shipping** | Lobfon Figma-parity Kiosk journey + Admin brand skin 1a (หลัง deploy จะอัปเดต commit/health) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.31`/`1.2.32` |
-| **Automated Test Suite** | 🟢 **80 / 80 ผ่าน (+ UI smoke)** | รวม `tests/ui-architecture.test.mjs`; Kiosk chunks: main **`~49–73 kB`** + `react-vendor` + lazy Capture/Select/Payment/composer + `TicketQrScanner` + `LocalSetupModal`; `npm run test:ui-smoke` Desktop+iPhone OK |
+| **Automated Test Suite** | 🟢 **82 / 82 ผ่าน (+ UI smoke)** | รวม lobfon journey + Figma-parity wiring; Kiosk main **`~66 kB`** + lazy screens; `npm run test:ui-smoke` Desktop+iPhone (lobfon preset) OK |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
 | **Windows Booth OTA Release** | 🟡 **`v1.2.32` Published (`5c7d9567-…`) / `columboo` ยังรอ recovery** | Central live แล้ว; ตู้ที่ Bridge down ยังต้อง power-cycle/`Update-PhotoBooth.bat` ก่อนรับ OTA — หลังขึ้นแล้ว Admin จะอ่าน split tunnel/sshd/heal ได้ตรง |
+| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟡 **Figma-parity flow + Admin skin 1a พร้อม local — รอ confirm commit/deploy** | Kiosk journey 01–10 เมื่อเลือก preset; Admin skin สี/ฟอนต์/ปุ่ม; ยังไม่ขึ้น production |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.33` Lobfon Figma-parity Kiosk flow (`1:5`) + Admin brand skin (`1:6` / 1a)
+**หัวข้อ:** ทำให้ Kiosk `themePreset: lobfon` ตาม journey Figma LOB FON 01–10 และใส่ skin แบรนด์บน Admin (สี/ฟอนต์/topbar/ปุ่ม) โดยไม่ redesign โครงสร้างแท็บ
+- **Kiosk:** screen ใหม่ `select-category` / `paid` / `countdown` / `printing`; `LobfonShell` + components ใน `web/kiosk/src/lobfon/`; mascot `web/kiosk/public/lobfon/mascot.png`; CSS `.lf-*`
+- **Flow:** welcome → howto → category → frames → payment → paid → countdown → capture → review → printing → result (Gen Z themes คง 7-screen เดิม)
+- **Admin 1a:** CSS tokens Warm Cream / Royal Blue / Butter Yellow + Prompt/Noto ใน Admin SPA — ไม่แตะ API/แท็บ
+- **Tests:** `tests/ui-architecture.test.mjs` (journey + lobfon files), `tests/pricing-and-bridge.test.mjs` (screen ids), `tests/ui-smoke.mjs` (`themePreset: lobfon`)
+- **Docs:** `docs/kiosk-and-hardware.md` (lobfon flow note)
+- **Database Migration:** ไม่มี
+
+### 2026-12-08 — Sync ธีม B2B หลบฝน (`lobfon`) จาก Figma Design System
+**หัวข้อ:** ดึง token จริงจาก Figma `หลบฝน PHOTOBOOTH — UI Design System` (file `A1abSkKvAatulWzPg3eMcP`, page Brand & Tokens) แล้วจูน preset `lobfon` — ยังไม่ redesign 7-screen flow
+- **Color tokens:** Warm Cream `#FFF6E5`, Royal Blue `#102A9A`, Butter Yellow `#FFD500`, Dark Navy `#101A3A`, Tomato/Error `#EF4438`, Success `#248257`, Warning `#E8A100`, Disabled `#D5D7DF`
+- **Type:** Prompt (display) + Noto Sans Thai (body) ผ่าน Google Fonts ใน `web/kiosk/index.html`
+- **Components:** Primary CTA = yellow fill + royal blue border; Secondary = white + royal blue border; card radius 16px; `.btn.lg` min-height 88px; selected frame outline Butter Yellow
+- **ไฟล์:** `web/shared/kioskThemes.ts`, `web/kiosk/src/styles.css` (`.theme-lobfon`), `web/kiosk/index.html`, `tests/server.test.mjs`, `docs/CHANGELOG_AND_ROADMAP_TH.md`
+- **Tests:** `tests/server.test.mjs` — bootstrap/global `themePreset: 'lobfon'` + hex/welcome CTA asserts
+- **Database Migration:** ไม่มี
+- **หมายเหตุ:** หน้า Figma `02 — Customer Kiosk` เป็น prototype เต็มจอแยก — รอบนี้ sync เฉพาะ brand tokens / button specimens เข้า theme engine เดิม
+
+### 2026-12-08 — เพิ่มธีม B2B หลบฝน (`lobfon`) ใน Kiosk theme presets
+**หัวข้อ:** เพิ่ม `KioskThemePreset` ใหม่จาก Design System ที่ลูกค้า B2B ส่งมา (Figma หลบฝน) — ไม่ redesign ทั้งแอป
+- **Preset id:** `lobfon` — เลือกได้จาก Admin Booths → ธีมสำเร็จรูป (Global / per-booth)
+- **ไฟล์:** `web/shared/types.ts`, `web/shared/kioskThemes.ts`, `web/kiosk/src/styles.css` (`.theme-lobfon`), `src/server/defaults.mjs`
+- **Tokens:** พาเลต mist/navy ชั่วคราว → sync จริงจาก Figma ในรายการถัดไปด้านบน
+- **Tests:** `tests/server.test.mjs` — bootstrap/global `themePreset: 'lobfon'`
+- **Database Migration:** ไม่มี
 
 ### 2026-12-08 — `v1.2.32` Live on production + OTA published (`55b8483` / `5c7d9567-…`)
 **หัวข้อ:** Deploy Central `v1.2.32` และเผยแพร่ Windows Booth OTA stable — รวม UI Architecture Debt + P3 hardware roadmap docs
@@ -502,6 +530,10 @@
 - [x] **Automated Browser E2E Regression Script (`tests/ui-smoke.mjs`)**: Playwright smoke Admin+Kiosk Desktop + iPhone `390×844` (0 actionable console/network errors, no overflowX) — `npm run test:ui-smoke` หลัง build
 - [x] **UI Architecture Debt U1–U3 (`v1.2.31`–`v1.2.32`)**: Admin SSOT tunnel/sshd/heal + booth config delta + online 90s; Kiosk poll/timer durability + lazy CaptureStudio; modular Frames/Booths/Kiosk screens
 - [x] **Owner-scope SSOT middleware (`owner-scope.mjs`)**: รวม helper RBAC แทน copy-paste ใน Admin routes
+- [x] **B2B `lobfon` theme preset + Figma token sync**: preset + hex/type/button specimens จาก Brand page
+- [x] **Lobfon Figma-parity Kiosk journey (`02 — Customer Kiosk`)**: shell + 01–10 screens เมื่อ `themePreset: lobfon`
+- [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ
+- [ ] **Optional: deeper Admin layout parity with Figma `03 — Admin & Prototype`** (เกิน skin 1a)
 
 ### ระยะกลาง (P2 — 1–2 เดือน)
 - [ ] **Owner Payout & Revenue Share Settlement**: ระบบคำนวณส่วนแบ่งรายได้ (GP / ค่าเช่าพื้นที่รายสาขา) และ Export ใบสรุปยอดประจำเดือน (PDF/CSV) สำหรับพาร์ตเนอร์เจ้าของสถานที่

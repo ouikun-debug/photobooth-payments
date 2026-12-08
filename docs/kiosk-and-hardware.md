@@ -4,6 +4,14 @@
 
 The Kiosk runs in full-screen `Chromium --kiosk` pointing to `http://127.0.0.1:8181` (served by the local Booth Bridge). All visual branding, colors, logo, background, promo banner, tutorial steps, frames, and prices are pulled from the Central Service and cached locally.
 
+### B2B theme `lobfon` (Figma page `02 — Customer Kiosk`)
+
+When `kioskUi.themePreset === 'lobfon'`, the Kiosk uses the LOB FON shell (`web/kiosk/src/lobfon/`) instead of the Gen Z 2-column chrome:
+
+1. Welcome → 2. Howto → 3. Category → 4. Frame+qty → 5. Payment → paid interstitial → 6. Countdown → 7. Capture → 8. Review → 9. Printing → 10. Result  
+
+Payment/capture/print APIs are unchanged. Other presets keep the original 7-screen Gen Z flow.
+
 1. **Welcome Screen**
    - Displays remote-configured background image/color, logo, brand colors, and customizable Start button (label, color, position).
    - Optional auto-showing Promotional Pop-up Banner.

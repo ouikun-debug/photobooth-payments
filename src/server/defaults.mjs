@@ -16,7 +16,7 @@ export const DEFAULT_BOOTH_CONFIG = {
     startButtonPosition: 'bottom', // 'bottom' | 'center' | 'left' | 'right'
   },
   kioskUi: {
-    themePreset: 'korean-cream', // 'korean-cream' | 'pastel-brutal' | 'y2k-chrome' | 'editorial-noir'
+    themePreset: 'korean-cream', // 'korean-cream' | 'pastel-brutal' | 'y2k-chrome' | 'editorial-noir' | 'lobfon'
     layoutOrientation: 'landscape', // 'landscape' (2-column split) | 'portrait' | 'auto'
     buttonStyle: 'pill', // 'pill' | 'rounded' | 'brutal' | 'glass'
     fontStyle: 'editorial-serif', // 'modern-sans' | 'editorial-serif' | 'playful-rounded' | 'mono-retro'

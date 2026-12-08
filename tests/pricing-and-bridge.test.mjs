@@ -1137,6 +1137,10 @@ test('Kiosk global inactivity utility and App.tsx wire countdown modal, liveview
   assert.match(utilSrc, /export const INACTIVITY_WARNING_SECONDS = 15;/);
   assert.match(utilSrc, /showLocalSetup \|\| screen === 'capture' \|\| screen === 'review'/);
   assert.match(utilSrc, /Math\.max\(base, 180\)/);
+  assert.match(utilSrc, /select-category/);
+  assert.match(utilSrc, /printing/);
+  assert.match(utilSrc, /countdown/);
+  assert.match(utilSrc, /screen === 'paid' \|\| screen === 'countdown'/);
 
   // App.tsx listens to pointerdown, keydown, touchstart, and shutter events; stops live view and reports welcome on timeout
   assert.match(appSrc, /window\.addEventListener\('pointerdown'/);
