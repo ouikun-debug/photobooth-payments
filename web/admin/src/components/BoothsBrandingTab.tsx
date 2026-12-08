@@ -1429,6 +1429,50 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
                 </button>
               </div>
             </div>
+            <div className="field">
+              <label>อัปเดตอย่างเดียว (ตู้มีอยู่แล้ว — อ่าน .env.agent บนเครื่อง)</label>
+              <div className="row">
+                <input
+                  readOnly
+                  value={`irm ${window.location.origin}/update.ps1 | iex`}
+                  style={{ flex: 1, fontFamily: 'monospace', fontSize: 12 }}
+                />
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={async () => {
+                    await navigator.clipboard
+                      .writeText(`irm ${window.location.origin}/update.ps1 | iex`)
+                      .catch(() => {});
+                    setCopied(true);
+                  }}
+                >
+                  <Copy size={14} /> คัดลอก Update
+                </button>
+              </div>
+            </div>
+            <div className="field">
+              <label>ซ่อม Remote SSH อย่างเดียว (ไม่แตะเวอร์ชัน/Kiosk)</label>
+              <div className="row">
+                <input
+                  readOnly
+                  value={`irm ${window.location.origin}/ssh.ps1 | iex`}
+                  style={{ flex: 1, fontFamily: 'monospace', fontSize: 12 }}
+                />
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={async () => {
+                    await navigator.clipboard
+                      .writeText(`irm ${window.location.origin}/ssh.ps1 | iex`)
+                      .catch(() => {});
+                    setCopied(true);
+                  }}
+                >
+                  <Copy size={14} /> คัดลอก SSH
+                </button>
+              </div>
+            </div>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" onClick={() => setTokenModal(null)}>
                 บันทึกเรียบร้อย ปิดหน้าต่าง

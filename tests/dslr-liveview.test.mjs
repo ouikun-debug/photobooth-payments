@@ -5,8 +5,10 @@ import http from 'node:http';
 import net from 'node:net';
 import {
   createDslrAdapter,
+  DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS,
   DIGICAM_LIVEVIEW_WINDOW_PS,
   hideDigiCamLiveViewOsWindows,
+  startDigiCamLiveViewCloakWatcher,
 } from '../src/bridge/camera-dslr.mjs';
 import { attachLiveViewWebSocket, encodeWsBinaryFrame } from '../src/bridge/liveview-ws.mjs';
 import { analyzeHardwareSnapshot, identifyCameraConflictProcesses } from '../src/bridge/diagnostics.mjs';
@@ -650,6 +652,9 @@ test('hideDigiCamLiveViewOsWindows no-ops off Windows and PowerShell script targ
   assert.match(DIGICAM_LIVEVIEW_WINDOW_PS, /Live view/i);
   assert.match(DIGICAM_LIVEVIEW_WINDOW_PS, /CameraControl/);
   assert.match(DIGICAM_LIVEVIEW_WINDOW_PS, /ShowWindow/);
+  assert.match(DIGICAM_LIVEVIEW_WINDOW_PS, /SetWindowPos/);
+  assert.match(DIGICAM_LIVEVIEW_WINDOW_PS, /WS_EX_TOOLWINDOW/);
+  assert.match(DIGICAM_LIVEVIEW_WINDOW_PS, /SetForegroundWindow/);
   assert.doesNotMatch(DIGICAM_LIVEVIEW_WINDOW_PS, /LiveViewWnd_Hide/);
 
   const skipped = await hideDigiCamLiveViewOsWindows({ platform: 'darwin' });
@@ -674,19 +679,52 @@ test('hideDigiCamLiveViewOsWindows no-ops off Windows and PowerShell script targ
   assert.ok(calls[0].args.includes(DIGICAM_LIVEVIEW_WINDOW_PS));
 });
 
-test('LiveViewWnd_Show schedules OS Live View window hide on Windows without calling LiveViewWnd_Hide', async () => {
+test('startDigiCamLiveViewCloakWatcher bursts Hide loop without LiveViewWnd_Hide', async () => {
+  assert.match(DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS, /Start-Sleep -Milliseconds 40/);
+  assert.match(DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS, /\$max = 80/);
+  assert.match(DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS, /\[PbLvHide\]::Hide\(\)/);
+  assert.doesNotMatch(DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS, /LiveViewWnd_Hide/);
+
+  const skipped = startDigiCamLiveViewCloakWatcher({ platform: 'darwin' });
+  assert.equal(skipped.ok, true);
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.started, false);
+
+  const spawnCalls = [];
+  const started = startDigiCamLiveViewCloakWatcher({
+    platform: 'win32',
+    spawnImpl: (file, args, opts) => {
+      spawnCalls.push({ file, args, opts });
+      return { unref() {} };
+    },
+  });
+  assert.equal(started.ok, true);
+  assert.equal(started.started, true);
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].file, 'powershell.exe');
+  assert.equal(spawnCalls[0].opts.windowsHide, true);
+  assert.equal(spawnCalls[0].opts.detached, true);
+  assert.ok(spawnCalls[0].args.includes(DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS));
+});
+
+test('LiveViewWnd_Show schedules OS Live View window hide + cloak watcher without calling LiveViewWnd_Hide', async () => {
   const mock = await startMockDigiCamControl();
   const hideCalls = [];
+  const cloakCalls = [];
   const adapter = createDslrAdapter({
     dslrApiUrl: mock.url,
     minFrameIntervalMs: 20,
     idleHideMs: 500,
     platform: 'win32',
-    liveViewWindowHideDelayMs: 20,
+    liveViewWindowHideDelayMs: 0,
     liveViewWindowRehideMs: 0,
     hideLiveViewWindow: async (opts) => {
       hideCalls.push(opts);
       return { ok: true, skipped: false, hidden: 1 };
+    },
+    startLiveViewCloakWatcher: (opts) => {
+      cloakCalls.push(opts);
+      return { ok: true, skipped: false, started: true };
     },
   });
   try {
@@ -694,6 +732,7 @@ test('LiveViewWnd_Show schedules OS Live View window hide on Windows without cal
     await new Promise((r) => setTimeout(r, 80));
     assert.ok(mock.stats().liveViewShowCount >= 1);
     assert.ok(hideCalls.length >= 1, 'must hide digiCamControl Live view OS window after Show');
+    assert.ok(cloakCalls.length >= 1, 'must start burst cloak watcher around LiveViewWnd_Show');
     assert.equal(hideCalls[0].platform, 'win32');
     assert.equal(
       mock.stats().liveViewHideCount,

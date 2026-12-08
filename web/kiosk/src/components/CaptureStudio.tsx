@@ -17,6 +17,9 @@ interface CaptureStudioProps {
   variant?: 'default' | 'lobfon';
 }
 
+/** Max wait for first DSLR Live View frame before starting countdown (booth never stalls forever). */
+export const DSLR_FIRST_FRAME_MAX_WAIT_MS = 4000;
+
 export function shouldUseDslrLiveView({
   cameraMode,
   webcamCount,
@@ -29,6 +32,19 @@ export function shouldUseDslrLiveView({
   if (cameraMode === 'dslr') return true;
   if (cameraMode === 'hybrid') return webcamCount === 0 || webrtcFailed;
   return false;
+}
+
+/** Poll until `readyRef` is true or `maxWaitMs` elapses. Exported for unit tests. */
+export async function waitForCameraReady(
+  readyRef: { current: boolean },
+  maxWaitMs = DSLR_FIRST_FRAME_MAX_WAIT_MS,
+  pollMs = 50,
+): Promise<'ready' | 'timeout'> {
+  const deadline = Date.now() + Math.max(0, maxWaitMs);
+  while (!readyRef.current && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  return readyRef.current ? 'ready' : 'timeout';
 }
 
 export function CaptureStudio({
@@ -47,6 +63,7 @@ export function CaptureStudio({
   const [cameraIdx, setCameraIdx] = useState(0);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [flash, setFlash] = useState(false);
+  const [shotPreview, setShotPreview] = useState<string | null>(null);
   const [currentShot, setCurrentShot] = useState(retakeIndex !== null ? retakeIndex : 0);
   const [capturedThumbs, setCapturedThumbs] = useState<string[]>([...existingPhotos]);
   const [statusText, setStatusText] = useState('จัดท่าให้เป๊ะ แล้วมองกล้องเลย ✨');
@@ -55,6 +72,9 @@ export function CaptureStudio({
 
   const photosRef = useRef<string[]>([...existingPhotos]);
   const runningRef = useRef(false);
+  const dslrReadyRef = useRef(studioConfig.cameraMode !== 'dslr');
+  const useDslrLiveViewRef = useRef(useDslrLiveView);
+  useDslrLiveViewRef.current = useDslrLiveView;
 
   // Keep DSLR live-view mode synchronized if studioConfig.cameraMode changes
   useEffect(() => {
@@ -62,12 +82,15 @@ export function CaptureStudio({
       setUseDslrLiveView(true);
       setDevicesChecked(true);
       setError(null);
+      dslrReadyRef.current = false;
     } else if (studioConfig.cameraMode === 'webrtc') {
       setUseDslrLiveView(false);
       setDevicesChecked(true);
+      dslrReadyRef.current = true;
     } else {
       setUseDslrLiveView(false);
       setDevicesChecked(false);
+      dslrReadyRef.current = true;
     }
   }, [studioConfig.cameraMode]);
 
@@ -78,6 +101,7 @@ export function CaptureStudio({
     if (!navigator.mediaDevices?.enumerateDevices) {
       if (studioConfig.cameraMode === 'hybrid') {
         setUseDslrLiveView(true);
+        dslrReadyRef.current = false;
         setError(null);
       }
       setDevicesChecked(true);
@@ -97,6 +121,7 @@ export function CaptureStudio({
           })
         ) {
           setUseDslrLiveView(true);
+          dslrReadyRef.current = false;
           setError(null);
         }
         setDevicesChecked(true);
@@ -105,6 +130,7 @@ export function CaptureStudio({
         if (cancelled) return;
         if (studioConfig.cameraMode === 'hybrid') {
           setUseDslrLiveView(true);
+          dslrReadyRef.current = false;
           setError(null);
         }
         setDevicesChecked(true);
@@ -153,6 +179,7 @@ export function CaptureStudio({
           })
         ) {
           setUseDslrLiveView(true);
+          dslrReadyRef.current = false;
           setError(null);
           reportKioskEvent({
             category: 'camera',
@@ -212,6 +239,7 @@ export function CaptureStudio({
     runningRef.current = true;
     setCapturing(true);
     setError(null);
+    setShotPreview(null);
 
     try {
       const indicesToShoot =
@@ -220,6 +248,7 @@ export function CaptureStudio({
       for (let step = 0; step < indicesToShoot.length; step += 1) {
         const slotIdx = indicesToShoot[step];
         setCurrentShot(slotIdx);
+        setShotPreview(null);
         setStatusText(
           retakeIndex !== null
             ? `กำลังถ่ายซ่อมช็อตที่ ${slotIdx + 1} — พร้อมนะ!`
@@ -232,6 +261,25 @@ export function CaptureStudio({
           await new Promise((r) => setTimeout(r, 700));
         }
 
+        // Gate Shot 1 (and hybrid→DSLR) countdown on first Live View frame so guests never count over "กำลังเปิด…"
+        if (useDslrLiveViewRef.current && (step === 0 || !dslrReadyRef.current)) {
+          setStatusText('กำลังเปิดภาพสดจากกล้อง DSLR…');
+          const ready = await waitForCameraReady(dslrReadyRef, DSLR_FIRST_FRAME_MAX_WAIT_MS);
+          if (ready === 'timeout') {
+            reportKioskEvent({
+              category: 'camera',
+              severity: 'warn',
+              code: 'dslr_liveview_first_frame_timeout',
+              message: `เริ่มนับถอยหลังหลังรอ Live View ${DSLR_FIRST_FRAME_MAX_WAIT_MS}ms โดยยังไม่มีเฟรม`,
+            });
+          }
+          setStatusText(
+            retakeIndex !== null
+              ? `กำลังถ่ายซ่อมช็อตที่ ${slotIdx + 1} — พร้อมนะ!`
+              : `ช็อตที่ ${slotIdx + 1} / ${totalShots} — มองเลนส์แล้วยิ้มเลย!`,
+          );
+        }
+
         const secs = Math.max(1, studioConfig.countdownSeconds || 3);
         for (let t = secs; t >= 1; t -= 1) {
           setCountdown(t);
@@ -239,6 +287,8 @@ export function CaptureStudio({
           await new Promise((r) => setTimeout(r, 1000));
         }
         setCountdown(null);
+
+        // White flash (GPU opacity) while Live View canvas keeps last frame underneath — zero cream blank.
         setFlash(true);
         notifyKioskActivity();
         playShutterSound(soundEnabled);
@@ -246,12 +296,18 @@ export function CaptureStudio({
         notifyKioskActivity();
         photosRef.current[slotIdx] = photoDataUrl;
         setCapturedThumbs([...photosRef.current]);
-        await new Promise((r) => setTimeout(r, 200));
+
+        // Cross-fade: flash out → hold captured preview ~700ms while LV resumes under the hood.
+        await new Promise((r) => setTimeout(r, 150));
         setFlash(false);
+        setShotPreview(photoDataUrl);
+        setStatusText(slotIdx === 0 ? 'เก็บช็อตที่ 1 แล้ว ✓' : `เก็บช็อตที่ ${slotIdx + 1} แล้ว ✓`);
+        await new Promise((r) => setTimeout(r, 700));
+        setShotPreview(null);
 
         if (step < indicesToShoot.length - 1) {
           setStatusText('สวยมาก! เปลี่ยนท่าช็อตถัดไปเลย...');
-          await new Promise((r) => setTimeout(r, 1100));
+          await new Promise((r) => setTimeout(r, 400));
         }
       }
 
@@ -260,29 +316,56 @@ export function CaptureStudio({
       setError(err instanceof Error ? err.message : 'ถ่ายรูปไม่สำเร็จ กรุณาลองใหม่');
       runningRef.current = false;
       setCapturing(false);
+      setFlash(false);
+      setShotPreview(null);
     }
   }, [devices.length, grabSingleFrame, onComplete, retakeIndex, soundEnabled, studioConfig, totalShots]);
 
-  // Auto-start capture 1.2s after camera opens
+  // Auto-start capture shortly after mount; DSLR sequence itself waits for first frame.
   useEffect(() => {
     const timer = setTimeout(() => {
       runCaptureSequence();
-    }, 1200);
+    }, 400);
     return () => clearTimeout(timer);
   }, [runCaptureSequence]);
 
+  const handleFirstFrame = useCallback(() => {
+    dslrReadyRef.current = true;
+  }, []);
+
   const isLobfon = variant === 'lobfon';
   const shotLabel = `ช็อตที่ ${Math.min(currentShot + 1, totalShots)} / ${totalShots}`;
+
+  const liveViewNode = useDslrLiveView ? (
+    <DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount onFirstFrame={handleFirstFrame} />
+  ) : (
+    <video ref={videoRef} playsInline muted className="studio-video" />
+  );
+
+  const stageOverlays = (
+    <>
+      {countdown !== null && (
+        <div key={countdown} className={isLobfon ? 'lf-countdown-bubble' : 'countdown-ring'}>
+          {isLobfon ? countdown : <span className="countdown-num">{countdown}</span>}
+        </div>
+      )}
+      {shotPreview && (
+        <img
+          src={shotPreview}
+          alt=""
+          className="shot-freeze-preview"
+          style={{ transform: useDslrLiveView ? 'scaleX(-1)' : undefined }}
+        />
+      )}
+      {flash && <div className="flash-overlay" />}
+    </>
+  );
 
   if (isLobfon) {
     return (
       <div className="lf-capture-v2">
         <div className="lf-cam-stage">
-          {useDslrLiveView ? (
-            <DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount />
-          ) : (
-            <video ref={videoRef} playsInline muted className="studio-video" />
-          )}
+          {liveViewNode}
           <div className="lf-cam-meta left">
             <span className="lf-cam-dot" /> CAMERA / ภาพตัวอย่าง
           </div>
@@ -291,13 +374,8 @@ export function CaptureStudio({
           <div className="lf-vf vf-tr" />
           <div className="lf-vf vf-bl" />
           <div className="lf-vf vf-br" />
-          {countdown !== null && (
-            <div key={countdown} className="lf-countdown-bubble">
-              {countdown}
-            </div>
-          )}
+          {stageOverlays}
           <div className="lf-cam-hint">ยืนให้อยู่กลางภาพ แล้วโพสได้เลย</div>
-          {flash && <div className="flash-overlay" />}
         </div>
 
         <aside className="lf-capture-side">
@@ -372,23 +450,14 @@ export function CaptureStudio({
     <div className="capture-shell">
       <div className="studio-body">
         <div className="studio-stage">
-          {useDslrLiveView ? (
-            <DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount />
-          ) : (
-            <video ref={videoRef} playsInline muted className="studio-video" />
-          )}
+          {liveViewNode}
 
           <div className="vf-corner vf-tl" />
           <div className="vf-corner vf-tr" />
           <div className="vf-corner vf-bl" />
           <div className="vf-corner vf-br" />
 
-          {countdown !== null && (
-            <div key={countdown} className="countdown-ring">
-              <span className="countdown-num">{countdown}</span>
-            </div>
-          )}
-          {flash && <div className="flash-overlay" />}
+          {stageOverlays}
         </div>
 
         <div className="panel studio-sidebar">

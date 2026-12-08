@@ -551,10 +551,15 @@ test('all Windows PowerShell scripts include UTF-8 BOM, PS 5.1 irm|iex safety, a
     .map((f) => `scripts/${f}`);
   assert.ok(psFiles.length >= 3, 'expected at least 3 PowerShell scripts in scripts/');
 
+  const irmIexScripts = new Set([
+    'scripts/install-from-domain.ps1',
+    'scripts/update-from-domain.ps1',
+    'scripts/ssh-from-domain.ps1',
+  ]);
   for (const rel of psFiles) {
     const raw = fs.readFileSync(path.join(repoRoot, rel));
-    if (rel === 'scripts/install-from-domain.ps1') {
-      // install-from-domain.ps1 is piped via `irm https://.../install.ps1 | iex` in Windows PS 5.1,
+    if (irmIexScripts.has(rel)) {
+      // Domain one-liners are piped via `irm https://.../*.ps1 | iex` in Windows PS 5.1,
       // where a leading UTF-8 BOM (\uFEFF) or any non-ASCII byte causes Invoke-Expression to fail.
       assert.ok(
         !(raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf),
@@ -843,6 +848,88 @@ test('GET /install.ps1 serves pure ASCII without UTF-8 BOM for Windows PowerShel
   }
 });
 
+test('GET /update.ps1 and /ssh.ps1 are independent one-liners (pure ASCII, no provision, no cross-action)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-update-ssh-ps1-'));
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(tmpDir);
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://booth-test.example.com',
+      webhookSecret: 'whsec_test',
+      adminToken: 'update-ssh-ps1-admin-secret-token-32chars',
+      enableRateLimit: false,
+      secureCookie: false,
+    },
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+
+    for (const rel of ['scripts/update-from-domain.ps1', 'scripts/ssh-from-domain.ps1']) {
+      const raw = fs.readFileSync(path.join(process.cwd(), rel));
+      assert.ok(!(raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf), `${rel} must not have UTF-8 BOM`);
+      assert.equal(
+        raw.findIndex((b) => b >= 0x80),
+        -1,
+        `${rel} must be pure ASCII`,
+      );
+    }
+
+    const updateRes = await fetch(`http://127.0.0.1:${port}/update.ps1`);
+    assert.equal(updateRes.status, 200);
+    const updateBuf = Buffer.from(await updateRes.arrayBuffer());
+    assert.ok(!(updateBuf[0] === 0xef && updateBuf[1] === 0xbb && updateBuf[2] === 0xbf));
+    assert.equal(
+      updateBuf.findIndex((b) => b >= 0x80),
+      -1,
+    );
+    const updateText = updateBuf.toString('utf8');
+    assert.match(updateText, /https:\/\/booth-test\.example\.com/);
+    assert.ok(!updateText.includes('__PUBLIC_BASE_URL__'));
+    assert.match(updateText, /-Action Update/);
+    assert.ok(!updateText.includes('/api/public/booths/provision'), 'update.ps1 must not provision');
+    assert.ok(!/-Action InstallRemoteSsh/.test(updateText), 'update.ps1 must not install RemoteSSH');
+    assert.ok(!/-Action ProvisionAll/.test(updateText), 'update.ps1 must not ProvisionAll');
+
+    const sshRes = await fetch(`http://127.0.0.1:${port}/ssh.ps1`);
+    assert.equal(sshRes.status, 200);
+    const sshBuf = Buffer.from(await sshRes.arrayBuffer());
+    assert.ok(!(sshBuf[0] === 0xef && sshBuf[1] === 0xbb && sshBuf[2] === 0xbf));
+    assert.equal(
+      sshBuf.findIndex((b) => b >= 0x80),
+      -1,
+    );
+    const sshText = sshBuf.toString('utf8');
+    assert.match(sshText, /https:\/\/booth-test\.example\.com/);
+    assert.ok(!sshText.includes('__PUBLIC_BASE_URL__'));
+    assert.match(sshText, /-Action InstallRemoteSsh/);
+    assert.match(sshText, /-Action RepairSsh/);
+    assert.ok(!sshText.includes('/api/public/booths/provision'), 'ssh.ps1 must not provision');
+    assert.ok(!/-Action Update\b/.test(sshText), 'ssh.ps1 must not run OTA Update');
+    assert.ok(!/-Action ProvisionAll/.test(sshText), 'ssh.ps1 must not ProvisionAll');
+    assert.ok(!/-Action Start\b/.test(sshText), 'ssh.ps1 must not launch Kiosk');
+
+    const adminSrc = fs.readFileSync(
+      path.join(process.cwd(), 'web/admin/src/components/ReleasesTab.tsx'),
+      'utf8',
+    );
+    assert.match(adminSrc, /\/update\.ps1/);
+    assert.match(adminSrc, /\/ssh\.ps1/);
+    assert.match(adminSrc, /เครื่องมือซ่อมแยกชิ้น/);
+  } finally {
+    app.closeRateLimiters();
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('One-click install code generation & first-time booth auto-provisioning (name-only install, quota, expiry, owner isolation)', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-auto-provision-'));
   const adminToken = 'provision-test-admin-secret-token-32chars-xyz';
@@ -992,9 +1079,30 @@ test('One-click install code generation & first-time booth auto-provisioning (na
   }
 });
 
+test('waitForCameraReady resolves ready before max wait and times out otherwise', async () => {
+  async function waitForCameraReady(readyRef, maxWaitMs = 4000, pollMs = 50) {
+    const deadline = Date.now() + Math.max(0, maxWaitMs);
+    while (!readyRef.current && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+    return readyRef.current ? 'ready' : 'timeout';
+  }
+  const readyRef = { current: false };
+  setTimeout(() => {
+    readyRef.current = true;
+  }, 25);
+  assert.equal(await waitForCameraReady(readyRef, 500, 10), 'ready');
+  assert.equal(await waitForCameraReady({ current: false }, 40, 10), 'timeout');
+});
+
 test('CaptureStudio hybrid mode auto-falls back to real-time DSLR Live View without critical camera_lost', () => {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
   const src = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/components/CaptureStudio.tsx'), 'utf8');
+  const canvasSrc = fs.readFileSync(
+    path.join(repoRoot, 'web/kiosk/src/components/DslrLiveViewCanvas.tsx'),
+    'utf8',
+  );
+  const cssSrc = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/styles.css'), 'utf8');
 
   // Must expose hybrid fallback decision helper & state
   assert.match(src, /export function shouldUseDslrLiveView/);
@@ -1002,11 +1110,20 @@ test('CaptureStudio hybrid mode auto-falls back to real-time DSLR Live View with
     src,
     /const \[useDslrLiveView, setUseDslrLiveView\] = useState\(studioConfig\.cameraMode === 'dslr'\)/,
   );
-  // Must render DslrLiveViewCanvas with stopOnUnmount when useDslrLiveView is active
+  // Must render DslrLiveViewCanvas with stopOnUnmount + onFirstFrame gate when useDslrLiveView is active
   assert.match(
     src,
-    /useDslrLiveView \?[\s\S]*?<DslrLiveViewCanvas className="studio-video" mirror stopOnUnmount \/>/,
+    /useDslrLiveView \?[\s\S]*?<DslrLiveViewCanvas[\s\S]*?stopOnUnmount[\s\S]*?onFirstFrame=\{handleFirstFrame\}/,
   );
+  assert.match(src, /export async function waitForCameraReady/);
+  assert.match(src, /DSLR_FIRST_FRAME_MAX_WAIT_MS\s*=\s*4000/);
+  assert.match(src, /waitForCameraReady\(dslrReadyRef,\s*DSLR_FIRST_FRAME_MAX_WAIT_MS\)/);
+  assert.match(src, /shot-freeze-preview/);
+  assert.match(canvasSrc, /onFirstFrame/);
+  assert.match(canvasSrc, /paintCover/);
+  assert.match(cssSrc, /\.lf-cam-stage\s*\{[\s\S]*?background:\s*#0b0d12/);
+  assert.match(cssSrc, /\.dslr-lv-wrap\s*\{[\s\S]*?position:\s*absolute/);
+  assert.match(cssSrc, /\.dslr-lv-loading\.is-ready\s*\{[\s\S]*?opacity:\s*0/);
   // Must auto-fallback on 0 webcams in enumerateDevices AND on getUserMedia failure in hybrid mode
   assert.match(src, /cameraMode:\s*studioConfig\.cameraMode,[\s\S]*?webcamCount:\s*cams\.length/);
   assert.match(src, /code:\s*'hybrid_fallback_dslr_liveview'/);
@@ -1485,13 +1602,18 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   assert.match(installSrc, /Get-Service -Name "sshd"/);
   assert.match(installSrc, /remote-ssh-state\.json/);
 
-  //    - All scripts/*.ps1 EXCEPT install-from-domain.ps1 MUST keep UTF-8 BOM (0xEF 0xBB 0xBF)
+  //    - All scripts/*.ps1 EXCEPT domain irm|iex one-liners MUST keep UTF-8 BOM (0xEF 0xBB 0xBF)
   const scriptsDir = path.join(process.cwd(), 'scripts');
+  const noBomIrmScripts = new Set([
+    'install-from-domain.ps1',
+    'update-from-domain.ps1',
+    'ssh-from-domain.ps1',
+  ]);
   for (const file of fs.readdirSync(scriptsDir).filter((f) => f.endsWith('.ps1'))) {
     const raw = fs.readFileSync(path.join(scriptsDir, file));
     const hasBom = raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
-    if (file === 'install-from-domain.ps1') {
-      assert.equal(hasBom, false, `${file} MUST NOT have UTF-8 BOM`);
+    if (noBomIrmScripts.has(file)) {
+      assert.equal(hasBom, false, `${file} MUST NOT have UTF-8 BOM (irm | iex)`);
     } else {
       assert.equal(hasBom, true, `${file} MUST keep UTF-8 BOM (0xEF 0xBB 0xBF) for Windows PS 5.1`);
     }

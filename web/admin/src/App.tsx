@@ -101,6 +101,8 @@ export default function App() {
   // One-time welcome token modal right after self-registration
   const [welcomeBooth, setWelcomeBooth] = useState<RegistrationResult['booth'] | null>(null);
   const [copiedOneLine, setCopiedOneLine] = useState(false);
+  const [copiedUpdateOneLine, setCopiedUpdateOneLine] = useState(false);
+  const [copiedSshOneLine, setCopiedSshOneLine] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
 
   useEffect(() => {
@@ -728,6 +730,32 @@ export default function App() {
               >
                 {`$env:PB_BOOTH_ID='${welcomeBooth.id}'; $env:PB_BOOTH_TOKEN='${welcomeBooth.deviceToken}'; irm ${window.location.origin}/install.ps1 | iex`}
               </code>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>อัปเดตอย่างเดียว (ตู้มีอยู่แล้ว):</label>
+              <code
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  background: '#0f172a',
+                  color: '#fde68a',
+                  wordBreak: 'break-all',
+                  fontSize: 12,
+                }}
+              >
+                {`irm ${window.location.origin}/update.ps1 | iex`}
+              </code>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>ซ่อม Remote SSH อย่างเดียว:</label>
+              <code
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  background: '#0f172a',
+                  color: '#93c5fd',
+                  wordBreak: 'break-all',
+                  fontSize: 12,
+                }}
+              >
+                {`irm ${window.location.origin}/ssh.ps1 | iex`}
+              </code>
             </div>
             <div className="row" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
               <button
@@ -750,6 +778,26 @@ export default function App() {
                 }}
               >
                 <Copy size={14} /> {copiedOneLine ? 'คัดลอกคำสั่งแล้ว' : 'คัดลอกคำสั่งติดตั้ง Windows'}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  navigator.clipboard.writeText(`irm ${window.location.origin}/update.ps1 | iex`);
+                  setCopiedUpdateOneLine(true);
+                }}
+              >
+                <Copy size={14} /> {copiedUpdateOneLine ? 'คัดลอก Update แล้ว' : 'คัดลอก Update'}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  navigator.clipboard.writeText(`irm ${window.location.origin}/ssh.ps1 | iex`);
+                  setCopiedSshOneLine(true);
+                }}
+              >
+                <Copy size={14} /> {copiedSshOneLine ? 'คัดลอก SSH แล้ว' : 'คัดลอก SSH'}
               </button>
               <button type="button" onClick={() => setWelcomeBooth(null)}>
                 บันทึกแล้ว เข้าใช้งาน Dashboard

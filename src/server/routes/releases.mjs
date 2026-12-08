@@ -100,19 +100,21 @@ export function mountReleaseRoutes(
   fs.mkdirSync(resolvedDir, { recursive: true });
   const rateLimitProvision = loginLimiter || ((_req, _res, next) => next());
 
-  // --- 1. Public One-Line Windows Bootstrap Script (zero secrets inside) ---
-  app.get('/install.ps1', (req, res) => {
-    const scriptPath = path.join(repoRoot, 'scripts/install-from-domain.ps1');
+  // --- 1. Public One-Line Windows scripts (zero secrets inside; pure ASCII, no BOM) ---
+  function serveDomainPs1(res, relativeScriptPath, { installCode = '' } = {}) {
+    const scriptPath = path.join(repoRoot, relativeScriptPath);
     if (!fs.existsSync(scriptPath)) {
-      return res.status(404).type('text/plain').send('# install-from-domain.ps1 not found on server\n');
+      return res
+        .status(404)
+        .type('text/plain')
+        .send(`# ${path.basename(relativeScriptPath)} not found on server\n`);
     }
     const raw = fs.readFileSync(scriptPath, 'utf8').replace(/^\uFEFF/, '');
     const safeOrigin = String(publicBaseUrl || 'https://photobooth.betweensunandmoon.coffee').replace(
       /\/+$/,
       '',
     );
-    const rawCode = typeof req.query?.code === 'string' ? req.query.code.trim().toUpperCase() : '';
-    const safeCode = INSTALL_CODE_RE.test(rawCode) ? rawCode : '';
+    const safeCode = INSTALL_CODE_RE.test(installCode) ? installCode : '';
     const rendered = raw
       .replaceAll('__PUBLIC_BASE_URL__', safeOrigin)
       .replaceAll('__INSTALL_CODE__', safeCode);
@@ -123,7 +125,18 @@ export function mountReleaseRoutes(
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     return res.send(payload);
+  }
+
+  app.get('/install.ps1', (req, res) => {
+    const rawCode = typeof req.query?.code === 'string' ? req.query.code.trim().toUpperCase() : '';
+    return serveDomainPs1(res, 'scripts/install-from-domain.ps1', { installCode: rawCode });
   });
+
+  // Update-only (existing booth): irm https://.../update.ps1 | iex
+  app.get('/update.ps1', (_req, res) => serveDomainPs1(res, 'scripts/update-from-domain.ps1'));
+
+  // SSH-only install/repair (existing booth): irm https://.../ssh.ps1 | iex
+  app.get('/ssh.ps1', (_req, res) => serveDomainPs1(res, 'scripts/ssh-from-domain.ps1'));
 
   // --- 1b. First-Time Booth Auto-Provisioning (Install Code + Booth Name -> BOOTH_ID + BOOTH_TOKEN) ---
   app.post('/api/public/booths/provision', rateLimitProvision, (req, res) => {

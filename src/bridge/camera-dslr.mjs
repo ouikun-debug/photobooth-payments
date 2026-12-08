@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { exec, execFile } from 'node:child_process';
+import { exec, execFile, spawn as nodeSpawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execAsync = promisify(exec);
@@ -11,8 +11,9 @@ const execFileAsync = promisify(execFile);
 
 /**
  * digiCamControl `LiveViewWnd_Show` opens a native "Live view - …" Win32 window on top of
- * Chromium kiosk. We must NOT call LiveViewWnd_Hide (that stops /liveview.jpg). Instead hide
- * only the OS window belonging to CameraControl.exe so the HTTP live stream keeps running.
+ * Chromium kiosk. We must NOT call LiveViewWnd_Hide (that stops /liveview.jpg). Instead cloak
+ * only the OS window belonging to CameraControl.exe (hide + off-screen + TOOLWINDOW) so the
+ * HTTP live stream keeps running and Chrome kiosk never loses the topmost view.
  */
 export const DIGICAM_LIVEVIEW_WINDOW_PS = `
 $ErrorActionPreference = 'SilentlyContinue'
@@ -30,34 +31,69 @@ public static class PbLvHide {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
   const uint SWP_NOSIZE = 0x0001;
-  const uint SWP_NOMOVE = 0x0002;
   const uint SWP_NOACTIVATE = 0x0010;
+  const int GWL_EXSTYLE = -20;
+  const int WS_EX_TOOLWINDOW = 0x00000080;
+  const int WS_EX_NOACTIVATE = 0x08000000;
   public static int Hide() {
-    var pids = new HashSet<uint>();
-    foreach (var p in System.Diagnostics.Process.GetProcessesByName("CameraControl")) pids.Add((uint)p.Id);
-    if (pids.Count == 0) return 0;
+    var camPids = new HashSet<uint>();
+    foreach (var p in System.Diagnostics.Process.GetProcessesByName("CameraControl")) camPids.Add((uint)p.Id);
+    if (camPids.Count == 0) return 0;
     int n = 0;
+    IntPtr fg = GetForegroundWindow();
+    uint fgPid = 0;
+    if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fgPid);
     EnumWindows((h, l) => {
       uint pid; GetWindowThreadProcessId(h, out pid);
-      if (!pids.Contains(pid) || !IsWindowVisible(h)) return true;
+      if (!camPids.Contains(pid)) return true;
       var sb = new StringBuilder(256);
       GetWindowText(h, sb, 256);
       var t = sb.ToString();
       if (t.IndexOf("Live view", StringComparison.OrdinalIgnoreCase) < 0) return true;
-      // SW_HIDE keeps digiCamControl LV session alive for /liveview.jpg; HWND_BOTTOM as belt-and-suspenders
+      // Keep digiCamControl LV session alive for /liveview.jpg — only cloak the OS chrome.
       ShowWindow(h, 0);
-      SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      SetWindowPos(h, HWND_BOTTOM, -32000, -32000, 320, 240, SWP_NOACTIVATE);
+      int ex = GetWindowLong(h, GWL_EXSTYLE);
+      SetWindowLong(h, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
       n++;
       return true;
     }, IntPtr.Zero);
+    // If CameraControl stole focus, try to restore Chromium kiosk.
+    if (n > 0 && camPids.Contains(fgPid)) {
+      foreach (var name in new string[] { "chrome", "msedge", "brave" }) {
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName(name)) {
+          try {
+            if (p.MainWindowHandle != IntPtr.Zero) {
+              SetForegroundWindow(p.MainWindowHandle);
+              break;
+            }
+          } catch {}
+        }
+      }
+    }
     return n;
   }
 }
 "@
 [PbLvHide]::Hide()
 `.trim();
+
+/** Burst cloak loop (~3.2s @ 40ms) to catch the Live view window as soon as digiCamControl creates it. */
+export const DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS = `${DIGICAM_LIVEVIEW_WINDOW_PS.replace(
+  /\[PbLvHide\]::Hide\(\)\s*$/,
+  `$max = 80
+for ($i = 0; $i -lt $max; $i++) {
+  [void][PbLvHide]::Hide()
+  Start-Sleep -Milliseconds 40
+}
+`,
+)}`.trim();
 
 export async function hideDigiCamLiveViewOsWindows({
   platform = process.platform,
@@ -76,6 +112,50 @@ export async function hideDigiCamLiveViewOsWindows({
     return { ok: true, skipped: false, hidden: Number.isFinite(hidden) ? hidden : 0 };
   } catch (err) {
     return { ok: false, skipped: false, hidden: 0, error: String(err?.message || err) };
+  }
+}
+
+export function startDigiCamLiveViewCloakWatcher({
+  platform = process.platform,
+  spawnImpl = null,
+  execFileImpl = execFileAsync,
+} = {}) {
+  if (platform !== 'win32') {
+    return { ok: true, skipped: true, started: false };
+  }
+  try {
+    if (typeof spawnImpl === 'function') {
+      const child = spawnImpl(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS,
+        ],
+        { windowsHide: true, stdio: 'ignore', detached: true },
+      );
+      child.unref?.();
+      return { ok: true, skipped: false, started: true };
+    }
+    // Fallback: fire-and-forget via execFile (awaited by caller only if needed)
+    void execFileImpl(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        DIGICAM_LIVEVIEW_CLOAK_WATCHER_PS,
+      ],
+      { windowsHide: true, timeout: 8000, maxBuffer: 64 * 1024 },
+    ).catch(() => {});
+    return { ok: true, skipped: false, started: true };
+  } catch (err) {
+    return { ok: false, skipped: false, started: false, error: String(err?.message || err) };
   }
 }
 
@@ -242,8 +322,12 @@ export function createDslrAdapter({
   idleHideMs = 10_000,
   platform = process.platform,
   hideLiveViewWindow = hideDigiCamLiveViewOsWindows,
-  liveViewWindowHideDelayMs = 180,
-  liveViewWindowRehideMs = 2500,
+  startLiveViewCloakWatcher = startDigiCamLiveViewCloakWatcher,
+  spawnImpl = nodeSpawn,
+  // Hide ASAP; digiCamControl can create the Live view window a few hundred ms after Show.
+  liveViewWindowHideDelayMs = 0,
+  // Re-cloak periodically while LV pump is active (catches post-shutter LiveViewWnd_Show).
+  liveViewWindowRehideMs = 400,
 } = {}) {
   const safeApiUrl = dslrApiUrl ? assertLoopbackUrl(dslrApiUrl) : null;
   const parsedBase = safeApiUrl ? new URL(safeApiUrl) : null;
@@ -585,7 +669,8 @@ export function createDslrAdapter({
   function scheduleOsLiveViewWindowHide({ force = false } = {}) {
     if (platform !== 'win32' || typeof hideLiveViewWindow !== 'function') return;
     const now = Date.now();
-    if (!force && now - lastOsWindowHideAt < 700) return;
+    // Keep throttle under liveViewWindowRehideMs so periodic re-cloak actually runs.
+    if (!force && now - lastOsWindowHideAt < 150) return;
     if (osWindowHideTimer) {
       clearTimeout(osWindowHideTimer);
       osWindowHideTimer = null;
@@ -658,11 +743,27 @@ export function createDslrAdapter({
       idleHideTimer = null;
     }
     try {
+      // Pre-cloak + burst watcher BEFORE Show so the WPF window is hidden as soon as it appears.
+      scheduleOsLiveViewWindowHide({ force: true });
+      if (typeof startLiveViewCloakWatcher === 'function') {
+        try {
+          startLiveViewCloakWatcher({ platform, spawnImpl });
+        } catch {
+          // never block Live View start on cloak watcher failures
+        }
+      }
       const res = await requestLocalHttp('/?CMD=LiveViewWnd_Show', { timeoutMs: 3000 });
       if (res.ok) {
         liveViewOpened = true;
         // LiveViewWnd_Show pops a native digiCamControl window over kiosk — hide OS chrome only.
         scheduleOsLiveViewWindowHide({ force: true });
+        if (typeof startLiveViewCloakWatcher === 'function') {
+          try {
+            startLiveViewCloakWatcher({ platform, spawnImpl });
+          } catch {
+            // ignore
+          }
+        }
         return true;
       }
       return false;

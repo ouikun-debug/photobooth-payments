@@ -943,19 +943,22 @@ input {
 .lf-cam-stage {
   position: relative;
   border-radius: 20px;
-  background: var(--lf-primary);
+  /* Dark neutral — never brand blue under the viewfinder (avoids half-blue bleed). */
+  background: #0b0d12;
   overflow: hidden;
   min-height: 0;
   display: grid;
   place-items: center;
   color: #fff;
 }
-.lf-cam-stage .studio-video {
+.lf-cam-stage .studio-video,
+.lf-cam-stage .dslr-lv-wrap {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
+  display: block;
 }
 .lf-cam-label,
 .lf-cam-meta {
@@ -1030,10 +1033,13 @@ input {
 }
 .lf-big-count,
 .lf-countdown-bubble {
-  position: relative;
+  position: absolute;
   z-index: 3;
+  top: 50%;
+  left: 50%;
   width: 120px;
   height: 120px;
+  margin: 0;
   border-radius: 50%;
   background: var(--lf-yellow);
   color: var(--lf-primary);
@@ -1043,6 +1049,24 @@ input {
   font-size: 64px;
   font-weight: 800;
   box-shadow: 0 0 0 6px rgba(255, 213, 0, 0.25);
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  animation: lfCountPulse 0.95s ease-out;
+  will-change: transform, opacity;
+}
+@keyframes lfCountPulse {
+  0% {
+    transform: translate(-50%, -50%) scale(1.28);
+    opacity: 0.25;
+  }
+  25% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(0.96);
+    opacity: 0.95;
+  }
 }
 .lf-cam-hint-bot,
 .lf-cam-hint {
@@ -2061,18 +2085,102 @@ input {
 .studio-stage {
   position: relative;
   min-height: 0;
-  background: #09090b;
+  background: #0b0d12;
   border-radius: 26px;
   overflow: hidden;
   display: grid;
   place-items: center;
   box-shadow: 0 24px 56px rgba(0, 0, 0, 0.24);
 }
+.studio-stage .studio-video,
+.studio-stage .dslr-lv-wrap {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
 .studio-video {
   width: 100%;
   height: 100%;
   object-fit: cover;
   transform: scaleX(-1);
+}
+/* Canvas paints mirrored pixels itself — avoid CSS double-flip. */
+.dslr-lv-wrap .studio-video,
+.dslr-lv-canvas {
+  transform: none !important;
+}
+.dslr-lv-wrap {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #0b0d12;
+  overflow: hidden;
+}
+.dslr-lv-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.92);
+  background: #0b0d12;
+  opacity: 1;
+  transition: opacity 150ms ease-out;
+  pointer-events: none;
+  will-change: opacity;
+}
+.dslr-lv-loading.is-ready {
+  opacity: 0;
+}
+.dslr-lv-loading h2 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 800;
+}
+.dslr-lv-loading p {
+  margin: 0;
+  font-size: 14px;
+  opacity: 0.8;
+}
+.dslr-lv-metrics {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 2;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+.shot-freeze-preview {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  animation: shotPreviewIn 160ms ease-out;
+  will-change: opacity;
+}
+@keyframes shotPreviewIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 .vf-corner {
   position: absolute;
@@ -2145,8 +2253,19 @@ input {
 .flash-overlay {
   position: absolute;
   inset: 0;
-  background: #fffbeb;
+  z-index: 5;
+  background: #ffffff;
   pointer-events: none;
+  animation: shutterFlash 160ms ease-out;
+  will-change: opacity;
+}
+@keyframes shutterFlash {
+  0% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+  }
 }
 
 .shot-rail {

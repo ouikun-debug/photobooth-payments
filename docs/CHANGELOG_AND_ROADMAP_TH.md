@@ -16,17 +16,35 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.35` Live (`0efbc35`)** | OTA unstick at 78% + always-on PhotoBooth-RemoteSSH during updates |
-| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.35` |
-| **Automated Test Suite** | 🟢 **ผ่าน** | รวม OTA TEMP spawn / ota-lock / RemoteSSH survival tests |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.35` Live (`0efbc35`)** | Production ยัง `v1.2.35` — local พร้อม `v1.2.37` (DSLR Live View UX + Dashboard Update/SSH) รอยืนยัน deploy/OTA |
+| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.37` |
+| **Automated Test Suite** | 🟡 **Local `v1.2.37`** | รวม cloak watcher / onFirstFrame gate / full-bleed canvas + `/update.ps1` + `/ssh.ps1` |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.35` Published (`cb942506-…`)** | sha256 `c9c678e8…`; ตู้ออนไลน์รับ OTA อัตโนมัติ — ตู้ Bridge-down / ค้าง 78% ต้อง power-cycle/`Update-PhotoBooth.bat` |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.35` Published (`cb942506-…`)** | sha256 `c9c678e8…` — `v1.2.37` local pending OTA (DSLR Live View cloak + full-bleed + countdown gate; รวม Update/SSH one-liners) |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` Live** | Chrome/stepper + `.lf-*-v2` screens 01–10 ตาม Figma |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.37` DSLR Live View UX (LobFon field bugs) (local, pending deploy/OTA)
+**หัวข้อ:** แก้ 3 บั๊ก Live View บนตู้ LobFon (Nikon D5000 + digiCamControl 2.1.6.0) — หน้าต่าง digiCam โผล่ทับ Kiosk, พื้นน้ำเงินครึ่งล่าง viewfinder, นับถอยหลังก่อนมีเฟรม + หน้าจอขาวหลังชัตเตอร์
+- **Bridge:** `startDigiCamLiveViewCloakWatcher` (~40ms×80) + hide/off-screen/`WS_EX_TOOLWINDOW` + restore Chrome focus; ซ่อนก่อน/หลัง `LiveViewWnd_Show`; rehide ~400ms ขณะ pump; ไม่เรียก `LiveViewWnd_Hide` ขณะมีผู้ชม
+- **Kiosk:** `.lf-cam-stage` / `.studio-stage` พื้น `#0b0d12`; `.dslr-lv-wrap` absolute full-bleed; canvas cover paint; loading overlay fade 150ms เมื่อ `hasFrame`
+- **Flow:** `onFirstFrame` / `waitForCameraReady` (max 4s) ก่อน countdown; freeze + flash 150ms + shot preview ~700ms ระหว่างช็อต
+- **Tests:** `tests/dslr-liveview.test.mjs`, `tests/pricing-and-bridge.test.mjs`
+- **Docs:** ไฟล์นี้; `docs/kiosk-and-hardware.md`
+- **Database Migration:** ไม่มี
+- **หมายเหตุ:** รวมงาน local `v1.2.36` (Dashboard Update/SSH one-liners) ในเวอร์ชันนี้
+
+### 2026-12-08 — `v1.2.36` Dashboard separate Update + SSH one-liners (local, pending deploy)
+**หัวข้อ:** เพิ่มลิงก์ `irm … | iex` แยกบน Admin สำหรับอัปเดตตู้ และซ่อม Remote SSH โดยไม่พ่วง ProvisionAll
+- **Endpoints:** `GET /update.ps1` → [`scripts/update-from-domain.ps1`](../scripts/update-from-domain.ps1) (`-Action Update` อย่างเดียว); `GET /ssh.ps1` → [`scripts/ssh-from-domain.ps1`](../scripts/ssh-from-domain.ps1) (`InstallRemoteSsh` + `RepairSsh` + UAC)
+- **Admin:** ReleasesTab การ์ด “เครื่องมือซ่อมแยกชิ้น”; token modal + welcome booth คัดลอก Update/SSH ได้
+- **Tests:** `tests/pricing-and-bridge.test.mjs` — pure ASCII / no provision / no cross-action
+- **Docs:** ไฟล์นี้; `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`
+- **Database Migration:** ไม่มี
 
 ### 2026-12-08 — `v1.2.35` Live on production + OTA published (`0efbc35` / `cb942506-…`)
 **หัวข้อ:** Deploy Central `v1.2.35` และเผยแพร่ Windows Booth OTA stable — OTA unstick + always-on SSH
@@ -571,8 +589,10 @@
 - [x] **Lobfon Figma-parity Kiosk journey (`02 — Customer Kiosk`)**: shell + 01–10 screens เมื่อ `themePreset: lobfon`
 - [x] **Lobfon Figma layout rebuild (pixel-closer)**: chrome stepper + `.lf-*-v2` screens ตาม mock 01–10 (`v1.2.34`)
 - [x] **Hide digiCamControl Live View Win32 window during capture**: OS hide after `LiveViewWnd_Show` without stopping `/liveview.jpg` (`v1.2.34`)
+- [x] **LobFon DSLR Live View UX field bugs**: burst cloak watcher + off-screen/TOOLWINDOW, full-bleed dark stage canvas, gate countdown on first frame + freeze/flash/preview (`v1.2.37`)
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ
 - [x] **OTA Unstick + Always-On SSH (`v1.2.35`)**: TEMP updater, ota-lock, no mid-OTA RemoteSSH restart, 30s command poll, 10m stale lock recovery — live + OTA published
+- [x] **Dashboard separate Update + SSH one-liners (`v1.2.36` local)**: `/update.ps1` + `/ssh.ps1` + Admin copy boxes
 - [ ] **Optional: deeper Admin layout parity with Figma `03 — Admin & Prototype`** (เกิน skin 1a)
 
 ### ระยะกลาง (P2 — 1–2 เดือน)

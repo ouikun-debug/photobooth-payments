@@ -212,6 +212,8 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedUpdateCmd, setCopiedUpdateCmd] = useState(false);
+  const [copiedSshCmd, setCopiedSshCmd] = useState(false);
   const [installQuota, setInstallQuota] = useState(1);
   const [generatedInstall, setGeneratedInstall] = useState<{
     code: string;
@@ -529,6 +531,8 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
     generatedInstall?.installCommand ||
     data?.installCommand ||
     `irm ${window.location.origin}/install.ps1 | iex`;
+  const updateCmd = `irm ${window.location.origin}/update.ps1 | iex`;
+  const sshCmd = `irm ${window.location.origin}/ssh.ps1 | iex`;
   const releasesById = new Map((data?.releases || []).map((r) => [r.id, r]));
 
   return (
@@ -788,6 +792,52 @@ export function ReleasesTab({ role }: { role: AuthRole }) {
             + เปิด Kiosk ให้ครบอัตโนมัติ (ไม่ต้องตั้งค่าทีละช่อง)
           </div>
         )}
+      </div>
+
+      <div className="card stack">
+        <div>
+          <h2 style={{ margin: 0 }}>เครื่องมือซ่อมแยกชิ้น (ตู้ที่ติดตั้งแล้ว)</h2>
+          <p className="muted" style={{ margin: '4px 0 0' }}>
+            รันคนละคำสั่ง — อัปเดตไม่แตะ SSH, ซ่อม SSH ไม่แตะเวอร์ชันซอฟต์แวร์/Kiosk (ต้องมีโฟลเดอร์ตู้ +{' '}
+            <code>.env.agent</code> อยู่แล้ว)
+          </p>
+        </div>
+
+        <div className="field" style={{ margin: 0 }}>
+          <label>อัปเดตเวอร์ชันอย่างเดียว (Domain OTA / เทียบเท่า Update-PhotoBooth.bat)</label>
+          <div className="row">
+            <input readOnly value={updateCmd} style={{ flex: 1, fontFamily: 'monospace' }} />
+            <button
+              type="button"
+              className="secondary"
+              onClick={async () => {
+                await navigator.clipboard.writeText(updateCmd).catch(() => {});
+                setCopiedUpdateCmd(true);
+                setTimeout(() => setCopiedUpdateCmd(false), 2500);
+              }}
+            >
+              <Copy size={14} /> {copiedUpdateCmd ? 'คัดลอกแล้ว' : 'คัดลอก Update'}
+            </button>
+          </div>
+        </div>
+
+        <div className="field" style={{ margin: 0 }}>
+          <label>เปิด/ซ่อม Remote SSH 24/7 อย่างเดียว (OpenSSH + PhotoBooth-RemoteSSH)</label>
+          <div className="row">
+            <input readOnly value={sshCmd} style={{ flex: 1, fontFamily: 'monospace' }} />
+            <button
+              type="button"
+              className="secondary"
+              onClick={async () => {
+                await navigator.clipboard.writeText(sshCmd).catch(() => {});
+                setCopiedSshCmd(true);
+                setTimeout(() => setCopiedSshCmd(false), 2500);
+              }}
+            >
+              <Copy size={14} /> {copiedSshCmd ? 'คัดลอกแล้ว' : 'คัดลอก SSH'}
+            </button>
+          </div>
+        </div>
       </div>
 
       <div className={isSuperAdmin ? 'grid-split' : 'stack'}>

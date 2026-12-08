@@ -178,7 +178,17 @@ Until off-site sync is automated, treat VPS disk failure as data-loss risk for g
 irm "https://photobooth.betweensunandmoon.coffee/install.ps1?code=PB-XXXX-XXXX" | iex
 ```
 
-สคริปต์จะทำงานให้อัตโนมัติครบทุกขั้นตอนแบบ **One-Click ProvisionAll (Idempotent — รันซ้ำได้ตลอด)** โดยไม่ต้องตั้งค่าเอง:
+**คำสั่งซ่อมแยกชิ้น (ตู้ที่ติดตั้งแล้ว — คัดลอกได้จาก Admin → อัปเดต & เวอร์ชันตู้):**
+
+```powershell
+# อัปเดตเวอร์ชันอย่างเดียว (เทียบเท่า Update-PhotoBooth.bat — ไม่แตะ SSH)
+irm "https://photobooth.betweensunandmoon.coffee/update.ps1" | iex
+
+# เปิด/ซ่อม Remote SSH 24/7 อย่างเดียว (ต้อง Accept UAC — ไม่แตะเวอร์ชัน/Kiosk)
+irm "https://photobooth.betweensunandmoon.coffee/ssh.ps1" | iex
+```
+
+สคริปต์ Install จะทำงานให้อัตโนมัติครบทุกขั้นตอนแบบ **One-Click ProvisionAll (Idempotent — รันซ้ำได้ตลอด)** โดยไม่ต้องตั้งค่าเอง:
 1. ถามแค่ **ชื่อตู้ (Booth Name)** ช่องเดียว (หรือใช้ `.env.agent` เดิมอัตโนมัติหากเป็นการติดตั้งทับเครื่องเดิม) แล้วเรียก `POST /api/public/booths/provision` สร้าง `BOOTH_ID` + `BOOTH_TOKEN` (สิทธิ์เฉพาะเครื่องเดียว ไม่มีคีย์เซิร์ฟเวอร์)
 2. ดาวน์โหลดชุดติดตั้งล่าสุดจาก `https://photobooth.betweensunandmoon.coffee/api/booths/<id>/releases/...` พร้อมตรวจ **SHA-256 Checksum**, แตกไฟล์ลง `C:\photobooth-payments`, เรียก `Unblock-File`, และเขียน `.env.agent` แบบ UTF-8 without BOM
 3. **ขอสิทธิ์ UAC (Administrator) อัตโนมัติครั้งเดียว** (ส่งผ่าน `PB_BOOTH_ID`/`PB_BOOTH_TOKEN`/`PB_INSTALL_DIR`/`PB_CENTRAL_URL` ผ่าน temporary `-HandoffFile` ที่ลบทิ้งทันทีหลังอ่าน) แล้วรัน `-Action ProvisionAll -AutoInstall` ครบ 6 ขั้นตอน:

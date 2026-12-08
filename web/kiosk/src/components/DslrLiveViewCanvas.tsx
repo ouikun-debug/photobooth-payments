@@ -14,13 +14,38 @@ interface DslrLiveViewCanvasProps {
   stopOnUnmount?: boolean;
   showMetricsOverlay?: boolean;
   onMetrics?: (metrics: LiveViewMetrics) => void;
+  /** Fires once when the first decoded Live View frame is painted. */
+  onFirstFrame?: () => void;
+}
+
+function paintCover(
+  ctx: CanvasRenderingContext2D,
+  bmp: ImageBitmap,
+  canvasW: number,
+  canvasH: number,
+  mirror: boolean,
+) {
+  const scale = Math.max(canvasW / bmp.width, canvasH / bmp.height);
+  const drawW = bmp.width * scale;
+  const drawH = bmp.height * scale;
+  const dx = (canvasW - drawW) / 2;
+  const dy = (canvasH - drawH) / 2;
+  ctx.save();
+  if (mirror) {
+    ctx.setTransform(-1, 0, 0, 1, canvasW, 0);
+    ctx.drawImage(bmp, canvasW - dx - drawW, dy, drawW, drawH);
+  } else {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(bmp, dx, dy, drawW, drawH);
+  }
+  ctx.restore();
 }
 
 /**
  * Real-time DSLR Live View renderer.
  * - Primary transport: Loopback Binary WebSocket (`/ws/camera/liveview`)
  *   with 1-slot drop-oldest decoding via off-main-thread `createImageBitmap`
- *   and VSync-locked `requestAnimationFrame` Canvas painting.
+ *   and VSync-locked `requestAnimationFrame` Canvas painting (cover/full-bleed).
  * - Holds the last clean frame during shutter clicks (zero black flicker).
  * - Automatic fallback to `/api/camera/liveview.mjpg` if WebSocket cannot connect.
  */
@@ -30,8 +55,10 @@ export function DslrLiveViewCanvas({
   stopOnUnmount = true,
   showMetricsOverlay = false,
   onMetrics,
+  onFirstFrame,
 }: DslrLiveViewCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const [fallbackMjpeg, setFallbackMjpeg] = useState(false);
   const [mjpegSeed] = useState(() => Date.now());
   const [hasFrame, setHasFrame] = useState(false);
@@ -44,6 +71,9 @@ export function DslrLiveViewCanvas({
 
   const onMetricsRef = useRef(onMetrics);
   onMetricsRef.current = onMetrics;
+  const onFirstFrameRef = useRef(onFirstFrame);
+  onFirstFrameRef.current = onFirstFrame;
+  const firstFrameNotifiedRef = useRef(false);
 
   useEffect(() => {
     if (fallbackMjpeg) return;
@@ -57,6 +87,7 @@ export function DslrLiveViewCanvas({
     let latestRaw: ArrayBuffer | null = null;
     let decoding = false;
     let pendingBitmap: ImageBitmap | null = null;
+    let lastBitmap: ImageBitmap | null = null;
     let receivedAnyFrame = false;
     let wsFailures = 0;
 
@@ -120,35 +151,52 @@ export function DslrLiveViewCanvas({
       }
     }
 
+    function syncCanvasBackingStore(canvas: HTMLCanvasElement) {
+      const wrap = wrapRef.current;
+      const cssW = Math.max(2, Math.round(wrap?.clientWidth || canvas.clientWidth || 640));
+      const cssH = Math.max(2, Math.round(wrap?.clientHeight || canvas.clientHeight || 480));
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const nextW = Math.round(cssW * dpr);
+      const nextH = Math.round(cssH * dpr);
+      if (canvas.width !== nextW || canvas.height !== nextH) {
+        canvas.width = nextW;
+        canvas.height = nextH;
+        return true;
+      }
+      return false;
+    }
+
     function paintLoop() {
       if (cancelled) return;
-      if (pendingBitmap && canvasRef.current) {
-        const bmp = pendingBitmap;
-        pendingBitmap = null;
-        const canvas = canvasRef.current;
-        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-          canvas.width = bmp.width;
-          canvas.height = bmp.height;
-        }
-        const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-        if (ctx) {
-          ctx.save();
-          if (mirror) {
-            ctx.setTransform(-1, 0, 0, 1, canvas.width, 0);
-          } else {
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const resized = syncCanvasBackingStore(canvas);
+        if (pendingBitmap) {
+          if (lastBitmap) lastBitmap.close();
+          lastBitmap = pendingBitmap;
+          pendingBitmap = null;
+          frameTimes.push(performance.now());
+          if (!receivedAnyFrame) {
+            receivedAnyFrame = true;
+            setHasFrame(true);
+            if (!firstFrameNotifiedRef.current) {
+              firstFrameNotifiedRef.current = true;
+              onFirstFrameRef.current?.();
+            }
+            if (fallbackTimer) {
+              clearTimeout(fallbackTimer);
+              fallbackTimer = null;
+            }
           }
-          ctx.drawImage(bmp, 0, 0);
-          ctx.restore();
         }
-        bmp.close();
-        frameTimes.push(performance.now());
-        if (!receivedAnyFrame) {
-          receivedAnyFrame = true;
-          setHasFrame(true);
-          if (fallbackTimer) {
-            clearTimeout(fallbackTimer);
-            fallbackTimer = null;
+        if (lastBitmap) {
+          const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+          if (ctx) {
+            if (resized) {
+              ctx.fillStyle = '#0b0d12';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+            }
+            paintCover(ctx, lastBitmap, canvas.width, canvas.height, mirror);
           }
         }
       }
@@ -222,6 +270,10 @@ export function DslrLiveViewCanvas({
         pendingBitmap.close();
         pendingBitmap = null;
       }
+      if (lastBitmap) {
+        lastBitmap.close();
+        lastBitmap = null;
+      }
       if (ws) {
         try {
           ws.close();
@@ -237,7 +289,7 @@ export function DslrLiveViewCanvas({
 
   if (fallbackMjpeg) {
     return (
-      <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+      <div ref={wrapRef} className="dslr-lv-wrap">
         <img
           src={`/api/camera/liveview.mjpg?t=${mjpegSeed}`}
           alt="DSLR Live View"
@@ -247,66 +299,32 @@ export function DslrLiveViewCanvas({
             objectFit: 'cover',
             width: '100%',
             height: '100%',
+            position: 'absolute',
+            inset: 0,
+          }}
+          onLoad={() => {
+            if (!firstFrameNotifiedRef.current) {
+              firstFrameNotifiedRef.current = true;
+              setHasFrame(true);
+              onFirstFrameRef.current?.();
+            }
           }}
         />
-        {showMetricsOverlay && (
-          <div
-            style={{
-              position: 'absolute',
-              top: 8,
-              left: 8,
-              background: 'rgba(15,23,42,0.78)',
-              color: '#e2e8f0',
-              fontSize: 11,
-              fontWeight: 600,
-              padding: '3px 8px',
-              borderRadius: 6,
-            }}
-          >
-            MJPEG Fallback
-          </div>
-        )}
+        {showMetricsOverlay && <div className="dslr-lv-metrics">MJPEG Fallback</div>}
       </div>
     );
   }
 
   return (
-    <div
-      style={{ position: 'relative', width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}
-    >
-      <canvas
-        ref={canvasRef}
-        className={className}
-        style={{
-          width: '100%',
-          height: '100%',
-          objectFit: 'cover',
-          willChange: 'transform',
-          display: hasFrame ? 'block' : 'none',
-        }}
-      />
-      {!hasFrame && (
-        <div style={{ textAlign: 'center', padding: 24, color: '#fff' }}>
-          <Camera size={56} />
-          <h2 style={{ margin: '10px 0 4px', fontSize: 18 }}>กำลังเปิดภาพสดจากกล้อง DSLR…</h2>
-          <p style={{ margin: 0, opacity: 0.8, fontSize: 14 }}>มองไปที่เลนส์กล้องด้านหน้า</p>
-        </div>
-      )}
+    <div ref={wrapRef} className="dslr-lv-wrap">
+      <canvas ref={canvasRef} className={`${className} dslr-lv-canvas`} />
+      <div className={`dslr-lv-loading ${hasFrame ? 'is-ready' : ''}`} aria-hidden={hasFrame}>
+        <Camera size={56} />
+        <h2>กำลังเปิดภาพสดจากกล้อง DSLR…</h2>
+        <p>มองไปที่เลนส์กล้องด้านหน้า</p>
+      </div>
       {showMetricsOverlay && (
-        <div
-          style={{
-            position: 'absolute',
-            top: 8,
-            left: 8,
-            background: 'rgba(15,23,42,0.82)',
-            color: metrics.fps >= 15 ? '#4ade80' : '#facc15',
-            fontSize: 11,
-            fontWeight: 700,
-            padding: '4px 8px',
-            borderRadius: 6,
-            fontVariantNumeric: 'tabular-nums',
-          }}
-        >
+        <div className="dslr-lv-metrics" style={{ color: metrics.fps >= 15 ? '#4ade80' : '#facc15' }}>
           {metrics.hasFrame
             ? `Real-Time WS · ${metrics.fps.toFixed(1)} fps · decode ${metrics.decodeMs} ms`
             : 'กำลังเชื่อมต่อ Live View…'}
