@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -16,6 +16,30 @@ import type {
   RemoteCommandRecord,
   RemoteCommandType,
 } from '../../../shared/types';
+
+const STATUS_RANK: Record<RemoteCommandRecord['status'], number> = {
+  queued: 0,
+  running: 1,
+  succeeded: 2,
+  failed: 2,
+};
+
+export function selectLatestRemoteCommand(
+  localCmd: RemoteCommandRecord | null,
+  serverCmd?: RemoteCommandRecord | null,
+): RemoteCommandRecord | null {
+  if (!localCmd) return serverCmd || null;
+  if (!serverCmd) return localCmd;
+  if (localCmd.id === serverCmd.id) {
+    const localRank = STATUS_RANK[localCmd.status] ?? 0;
+    const serverRank = STATUS_RANK[serverCmd.status] ?? 0;
+    if (localRank > serverRank) return localCmd;
+    return serverCmd;
+  }
+  const localTs = Date.parse(localCmd.createdAt) || 0;
+  const serverTs = Date.parse(serverCmd.createdAt) || 0;
+  return localTs > serverTs ? localCmd : serverCmd;
+}
 
 interface CommandSpec {
   command: RemoteCommandType;
@@ -97,22 +121,61 @@ export function RemoteRemediationBar({
   latestCommand,
   lastDiagnostics,
   onCommandQueued,
+  onCommandCompleted,
 }: {
   boothId: string;
   boothName: string;
   latestCommand?: RemoteCommandRecord | null;
   lastDiagnostics?: DiagnosticScorecardReport | null;
   onCommandQueued?: (cmd: RemoteCommandRecord) => void;
+  onCommandCompleted?: (cmd: RemoteCommandRecord) => void;
 }) {
   const [confirmSpec, setConfirmSpec] = useState<CommandSpec | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [localCmd, setLocalCmd] = useState<RemoteCommandRecord | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const onCompletedRef = useRef(onCommandCompleted);
+  onCompletedRef.current = onCommandCompleted;
 
-  const displayedCmd =
-    localCmd && (!latestCommand || Date.parse(localCmd.createdAt) >= Date.parse(latestCommand.createdAt))
-      ? localCmd
-      : latestCommand || null;
+  const displayedCmd = selectLatestRemoteCommand(localCmd, latestCommand);
+  const isPending = displayedCmd?.status === 'queued' || displayedCmd?.status === 'running';
+  const pendingCmdId = isPending ? displayedCmd?.id || null : null;
+
+  useEffect(() => {
+    if (!pendingCmdId) return;
+    let cancelled = false;
+    let attempts = 0;
+
+    const pollOnce = async () => {
+      if (cancelled || attempts >= 30) return;
+      attempts += 1;
+      try {
+        const res = await adminApi<{ commands: RemoteCommandRecord[] }>(
+          `/api/admin/booths/${encodeURIComponent(boothId)}/remote-commands?limit=5`,
+        );
+        if (cancelled) return;
+        const fresh = res.commands?.find((c) => c.id === pendingCmdId) || res.commands?.[0] || null;
+        if (fresh) {
+          setLocalCmd(fresh);
+          if (fresh.status === 'succeeded' || fresh.status === 'failed') {
+            onCompletedRef.current?.(fresh);
+            return;
+          }
+        }
+      } catch {
+        // transient network error; retry on next tick
+      }
+      if (!cancelled && attempts < 30) {
+        timerId = window.setTimeout(pollOnce, 4000);
+      }
+    };
+
+    let timerId = window.setTimeout(pollOnce, 3500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [boothId, pendingCmdId]);
 
   async function handleConfirm() {
     if (!confirmSpec) return;
@@ -237,8 +300,14 @@ export function RemoteRemediationBar({
                   color: pill.color,
                   borderColor: pill.borderColor,
                   fontSize: 11,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
                 }}
               >
+                {(displayedCmd.status === 'queued' || displayedCmd.status === 'running') && (
+                  <Loader2 size={10} className="spin" />
+                )}
                 {pill.label}
               </span>
               <strong>{commandThaiLabel(displayedCmd.command)}</strong>

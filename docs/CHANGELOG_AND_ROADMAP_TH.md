@@ -16,16 +16,33 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.23` Live** | Hotfix แก้ PowerShell 5.1 ParserError (`TerminatorExpectedAtEndOfString`) ใน `scripts/windows-bootstrap.ps1` (กำจัด nested double quotes ภายใน `$(...)` ทั้ง 5 จุด) + เพิ่ม **PS 5.1 Static Syntax & Nested-Quote Auditor** ใน `npm test` |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.23` Live / `v1.2.24` Ready Locally** | `v1.2.24` แก้ Admin UI `RemoteRemediationBar` ค้าง `รอตู้รับคำสั่ง` (`selectLatestRemoteCommand` + auto-poll 4s) + ยกระดับ `PhotoBooth-RemoteSSH` (`SYSTEM` auto-heal `sshd`, `InnerException`/`sshd -t` diagnostics, `repair-ssh.trigger` handoff, safe OTA refresh เมื่อพอร์ต 22 ปิด) + เปลี่ยนข้อความ Console ใน `windows-bootstrap.ps1` เป็นภาษาอังกฤษกันตัวอักษร `???` บน Windows PS 5.1 (**รอยืนยัน commit / push / deploy VPS / publish OTA**) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 8`** | WAL mode, Foreign Keys ON, Migration v8 (ตาราง `booth_remote_commands`) |
-| **Automated Test Suite** | 🟢 **59 / 59 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (59 suites รวม PS 5.1 Static Syntax & Nested-Quote Auditor), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **61 / 61 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (61 suites รวม PS 5.1 Static Syntax & Nested-Quote Auditor + SYSTEM SSH self-heal & 360-char diagnostic error tests), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.23` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อม PS 5.1 parser fix + Safe Conflict Cleanup + OpenSSH Auto-Repair + Remote Remediation |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.23` Published / `v1.2.24` Ready** | `v1.2.24` พร้อมเผยแพร่ขึ้น Central OTA Hub หลังผู้ใช้ยืนยัน |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.24` แก้ Admin UI ค้าง `รอตู้รับคำสั่ง` + ยกระดับ `PhotoBooth-RemoteSSH` ซ่อม `sshd` อัตโนมัติด้วยสิทธิ์ `SYSTEM` & รายงาน `InnerException` จริง
+**หัวข้อ:** แก้ 2 ปัญหาที่พบจริงบนตู้ `COLUMBOO` (`columboo` / `LHOB PHON`):
+1. **คำสั่ง `รีสตาร์ท Kiosk` ทำงานสำเร็จบนตู้แล้ว แต่หน้า Admin Dashboard ค้างที่ `รอตู้รับคำสั่ง`**: เกิดจาก `RemoteRemediationBar.tsx` ใช้เงื่อนไข `Date.parse(localCmd.createdAt) >= Date.parse(latestCommand.createdAt)` เมื่อเป็นคำสั่ง ID เดียวกัน (`createdAt` เท่ากัน) ทำให้ค่า stale `localCmd` (`queued`) บังสถานะ `succeeded` จากเซิร์ฟเวอร์ตลอด และไม่มีการ auto-poll ระหว่างรอ
+2. **`sshd` บนตู้ขึ้น error กลางๆ `Cannot start service sshd on computer '.'` และปุ่ม `ซ่อม OpenSSH` จาก Booth Bridge ไม่มีสิทธิ์ Admin**: PowerShell 5.1 ซ่อน `InnerException.Message` (เช่น `Access is denied` หรือ `binPath`/`NT SERVICE\sshd` ACL mismatch) และ Booth Bridge มักรันใน session ผู้ใช้ปกติ (`LHOB PHON`) ขณะที่ `PhotoBooth-RemoteSSH` รันเป็น `NT AUTHORITY\SYSTEM`
+- **Admin Dashboard (`web/admin/src/components/RemoteRemediationBar.tsx`, `BoothsBrandingTab.tsx`)**:
+  - เพิ่ม `selectLatestRemoteCommand(localCmd, serverCmd)` เปรียบเทียบตาม ID + status rank (`queued < running < succeeded/failed`) ไม่ค้าง `queued` อีกต่อไป
+  - เพิ่ม auto-polling ทุก 4 วินาที (`GET /api/admin/booths/:id/remote-commands?limit=5`) พร้อม spinner ระหว่าง `queued`/`running` และเรียก `onCommandCompleted` รีเฟรชการ์ดเครื่องบูธทันทีเมื่อเสร็จ
+- **24/7 Remote SSH Watchdog (`scripts/remote-ssh-tunnel.ps1`)**:
+  - เพิ่ม `Test-IsAdministrator`, `Stop-StuckSshdProcess`, `Get-SshdDiagnosticDetail` (ดึง `InnerException.Message` + `Win32_Service` `StartMode`/`StartName`/`PathName` + `sshd.exe -t` จริง) และ **`Repair-SshdAsSystem`** ซ่อม `binPath` ที่หาย, `Disabled` service (`sc.exe config sshd start= auto`), `obj= LocalSystem` สำหรับ Inbox OpenSSH, `C:\ProgramData\ssh\logs`, 0-byte host keys, ACL สำหรับทั้ง `LocalSystem` และ `NT SERVICE\sshd`, UTF-8 no-BOM `sshd_config`, และ Firewall พอร์ต 22 อัตโนมัติ (หรือแจ้งชัดเจนทันทีหาก `PhotoBooth-RemoteSSH` รันแบบ non-Admin)
+  - เพิ่ม **SYSTEM trigger handoff (`data\bridge\repair-ssh.trigger` → `data\bridge\repair-ssh-result.json`)** และ safe auto-reload หลัง OTA เฉพาะเมื่อพอร์ต 22 ปิดอยู่เท่านั้น
+- **Windows Bootstrap & Central Server (`scripts/windows-bootstrap.ps1`, `src/server/routes/booth.mjs`)**:
+  - อัปเกรด `Invoke-RepairSsh` ให้ส่งต่อผ่าน `repair-ssh.trigger` ไปยัง `PhotoBooth-RemoteSSH` (`SYSTEM`) อัตโนมัติเมื่อ Bridge รันแบบ non-Admin, เพิ่ม `obj= LocalSystem` + `NT SERVICE\sshd` ACLs ใน `Repair-OpenSshServerAndStart` / `Resolve-DuplicateOpenSshConflict`, และรีเฟรช `PhotoBooth-RemoteSSH` หลัง OTA เฉพาะเมื่อ `!Test-LocalSshPort22`
+  - ขยายความยาว error ใน `POST /api/booths/:boothId/remote-access` และ `/heartbeat` จาก `200` → `360` ตัวอักษร เพื่อไม่ตัดข้อความวินิจฉัย `sshd`
+  - เปลี่ยนข้อความ Console ใน `windows-bootstrap.ps1` (ฟังก์ชันหลักทั้งหมด) เป็นภาษาอังกฤษป้องกันตัวอักษร `???` บน Windows PowerShell 5.1
+- **Automated Tests & Browser Verification (`tests/remote-remediation.test.mjs`)**:
+  - เพิ่ม 2 ชุดทดสอบใหม่ (รวม **61 / 61 ผ่านทั้งหมด**) และตรวจ Admin UI ใน Headless Chromium Desktop (`1280×800`, live `รอตู้รับคำสั่ง` → `สำเร็จ` อัตโนมัติ) + iPhone (`390×844`) — 0 console/network errors, `overflowX: false`
 
 ### 2026-12-08 — `v1.2.23` Hotfix แก้ PowerShell 5.1 ParserError (`TerminatorExpectedAtEndOfString`) ใน `windows-bootstrap.ps1` + เพิ่ม PS 5.1 Static Syntax Auditor
 **หัวข้อ:** แก้บั๊กที่พบจากภาพหน้าจอการรัน `install.ps1` บนเครื่อง `columboo` (`LHOB PHON`): Windows PowerShell 5.1 โยน `ParserError: The string is missing the terminator: "` ที่บรรทัด `2837` (`$(if ($errText) { ", $errText" } else { "" })`) เนื่องจากซ้อนเครื่องหมายฟันหนูคู่ `"`/`""` ภายใน `$(...)` ใต้สตริง `"..."` ทำให้ `ProvisionAll` หยุดก่อนถึงขั้นตอนซ่อม `sshd` `StartPending`

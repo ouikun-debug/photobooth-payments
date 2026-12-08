@@ -226,45 +226,45 @@ function Resolve-NodeExe {
 function Ensure-Node22 {
   $st = Get-NodeStatus
   if ($st.Found -and $st.Compatible) {
-    Write-Ok "Node.js $($st.Version) พร้อมใช้งาน ($($st.Path))"
+    Write-Ok "Node.js $($st.Version) is ready ($($st.Path))"
     return $true
   }
 
   if ($st.Found) {
-    Write-Warn "พบ Node.js $($st.Version) แต่ระบบต้องการ Node.js v22.5 ขึ้นไป"
+    Write-Warn "Found Node.js $($st.Version), but Node.js v22.5+ LTS is required"
   } else {
-    Write-Warn "ยังไม่พบ Node.js บนเครื่องนี้"
+    Write-Warn "Node.js is not installed on this PC"
   }
 
   if ($NonInteractive) {
-    Write-Err "โหมดอัตโนมัติไม่พบ Node.js v22.5+ ใน PATH — ยกเลิกเพื่อไม่ให้ค้างรอรับคำสั่ง"
+    Write-Err "NonInteractive mode: Node.js v22.5+ not found in PATH - aborting"
     return $false
   }
 
   if (-not $AutoInstall) {
-    $ans = Read-Host "  ต้องการติดตั้ง Node.js 22 LTS อัตโนมัติเลยไหม? [Y/n]"
+    $ans = Read-Host "  Install Node.js 22 LTS automatically now? [Y/n]"
     if ($ans -and $ans.Trim().ToLower() -eq "n") {
-      Write-Info "ดาวน์โหลดด้วยตนเองได้ที่: https://nodejs.org/en/download (เลือก v22 LTS)"
+      Write-Info "Manual download: https://nodejs.org/en/download (choose v22 LTS)"
       return $false
     }
   } else {
-    Write-Info "โหมดติดตั้งอัตโนมัติ — กำลังติดตั้ง Node.js 22 LTS ให้เลย..."
+    Write-Info "AutoInstall enabled - installing Node.js 22 LTS..."
   }
 
   # Method 1: winget (Windows 11 and updated Windows 10)
   $winget = Get-Command winget -ErrorAction SilentlyContinue
   if ($winget) {
-    Write-Info "พบ winget — กำลังติดตั้ง OpenJS.NodeJS.LTS ..."
+    Write-Info "Installing OpenJS.NodeJS.LTS via winget..."
     & winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements
     Refresh-ProcessPath
     $st2 = Get-NodeStatus
     if ($st2.Found -and $st2.Compatible) {
-      Write-Ok "ติดตั้ง Node.js $($st2.Version) ผ่าน winget สำเร็จ"
+      Write-Ok "Installed Node.js $($st2.Version) via winget"
       return $true
     }
-    Write-Warn "ติดตั้งผ่าน winget ไม่สมบูรณ์ จะลองดาวน์โหลดตัวติดตั้ง .msi จาก nodejs.org โดยตรง"
+    Write-Warn "winget install incomplete - falling back to official nodejs.org .msi installer"
   } else {
-    Write-Info "เครื่องนี้ไม่มี winget (เช่น Windows 10 LTSC/รุ่นเก่า) — จะดาวน์โหลด .msi จาก nodejs.org โดยตรง"
+    Write-Info "winget unavailable (older Windows 10 / LTSC) - downloading official .msi from nodejs.org"
   }
 
   # Method 2: Direct official MSI download from nodejs.org
@@ -278,25 +278,25 @@ function Ensure-Node22 {
       $nodeVer = $latest22.version
     }
   } catch {
-    Write-Warn "ดึงรายการเวอร์ชันล่าสุดไม่สำเร็จ ใช้ค่ามาตรฐาน $nodeVer"
+    Write-Warn "Could not fetch latest Node.js index; using default $nodeVer"
   }
 
   $msiUrl = "https://nodejs.org/dist/$nodeVer/node-$nodeVer-$msiArch.msi"
   $msiFile = Join-Path $env:TEMP "node-$nodeVer-$msiArch.msi"
-  Write-Info "กำลังดาวน์โหลด $msiUrl ..."
+  Write-Info "Downloading $msiUrl ..."
   Invoke-WebRequest -Uri $msiUrl -OutFile $msiFile -UseBasicParsing -TimeoutSec 120
-  Write-Info "กำลังติดตั้ง Node.js $nodeVer (อาจมีหน้าต่างขอสิทธิ์ Administrator)..."
+  Write-Info "Installing Node.js $nodeVer (UAC prompt may appear)..."
   Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiFile`"", "/passive", "/norestart" -Wait
   Remove-Item $msiFile -Force -ErrorAction SilentlyContinue
 
   Refresh-ProcessPath
   $st3 = Get-NodeStatus
   if ($st3.Found -and $st3.Compatible) {
-    Write-Ok "ติดตั้ง Node.js $($st3.Version) สำเร็จ"
+    Write-Ok "Installed Node.js $($st3.Version) successfully"
     return $true
   }
 
-  Write-Err "ยังไม่พบ Node.js 22 หลังติดตั้ง กรุณาปิดหน้าต่างนี้แล้วดับเบิลคลิก Start-PhotoBooth.bat ใหม่อีกครั้ง หรือดาวน์โหลดจาก https://nodejs.org"
+  Write-Err "Node.js 22 still not detected after install. Close this window and run Start-PhotoBooth.bat again, or download from https://nodejs.org"
   return $false
 }
 
@@ -404,29 +404,29 @@ function Check-CentralHealthAndVersion($centralUrl, $localInfo) {
 }
 
 function Run-EnvWizard {
-  Write-Section "ตั้งค่าเครื่องบูธครั้งแรก (.env.agent Wizard)"
-  Write-Host "  (กด Enter เพื่อใช้ค่าเริ่มต้นในวงเล็บ)" -ForegroundColor Gray
+  Write-Section "First-Time Booth Configuration (.env.agent Wizard)"
+  Write-Host "  (Press Enter to accept default values in brackets)" -ForegroundColor Gray
   Write-Host ""
 
-  $central = Read-Host "  1. URL เซิร์ฟเวอร์กลาง [$DefaultCentralUrl]"
+  $central = Read-Host "  1. Central Server URL [$DefaultCentralUrl]"
   if (-not $central.Trim()) { $central = $DefaultCentralUrl }
   $central = $central.Trim().TrimEnd("/")
 
   $boothId = ""
   while (-not $boothId) {
-    $boothId = (Read-Host "  2. รหัสเครื่องบูธ BOOTH_ID (เช่น booth-01)").Trim()
+    $boothId = (Read-Host "  2. Booth ID (e.g. booth-01)").Trim()
   }
 
   $boothToken = ""
   while (-not $boothToken) {
-    $boothToken = (Read-Host "  3. วาง BOOTH_TOKEN (ที่ได้จากหน้า Admin Dashboard)").Trim()
+    $boothToken = (Read-Host "  3. Paste BOOTH_TOKEN (from Admin Dashboard)").Trim()
   }
 
-  $portIn = (Read-Host "  4. พอร์ตในเครื่อง LOCAL_PORT [8181]").Trim()
+  $portIn = (Read-Host "  4. Local Bridge Port LOCAL_PORT [8181]").Trim()
   if (-not $portIn) { $portIn = "8181" }
 
   Write-Host ""
-  Write-Info "กำลังตรวจรายชื่อเครื่องปริ้นเตอร์ที่ติดตั้งใน Windows..."
+  Write-Info "Detecting installed Windows printers..."
   $printers = Get-InstalledPrinters
   if ($printers -and $printers.Count -gt 0) {
     foreach ($p in $printers) {
@@ -434,18 +434,18 @@ function Run-EnvWizard {
       Write-Host "     - $($p.Name)$defTag" -ForegroundColor White
     }
   } else {
-    Write-Warn "ไม่พบเครื่องปริ้นเตอร์ในระบบ (สามารถตั้งทีหลังใน Admin Dashboard ได้)"
+    Write-Warn "No printers detected (can be configured later in Admin Dashboard)"
   }
-  $printerName = (Read-Host "  5. ชื่อเครื่องปริ้นเตอร์ PRINTER_NAME (เว้นว่าง = ใช้ Default Printer)").Trim()
+  $printerName = (Read-Host "  5. Printer Name PRINTER_NAME (leave blank for Default Printer)").Trim()
 
-  $dslrAns = (Read-Host "  6. ใช้งานกล้อง USB DSLR ผ่าน digiCamControl ด้วยไหม? [y/N]").Trim().ToLower()
+  $dslrAns = (Read-Host "  6. Enable USB DSLR via digiCamControl? [y/N]").Trim().ToLower()
   $dslrUrl = "http://127.0.0.1:5513"
   if ($dslrAns -eq "y") {
     $dslrIn = (Read-Host "     DSLR_API_URL [$dslrUrl]").Trim()
     if ($dslrIn) { $dslrUrl = $dslrIn }
   }
 
-  $bundleUrl = (Read-Host "  7. ลิงก์อัปเดต ZIP อัตโนมัติ BOOTH_BUNDLE_URL (เว้นว่างได้)").Trim()
+  $bundleUrl = (Read-Host "  7. Optional BOOTH_BUNDLE_URL override (leave blank)").Trim()
 
   $content = @"
 # Generated by Photo Booth Windows One-Click Wizard
@@ -471,9 +471,9 @@ BOOTH_BUNDLE_URL=$bundleUrl
 "@
 
   Write-Utf8NoBom $EnvFile $content
-  Write-Ok "บันทึกไฟล์ .env.agent เรียบร้อยแล้ว (UTF-8 without BOM)"
+  Write-Ok "Saved .env.agent (UTF-8 without BOM)"
 
-  $autoAns = (Read-Host "  ต้องการตั้งให้เปิด Kiosk อัตโนมัติทุกครั้งที่เปิดเครื่อง Windows ไหม? [Y/n]").Trim().ToLower()
+  $autoAns = (Read-Host "  Enable Kiosk Auto-Start at Windows logon? [Y/n]").Trim().ToLower()
   if ($autoAns -ne "n") {
     Invoke-InstallAutoStart -ForceEnable
   }
@@ -902,8 +902,37 @@ function Repair-OpenSshServerAndStart {
 
   if ($isAdmin) {
     try {
+      # Fix missing/broken sshd binPath, Disabled StartupType, and Inbox LocalSystem service account
+      $inboxSshd = Join-Path $env:SystemRoot "System32\OpenSSH\sshd.exe"
+      $win32Sshd = Join-Path $env:ProgramFiles "OpenSSH\sshd.exe"
+      $goodSshd = if (Test-Path $inboxSshd) { $inboxSshd } elseif (Test-Path $win32Sshd) { $win32Sshd } else { $null }
+      $prevEapSvc = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = "Continue"
+        $cimSvc = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+        if ($cimSvc) {
+          if ($goodSshd -and (-not $sshdExe -or -not (Test-Path $sshdExe))) {
+            Write-Warn "sshd binPath missing - re-pointing service to $goodSshd"
+            & sc.exe config sshd binPath= "`"$goodSshd`"" start= auto obj= LocalSystem 2>$null | Out-Null
+            $sshdExe = $goodSshd
+            $sshdBinDir = Split-Path -Parent $goodSshd
+          } else {
+            & sc.exe config sshd start= auto 2>$null | Out-Null
+            if ($sshdExe -ieq $inboxSshd -and $cimSvc.StartName -notmatch "LocalSystem") {
+              & sc.exe config sshd obj= LocalSystem 2>$null | Out-Null
+            }
+          }
+        }
+      } finally {
+        $ErrorActionPreference = $prevEapSvc
+      }
+
       if (-not (Test-Path $sshProgData)) {
         New-Item -ItemType Directory -Path $sshProgData -Force | Out-Null
+      }
+      $sshLogsDir = Join-Path $sshProgData "logs"
+      if (-not (Test-Path $sshLogsDir)) {
+        New-Item -ItemType Directory -Path $sshLogsDir -Force | Out-Null
       }
 
       # Ensure C:\ProgramData\ssh\sshd_config exists and is non-empty
@@ -928,7 +957,7 @@ Match Group administrators
         }
       }
 
-      # Generate missing SSH host keys into C:\ProgramData\ssh
+      # Generate missing or 0-byte SSH host keys into C:\ProgramData\ssh
       $keygenExe = if ($sshdBinDir -and (Test-Path (Join-Path $sshdBinDir "ssh-keygen.exe"))) {
         Join-Path $sshdBinDir "ssh-keygen.exe"
       } else {
@@ -941,8 +970,18 @@ Match Group administrators
           $ErrorActionPreference = "Continue"
           foreach ($kt in @("rsa", "ecdsa", "ed25519")) {
             $keyPath = Join-Path $sshProgData "ssh_host_${kt}_key"
-            if (-not (Test-Path $keyPath)) {
-              & $keygenExe -t $kt -f $keyPath -N '""' 2>$null | Out-Null
+            $needsKey = (-not (Test-Path $keyPath))
+            if (-not $needsKey) {
+              try {
+                if ((Get-Item $keyPath -ErrorAction SilentlyContinue).Length -lt 64) {
+                  Remove-Item -Path $keyPath -Force -ErrorAction SilentlyContinue
+                  Remove-Item -Path "$keyPath.pub" -Force -ErrorAction SilentlyContinue
+                  $needsKey = $true
+                }
+              } catch {}
+            }
+            if ($needsKey) {
+              & $keygenExe -t $kt -f $keyPath -N "" -q 2>$null | Out-Null
             }
           }
         } finally {
@@ -950,8 +989,10 @@ Match Group administrators
         }
       }
 
-      # Fix NTFS permissions on C:\ProgramData\ssh and host private keys (locale-independent SIDs: SYSTEM + Administrators)
+      # Fix NTFS permissions on C:\ProgramData\ssh, logs, and host private keys (handles both LocalSystem and NT SERVICE\sshd)
       $fixPermScript = if ($sshdBinDir) { Join-Path $sshdBinDir "FixHostFilePermissions.ps1" } else { $null }
+      $cimAcl = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+      $usesNtSvc = ($cimAcl -and $cimAcl.StartName -match "NT SERVICE\\sshd")
       $prevEap = $ErrorActionPreference
       try {
         $ErrorActionPreference = "Continue"
@@ -959,8 +1000,16 @@ Match Group administrators
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fixPermScript -Confirm:$false 2>$null | Out-Null
         }
         & icacls.exe $sshProgData /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>$null | Out-Null
+        & icacls.exe $sshLogsDir /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>$null | Out-Null
+        if ($usesNtSvc) {
+          & icacls.exe $sshLogsDir /grant "NT SERVICE\sshd:(OI)(CI)M" 2>$null | Out-Null
+        }
         foreach ($privKey in (Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue)) {
-          & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" 2>$null | Out-Null
+          if ($usesNtSvc) {
+            & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" /grant "NT SERVICE\sshd:R" 2>$null | Out-Null
+          } else {
+            & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" 2>$null | Out-Null
+          }
         }
         $adminAuthKeys = Join-Path $sshProgData "administrators_authorized_keys"
         if (Test-Path $adminAuthKeys) {
@@ -1331,7 +1380,7 @@ function Ensure-OpenSshServerInstalled {
         }
       }
     } else {
-      Write-Warn "service sshd ($($sshState.ServiceBinPath)) มีอยู่แล้วแต่ยังสตาร์ตไม่สำเร็จ — ข้าม Win32-OpenSSH MSI เพื่อป้องกัน exit 1603 (ตรวจสอบ event log หรือสิทธิ์ ACL ของ C:\ProgramData\ssh)"
+      Write-Warn "Service sshd ($($sshState.ServiceBinPath)) already exists but failed to start - skipping Win32-OpenSSH MSI to prevent exit 1603 (check Event Viewer or C:\ProgramData\ssh ACLs)"
     }
   }
 
@@ -1339,20 +1388,20 @@ function Ensure-OpenSshServerInstalled {
   try {
     Install-SupportSshPublicKeys | Out-Null
   } catch {
-    Write-Warn "ตั้งค่า Support SSH Public Keys มีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "Support SSH Public Keys provisioning warning: $($_.Exception.Message)"
   }
 
   $finalSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
   $portOpen = Test-LocalSshPort22
   if ($finalSvc -and $finalSvc.Status -eq "Running" -and $portOpen) {
-    Write-Ok "OpenSSH Server (sshd): พร้อมทำงานอัตโนมัติ (Running + Port 22 เปิดรับการเชื่อมต่อแล้ว)"
+    Write-Ok "OpenSSH Server (sshd): Running + TCP 127.0.0.1:22 LISTENING"
     return $true
   } elseif ($finalSvc -and $finalSvc.Status -eq "Running") {
-    Write-Ok "OpenSSH Server (sshd): พร้อมทำงานอัตโนมัติ (สถานะ: Running)"
+    Write-Ok "OpenSSH Server (sshd): Running"
     return $true
   }
   $st = if ($finalSvc) { $finalSvc.Status } else { "NotInstalled" }
-  Write-Warn "OpenSSH Server (sshd) ยังไม่พร้อม (สถานะ: $st, Port 22: $portOpen)"
+  Write-Warn "OpenSSH Server (sshd) not ready (Status=$st, Port22=$portOpen)"
   return $false
 }
 
@@ -1367,23 +1416,23 @@ function Resolve-DuplicateOpenSshConflict {
   }
 
   $desc = if ($state.HasDuplicate) {
-    "พบ OpenSSH ซ้ำซ้อน 2 ชุดบนเครื่อง (Inbox: $($state.InboxExe) และ Win32: $($state.Win32Exe)) ทำให้ service sshd ขัดแย้งกัน"
+    "Detected 2 conflicting OpenSSH installs (Inbox: $($state.InboxExe) AND Win32: $($state.Win32Exe)) causing sshd to fail"
   } else {
-    "พบโปรเซสอื่น ($($state.Port22OwnerName) PID $($state.Port22OwnerPid)) แย่งพอร์ต TCP 22 ของ sshd อยู่"
+    "Detected another process ($($state.Port22OwnerName) PID $($state.Port22OwnerPid)) occupying TCP port 22"
   }
   Write-Warn $desc
 
   $confirmed = [bool]$ApproveRemoval
   if (-not $confirmed) {
     if ($NonInteractive) {
-      Write-Warn "ข้ามการลบ OpenSSH ซ้ำซ้อนในโหมด NonInteractive เนื่องจากยังไม่ได้รับการยืนยัน (-AutoApprove)"
+      Write-Warn "Skipping duplicate OpenSSH removal in NonInteractive mode (requires -AutoApprove)"
       return $false
     }
-    $ans = (Read-Host "  พบ OpenSSH ซ้ำซ้อน/ชนกัน ต้องการลบชุดซ้ำซ้อนและเหลือเฉพาะ sshd ชุดหลักที่ทำงานได้จริงหรือไม่? [Y/n]").Trim().ToLower()
+    $ans = (Read-Host "  Duplicate/conflicting OpenSSH detected. Remove the duplicate Win32-OpenSSH service and keep ONE clean Inbox sshd? [Y/n]").Trim().ToLower()
     $confirmed = ($ans -ne "n")
   }
   if (-not $confirmed) {
-    Write-Info "ผู้ใช้เลือกไม่ลบ OpenSSH ซ้ำซ้อน — คงการตั้งค่าเดิมไว้"
+    Write-Info "User skipped duplicate OpenSSH cleanup - keeping current configuration"
     return $false
   }
 
@@ -1399,20 +1448,20 @@ function Resolve-DuplicateOpenSshConflict {
       $win32Dir = Split-Path -Parent $state.Win32Exe
       $uninstScript = Join-Path $win32Dir "uninstall-sshd.ps1"
       if (Test-Path $uninstScript) {
-        Write-Info "กำลังถอด service จากชุด Win32-OpenSSH ที่ซ้ำซ้อน..."
+        Write-Info "Removing duplicate Win32-OpenSSH service registration..."
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $uninstScript 2>$null | Out-Null
       }
-      # Re-point or recreate sshd service cleanly pointing to Windows Inbox sshd.exe
+      # Re-point or recreate sshd service cleanly pointing to Windows Inbox sshd.exe (LocalSystem)
       $svcNow = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
       if ($svcNow) {
-        & sc.exe config sshd binPath= "`"$($state.InboxExe)`"" start= auto 2>$null | Out-Null
+        & sc.exe config sshd binPath= "`"$($state.InboxExe)`"" start= auto obj= LocalSystem 2>$null | Out-Null
       } else {
-        & sc.exe create sshd binPath= "`"$($state.InboxExe)`"" start= auto DisplayName= "OpenSSH SSH Server" 2>$null | Out-Null
+        & sc.exe create sshd binPath= "`"$($state.InboxExe)`"" start= auto obj= LocalSystem DisplayName= "OpenSSH SSH Server" 2>$null | Out-Null
       }
-      Write-Ok "ตั้งค่า service sshd ให้ใช้ชุดเดียวที่สะอาด ($($state.InboxExe)) เรียบร้อยแล้ว"
+      Write-Ok "Configured clean single sshd service pointing to $($state.InboxExe)"
     }
   } catch {
-    Write-Warn "แก้ปัญหา OpenSSH ซ้ำซ้อนมีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "Duplicate OpenSSH cleanup warning: $($_.Exception.Message)"
   } finally {
     $ErrorActionPreference = $prevEap
   }
@@ -1664,22 +1713,22 @@ function Invoke-Doctor {
   # 1. Core Runtime: Node.js 22 & Browser & Local Files
   $nodeSt = Get-NodeStatus
   if ($nodeSt.Found -and $nodeSt.Compatible) {
-    & $addCheck "node_runtime" "runtime" "pass" "Node.js $($nodeSt.Version) พร้อมใช้งาน" $nodeSt.Path ""
+    & $addCheck "node_runtime" "runtime" "pass" "Node.js $($nodeSt.Version) ready" $nodeSt.Path ""
   } else {
-    & $addCheck "node_runtime" "runtime" "fail" "Node.js ไม่พร้อมใช้งาน ($(if ($nodeSt.Found) { $nodeSt.Version } else { 'ไม่พบ' }))" "ต้องการ >= v22.5" "รัน Setup-OneClick.bat เพื่อติดตั้ง Node.js 22 LTS อัตโนมัติ"
+    & $addCheck "node_runtime" "runtime" "fail" "Node.js not ready ($(if ($nodeSt.Found) { $nodeSt.Version } else { 'NotFound' }))" "Requires >= v22.5" "Run Setup-OneClick.bat to install Node.js 22 LTS automatically"
   }
 
   $envMap = Parse-EnvFile $EnvFile
   $browser = Find-KioskBrowser $envMap["BROWSER_PATH"]
   if ($browser) {
-    & $addCheck "kiosk_browser" "runtime" "pass" "Kiosk Browser พร้อมใช้งาน" $browser ""
+    & $addCheck "kiosk_browser" "runtime" "pass" "Kiosk Browser ready" $browser ""
   } else {
-    & $addCheck "kiosk_browser" "runtime" "fail" "ไม่พบ Chrome หรือ Edge บนเครื่อง" "" "ติดตั้ง Google Chrome ที่ https://www.google.com/chrome/"
+    & $addCheck "kiosk_browser" "runtime" "fail" "Chrome or Edge not found" "" "Install Google Chrome from https://www.google.com/chrome/"
   }
 
   $localInfo = Get-LocalBuildInfo
   $commitTag = if ($localInfo.Commit) { "($($localInfo.Commit))" } else { "" }
-  Write-Info "โหมดติดตั้ง: $($localInfo.Mode) | เวอร์ชันเครื่องตู้: v$($localInfo.Version) $commitTag"
+  Write-Info "Install mode: $($localInfo.Mode) | Booth version: v$($localInfo.Version) $commitTag"
 
   # 2. Network & Central Auth + Version Check
   $cUrl = if ($envMap["CENTRAL_API_URL"]) { $envMap["CENTRAL_API_URL"].Trim().TrimEnd("/") } else { "" }
@@ -1712,12 +1761,12 @@ function Invoke-Doctor {
   if ($centralReachable -and $boothAuthOk) {
     $verOk = Check-CentralHealthAndVersion $cUrl $localInfo
     if ($verOk) {
-      & $addCheck "central_auth" "network" "pass" "เชื่อมต่อ Central Server และยืนยัน BOOTH_TOKEN สำเร็จ" "BOOTH_ID=$bId | โหมดกล้อง=$cameraMode" ""
+      & $addCheck "central_auth" "network" "pass" "Central Server reachable & BOOTH_TOKEN verified" "BOOTH_ID=$bId | cameraMode=$cameraMode" ""
     } else {
-      & $addCheck "central_auth" "network" "warn" "ยืนยันตัวตนสำเร็จ แต่เวอร์ชันเครื่องตู้ไม่ตรงกับ Central" "เครื่องตู้ v$($localInfo.Version)" "รัน Update-PhotoBooth.bat หรือสั่ง OTA Push จากหน้า Admin Dashboard"
+      & $addCheck "central_auth" "network" "warn" "Auth OK, but booth version differs from Central" "Local v$($localInfo.Version)" "Run Update-PhotoBooth.bat or Push OTA from Admin Dashboard"
     }
   } else {
-    & $addCheck "central_auth" "network" "fail" "เชื่อมต่อ Central Server หรือยืนยัน BOOTH_TOKEN ไม่ผ่าน" "HTTPS=$centralReachable, Auth=$boothAuthOk" "ตรวจสอบอินเทอร์เน็ตและค่า CENTRAL_API_URL / BOOTH_ID / BOOTH_TOKEN ใน .env.agent"
+    & $addCheck "central_auth" "network" "fail" "Central Server unreachable or BOOTH_TOKEN failed" "HTTPS=$centralReachable, Auth=$boothAuthOk" "Check internet connection and CENTRAL_API_URL / BOOTH_ID / BOOTH_TOKEN in .env.agent"
   }
 
   # 3. Cameras Inventory (Webcams + DSLR/Imaging USB PTP + digiCamControl 5513 + Conflict Processes + Mode Mismatch)
@@ -1750,9 +1799,9 @@ function Invoke-Doctor {
   if ($totalCams -gt 0) {
     $wcNames = ($webcams | ForEach-Object { $_.FriendlyName }) -join ", "
     $dsNames = ($dslrUsb | ForEach-Object { $_.FriendlyName }) -join ", "
-    & $addCheck "cameras_inventory" "cameras" "pass" "ตรวจพบกล้องในระบบ (Webcam: $($webcams.Count), DSLR USB: $($dslrUsb.Count), digiCamControl: $($dccCameras.Count))" "Webcam=[$wcNames] | DSLR=[$dsNames]" ""
+    & $addCheck "cameras_inventory" "cameras" "pass" "Cameras detected (Webcams: $($webcams.Count), DSLR USB: $($dslrUsb.Count), digiCamControl: $($dccCameras.Count))" "Webcam=[$wcNames] | DSLR=[$dsNames]" ""
   } else {
-    & $addCheck "cameras_inventory" "cameras" "fail" "ไม่พบกล้องเชื่อมต่อกับเครื่องเลย" "Webcam=0, DSLR USB=0" "เสียบสาย USB กล้องตรงพอร์ตหลังเมนบอร์ด, เปิดสวิตช์กล้อง, และเช็ก Windows Camera Privacy"
+    & $addCheck "cameras_inventory" "cameras" "fail" "No cameras detected on this PC" "Webcam=0, DSLR USB=0" "Plug camera USB directly into rear motherboard port, power on camera, and enable Windows Camera Privacy"
   }
 
   # Flag USB Locker / Conflict Processes with PIDs
@@ -1764,20 +1813,20 @@ function Invoke-Doctor {
   $conflictProcs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $conflictRe })
   if ($conflictProcs.Count -gt 0) {
     $pDesc = ($conflictProcs | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ", "
-    & $addCheck "camera_conflicts" "cameras" "fail" "พบโปรแกรมแย่งพอร์ตกล้องกำลังเปิดอยู่ ($($conflictProcs.Count) โปรเซส)" $pDesc "ปิดโปรแกรม $pDesc (Task Manager / System Tray) เพื่อคืนพอร์ต USB ให้กล้อง"
+    & $addCheck "camera_conflicts" "cameras" "fail" "Camera-locking conflict process(es) running ($($conflictProcs.Count))" $pDesc "Close $pDesc or run Setup-OneClick.bat / Admin 'Close Camera Conflicts'"
   } else {
-    & $addCheck "camera_conflicts" "cameras" "pass" "ไม่พบโปรแกรมแย่งพอร์ตกล้อง" "ไม่พบ LumaBooth / dslrBooth / EOSUtility / Lightroom" ""
+    & $addCheck "camera_conflicts" "cameras" "pass" "No camera-locking conflict processes running" "No LumaBooth / dslrBooth / EOSUtility / Lightroom" ""
   }
 
   # Config mismatch check
   if ($cameraMode -eq "webrtc" -and $webcams.Count -eq 0 -and ($dslrUsb.Count -gt 0 -or $imagingAll.Count -gt 0)) {
-    & $addCheck "camera_mode_mismatch" "cameras" "warn" "โหมดกล้องไม่ตรงกับอุปกรณ์ (ตั้ง WebRTC แต่พบกล้อง DSLR USB)" "DSLR USB: $(($imagingAll | ForEach-Object { $_.FriendlyName }) -join ', ')" "เปลี่ยนโหมดกล้องใน Admin Dashboard เป็น 'dslr' หรือ 'hybrid' และเปิด digiCamControl พอร์ต 5513"
+    & $addCheck "camera_mode_mismatch" "cameras" "warn" "Config mismatch: cameraMode is 'webrtc' but DSLR USB detected" "DSLR USB: $(($imagingAll | ForEach-Object { $_.FriendlyName }) -join ', ')" "Switch cameraMode in Admin Dashboard to 'dslr' or 'hybrid' and ensure digiCamControl port 5513 is open"
   } elseif ($cameraMode -eq "dslr" -and -not $dccReachable) {
-    & $addCheck "camera_mode_mismatch" "cameras" "fail" "โหมดกล้องเป็น DSLR แต่ติดต่อ digiCamControl ($dslrUrl) ไม่ได้" "HTTP 5513 ไม่ตอบสนอง" "รัน Setup-OneClick.bat เพื่อติดตั้งและเปิด digiCamControl พอร์ต 5513 อัตโนมัติ"
+    & $addCheck "camera_mode_mismatch" "cameras" "fail" "cameraMode is 'dslr' but digiCamControl ($dslrUrl) is unreachable" "HTTP 5513 not responding" "Run Setup-OneClick.bat to install & start digiCamControl Webserver on port 5513"
   } elseif ($cameraMode -eq "dslr" -and $dccReachable -and $dccCameras.Count -eq 0) {
-    & $addCheck "camera_mode_mismatch" "cameras" "warn" "digiCamControl เปิดแล้ว แต่ยังตรวจไม่พบกล้อง Nikon/Canon" "list cameras ว่าง" "เปิดสวิตช์กล้อง, ตั้ง USB เป็น PTP, ปิด Wi-Fi ในกล้อง และเสียบสาย USB ตรงพอร์ตหลังเครื่อง"
+    & $addCheck "camera_mode_mismatch" "cameras" "warn" "digiCamControl is running, but no DSLR camera detected" "list cameras empty" "Power on DSLR, set USB mode to PTP, disable camera Wi-Fi, and connect USB directly"
   } else {
-    & $addCheck "camera_mode_mismatch" "cameras" "pass" "โหมดกล้อง ($cameraMode) สอดคล้องกับอุปกรณ์" $(if ($dccCameras.Count -gt 0) { "digiCamControl พบ: $($dccCameras -join ', ')" } else { "พร้อมใช้งาน" }) ""
+    & $addCheck "camera_mode_mismatch" "cameras" "pass" "cameraMode ($cameraMode) matches connected hardware" $(if ($dccCameras.Count -gt 0) { "digiCamControl: $($dccCameras -join ', ')" } else { "Ready" }) ""
   }
 
   # 4. Printers Inventory + Spooler + Stuck Jobs
@@ -1788,12 +1837,12 @@ function Invoke-Doctor {
   $defPrinter = $printers | Where-Object { $_.Default } | Select-Object -First 1
 
   if ($physicalPrinters.Count -eq 0) {
-    & $addCheck "printers_inventory" "printers" "warn" "ไม่พบเครื่องพิมพ์จริง (ทั้งหมด $($printers.Count), จำลอง $($virtualPrinters.Count))" "Default: $(if ($defPrinter) { $defPrinter.Name } else { 'ไม่มี' })" "เสียบสาย USB เครื่องพิมพ์และติดตั้งไดรเวอร์ (เช่น DNP DS-RX1 / HiTi) ใน Windows Settings -> Printers"
+    & $addCheck "printers_inventory" "printers" "warn" "No physical photo printer found (total=$($printers.Count), virtual=$($virtualPrinters.Count))" "Default: $(if ($defPrinter) { $defPrinter.Name } else { 'None' })" "Connect USB photo printer and install driver (DNP DS-RX1 / HiTi) in Windows Settings -> Printers"
   } elseif ($envMap["PRINTER_NAME"] -and -not ($printers | Where-Object { $_.Name -eq $envMap["PRINTER_NAME"] })) {
     $cfgPrinterName = $envMap['PRINTER_NAME']
-    & $addCheck "printers_inventory" "printers" "fail" "ไม่พบเครื่องพิมพ์ที่ตั้งไว้ใน PRINTER_NAME ('$cfgPrinterName')" "พบจริง: $(($physicalPrinters | ForEach-Object { $_.Name }) -join ', ')" "แก้ค่า PRINTER_NAME ใน .env.agent หรือ Admin Dashboard ให้ตรงกับเครื่องพิมพ์ใน Windows"
+    & $addCheck "printers_inventory" "printers" "fail" "Configured PRINTER_NAME ('$cfgPrinterName') not found" "Physical: $(($physicalPrinters | ForEach-Object { $_.Name }) -join ', ')" "Update PRINTER_NAME in .env.agent or Admin Dashboard to match installed Windows printer"
   } else {
-    & $addCheck "printers_inventory" "printers" "pass" "พบเครื่องพิมพ์จริง $($physicalPrinters.Count) เครื่อง (ทั้งหมด $($printers.Count))" "Default: $(if ($defPrinter) { $defPrinter.Name } else { 'ไม่ได้ตั้งค่า' }) | จริง: $(($physicalPrinters | ForEach-Object { $_.Name }) -join ', ')" ""
+    & $addCheck "printers_inventory" "printers" "pass" "Physical printers found: $($physicalPrinters.Count) (total: $($printers.Count))" "Default: $(if ($defPrinter) { $defPrinter.Name } else { 'None' }) | Physical: $(($physicalPrinters | ForEach-Object { $_.Name }) -join ', ')" ""
   }
 
   $spoolerSvc = Get-Service -Name "Spooler" -ErrorAction SilentlyContinue
@@ -1804,11 +1853,11 @@ function Invoke-Doctor {
     $stuckJobs = $jobs.Count
   } catch {}
   if (-not $spoolerRunning) {
-    & $addCheck "print_spooler" "printers" "fail" "Windows Print Spooler หยุดทำงาน" "Spooler != Running" "รัน PowerShell (Admin): Start-Service Spooler"
+    & $addCheck "print_spooler" "printers" "fail" "Windows Print Spooler service is stopped" "Spooler != Running" "Run PowerShell (Admin): Start-Service Spooler"
   } elseif ($stuckJobs -gt 0) {
-    & $addCheck "print_spooler" "printers" "warn" "พบคิวงานพิมพ์ค้างอยู่ $stuckJobs งาน" "Print Spooler Running" "เปิด Print Queue ใน Windows เพื่อเคลียร์งานค้าง หรือตรวจกระดาษ/หมึกเครื่องพิมพ์"
+    & $addCheck "print_spooler" "printers" "warn" "$stuckJobs stuck print job(s) in queue" "Print Spooler Running" "Open Windows Print Queue to clear stuck jobs or check paper/ribbon"
   } else {
-    & $addCheck "print_spooler" "printers" "pass" "Windows Print Spooler ปกติ (ไม่มีงานค้าง)" "Spooler: Running | Jobs: 0" ""
+    & $addCheck "print_spooler" "printers" "pass" "Windows Print Spooler healthy (0 stuck jobs)" "Spooler: Running | Jobs: 0" ""
   }
 
   # 5. Ports & Services Health (sshd :22, digiCamControl :5513, Bridge :8181, PhotoBooth-RemoteSSH)
@@ -1816,17 +1865,17 @@ function Invoke-Doctor {
   $sshdRunning = [bool]($sshdSvc -and $sshdSvc.Status -eq "Running")
   $port22Open = Test-LocalSshPort22
   if ($sshdRunning -and $port22Open) {
-    & $addCheck "sshd_port22" "services" "pass" "OpenSSH Server (sshd) พร้อมใช้งาน (127.0.0.1:22 LISTENING)" "Status: Running" ""
+    & $addCheck "sshd_port22" "services" "pass" "OpenSSH Server (sshd) ready (127.0.0.1:22 LISTENING)" "Status: Running" ""
   } else {
     $stTxt = if ($sshdSvc) { $sshdSvc.Status } else { "NotInstalled" }
-    & $addCheck "sshd_port22" "services" "fail" "OpenSSH Server (sshd) ยังไม่พร้อม" "Status=$stTxt, Port22=$port22Open" "รัน Setup-OneClick.bat (Run as Administrator) เพื่อติดตั้ง/ซ่อม sshd และเปิด Firewall พอร์ต 22"
+    & $addCheck "sshd_port22" "services" "fail" "OpenSSH Server (sshd) not ready" "Status=$stTxt, Port22=$port22Open" "Run Setup-OneClick.bat (Admin) or Admin Dashboard 'Repair OpenSSH'"
   }
 
   if ($dccReachable) {
-    & $addCheck "digicamcontrol_5513" "services" "pass" "digiCamControl Webserver (พอร์ต 5513) พร้อมใช้งาน" $(if ($dccCameras.Count -gt 0) { "กล้อง: $($dccCameras -join ', ')" } else { "HTTP 200 OK" }) ""
+    & $addCheck "digicamcontrol_5513" "services" "pass" "digiCamControl Webserver (port 5513) ready" $(if ($dccCameras.Count -gt 0) { "Cameras: $($dccCameras -join ', ')" } else { "HTTP 200 OK" }) ""
   } else {
     $dccStatus = if ($cameraMode -eq "dslr") { "fail" } else { "warn" }
-    & $addCheck "digicamcontrol_5513" "services" $dccStatus "digiCamControl Webserver (พอร์ต 5513) ไม่ตอบสนอง" $(if ($dccExe) { "พบไฟล์ $dccExe แต่ยังไม่เปิด" } else { "ยังไม่ได้ติดตั้ง" }) "รัน Setup-OneClick.bat เพื่อติดตั้ง/ตั้งค่า settings.xml และเปิด digiCamControl อัตโนมัติ"
+    & $addCheck "digicamcontrol_5513" "services" $dccStatus "digiCamControl Webserver (port 5513) not responding" $(if ($dccExe) { "Installed at $dccExe but not running" } else { "Not installed" }) "Run Setup-OneClick.bat to install, configure settings.xml, and start digiCamControl"
   }
 
   $bridgeReachable = $false
@@ -1835,9 +1884,9 @@ function Invoke-Doctor {
     if ($brRes.StatusCode -eq 200) { $bridgeReachable = $true }
   } catch {}
   if ($bridgeReachable) {
-    & $addCheck "bridge_8181" "services" "pass" "Booth Bridge (พอร์ต $localPort) กำลังทำงานปกติ" "http://127.0.0.1:$localPort/api/readiness HTTP 200" ""
+    & $addCheck "bridge_8181" "services" "pass" "Booth Bridge (port $localPort) running" "http://127.0.0.1:$localPort/api/readiness HTTP 200" ""
   } else {
-    & $addCheck "bridge_8181" "services" "warn" "Booth Bridge (พอร์ต $localPort) ยังไม่ได้เปิดอยู่" "ปกติหากยังไม่ได้เปิด Start-PhotoBooth.bat" "ดับเบิลคลิก Start-PhotoBooth.bat เพื่อเปิด Booth Bridge และ Kiosk"
+    & $addCheck "bridge_8181" "services" "warn" "Booth Bridge (port $localPort) not running yet" "Normal before Start-PhotoBooth.bat launches" "Double-click Start-PhotoBooth.bat to launch Booth Bridge and Kiosk"
   }
 
   $sshStatePath = Join-Path $RepoRoot "data\bridge\remote-ssh-state.json"
@@ -1865,9 +1914,9 @@ function Invoke-Doctor {
     $sshCmd = "ssh -o ProxyCommand=`"cloudflared access ssh --hostname $remoteSshHost`" $targetPart"
   }
   if ($remoteSshRunning -and $remoteSshHost) {
-    & $addCheck "remote_ssh_tunnel" "services" "pass" "PhotoBooth-RemoteSSH 24/7 ออนไลน์แล้ว" $sshCmd ""
+    & $addCheck "remote_ssh_tunnel" "services" "pass" "PhotoBooth-RemoteSSH 24/7 online" $sshCmd ""
   } else {
-    & $addCheck "remote_ssh_tunnel" "services" "fail" "PhotoBooth-RemoteSSH 24/7 ยังไม่ออนไลน์" "ไม่พบ live hostname ใน remote-ssh-state.json" "รัน Setup-OneClick.bat (Run as Administrator) เพื่อลงทะเบียนและสตาร์ตงาน PhotoBooth-RemoteSSH"
+    & $addCheck "remote_ssh_tunnel" "services" "fail" "PhotoBooth-RemoteSSH 24/7 offline" "No live hostname in remote-ssh-state.json" "Run Setup-OneClick.bat (Admin) to register & start PhotoBooth-RemoteSSH"
   }
 
   # 6. Auto-Start Shortcut check
@@ -1875,9 +1924,9 @@ function Invoke-Doctor {
   $commonStartupDir = [Environment]::GetFolderPath("CommonStartup")
   $commonStartupLnk = if ($commonStartupDir) { Join-Path $commonStartupDir "PhotoBooth-Kiosk.lnk" } else { $null }
   if (($commonStartupLnk -and (Test-Path $commonStartupLnk)) -or (Test-Path $startupLnk)) {
-    & $addCheck "kiosk_autostart" "services" "pass" "Kiosk Auto-Start เปิดใช้งานอยู่" "" ""
+    & $addCheck "kiosk_autostart" "services" "pass" "Kiosk Auto-Start enabled" "" ""
   } else {
-    & $addCheck "kiosk_autostart" "services" "warn" "Kiosk Auto-Start ยังไม่ได้เปิดใช้งาน" "" "ดับเบิลคลิก Setup-OneClick.bat หรือ Install-AutoStart.bat"
+    & $addCheck "kiosk_autostart" "services" "warn" "Kiosk Auto-Start not enabled" "" "Double-click Setup-OneClick.bat or Install-AutoStart.bat"
   }
 
   # Actionable Scorecard Summary
@@ -1895,7 +1944,7 @@ function Invoke-Doctor {
   foreach ($item in $checks) {
     if ($item.status -ne "pass" -and $item.fixHint) {
       Write-Host "  -> [$($item.status.ToUpper())] $($item.title)" -ForegroundColor $(if ($item.status -eq "fail") { "Red" } else { "Yellow" })
-      Write-Host "     วิธีแก้: $($item.fixHint)" -ForegroundColor Gray
+      Write-Host "     Fix: $($item.fixHint)" -ForegroundColor Gray
     }
   }
 
@@ -2229,6 +2278,19 @@ function Invoke-Update {
           }
         }
         Get-ChildItem $RepoRoot -Recurse -File -Include *.bat,*.ps1 -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+
+        # Safe OTA refresh of PhotoBooth-RemoteSSH ONLY when Port 22 is closed (zero active SSH sessions)
+        if (-not (Test-LocalSshPort22)) {
+          try {
+            $sshTask = Get-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+            if ($sshTask) {
+              Stop-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+              Start-Sleep -Milliseconds 800
+              Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+              Write-Info "Refreshed PhotoBooth-RemoteSSH watchdog to apply updated remote-ssh-tunnel.ps1 (Port 22 was closed)"
+            }
+          } catch {}
+        }
 
         Send-OtaProgress -Status "restarting" -ReleaseId $rel.id -Version $rel.version -Progress 90 -Message "กำลังรีสตาร์ตโปรแกรม & ทดสอบสุขภาพ (15 วินาที)..."
         Write-Info "กำลังทดสอบสตาร์ตเวอร์ชันใหม่ (Health Verification 15 วินาที)..."
@@ -2582,9 +2644,9 @@ function Ensure-DigiCamControlRunning($envMap) {
 }
 
 function Ensure-WindowsKioskStabilityTuning {
-  Write-Section "ปรับแต่ง Windows Power & USB Stability (กันกล้อง DSLR / ปริ้นเตอร์หลุด)"
+  Write-Section "Windows Power & USB Stability Tuning (prevent DSLR / printer sleep)"
   if (-not (Test-IsAdministrator)) {
-    Write-Warn "ข้ามการปรับ Power Plan / USB Selective Suspend (ต้องใช้สิทธิ์ Administrator)"
+    Write-Warn "Skipping Power Plan / USB Selective Suspend tuning (requires Administrator)"
     return
   }
   $prevEap = $ErrorActionPreference
@@ -2603,9 +2665,9 @@ function Ensure-WindowsKioskStabilityTuning {
     & powercfg.exe /setacvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0 2>$null | Out-Null
     & powercfg.exe /setdcvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0 2>$null | Out-Null
     & powercfg.exe /setactive SCHEME_CURRENT 2>$null | Out-Null
-    Write-Ok "ตั้งค่า High Performance + ปิด Sleep/Hibernate/Disk spin-down + ปิด USB Selective Suspend เรียบร้อยแล้ว"
+    Write-Ok "Configured High Performance power plan, disabled Sleep/Hibernate/Disk spin-down, and disabled USB Selective Suspend"
   } catch {
-    Write-Warn "ปรับแต่ง Power Plan / USB มีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "Power Plan / USB tuning warning: $($_.Exception.Message)"
   } finally {
     $ErrorActionPreference = $prevEap
   }
@@ -2613,7 +2675,7 @@ function Ensure-WindowsKioskStabilityTuning {
 
 function Invoke-CleanupConflicts {
   param([switch]$Approve)
-  Write-Section "ตรวจสอบและปิดโปรแกรมแย่งพอร์ตกล้อง (Whitelisted Conflict Cleanup)"
+  Write-Section "Whitelisted Camera Conflict Cleanup"
 
   # Strict allowlist ONLY — NEVER close unrelated Windows/system/user processes!
   $allowedProcessNames = @(
@@ -2675,10 +2737,10 @@ function Invoke-CleanupConflicts {
   }
 
   if ($foundProcs.Count -eq 0 -and $foundStartup.Count -eq 0) {
-    Write-Ok "ไม่พบโปรแกรมแย่งพอร์ตกล้อง (LumaBooth/dslrBooth/EOSUtility/Lightroom/CaptureOne/Teams) กำลังทำงานหรืออยู่ใน Startup"
+    Write-Ok "No conflicting camera apps running or in Startup (LumaBooth/dslrBooth/EOSUtility/Lightroom/CaptureOne/Teams)"
     $resClean = @{
       ok      = $true
-      summary = "ไม่พบโปรแกรมแย่งพอร์ตกล้องกำลังทำงานอยู่"
+      summary = "No conflicting camera apps detected"
       details = @{ closedProcesses = @(); disabledStartup = @(); backupFile = $backupFile }
     } | ConvertTo-Json -Depth 5 -Compress
     Write-BootstrapLine "__PB_CMD_RESULT__:$resClean"
@@ -2687,13 +2749,13 @@ function Invoke-CleanupConflicts {
 
   $procSummary = ($foundProcs | ForEach-Object { "$($_.Name) PID $($_.Id)" }) -join ", "
   $startupSummary = ($foundStartup | ForEach-Object { "$($_.hive)\$($_.valueName)" }) -join ", "
-  if ($procSummary) { Write-Warn "พบโปรแกรมแย่งพอร์ตกล้องกำลังทำงาน: $procSummary" }
-  if ($startupSummary) { Write-Warn "พบรายการเปิดอัตโนมัติ (Startup) ของโปรแกรมแย่งกล้อง: $startupSummary" }
+  if ($procSummary) { Write-Warn "Conflicting camera app(s) running: $procSummary" }
+  if ($startupSummary) { Write-Warn "Conflicting auto-start entries found: $startupSummary" }
 
   $shouldProceed = [bool]($Approve -or $AutoApprove)
   if (-not $shouldProceed) {
     if ($NonInteractive) {
-      Write-Info "ข้ามการปิดโปรแกรมแย่งกล้องในโหมด NonInteractive (ต้องยืนยันด้วย -AutoApprove)"
+      Write-Info "Skipping conflict cleanup in NonInteractive mode (requires -AutoApprove)"
       return $false
     }
     $label = if ($procSummary) { $procSummary } else { $startupSummary }
@@ -2702,10 +2764,10 @@ function Invoke-CleanupConflicts {
   }
 
   if (-not $shouldProceed) {
-    Write-Info "ผู้ใช้เลือกไม่ปิดโปรแกรมแย่งกล้อง — คงการทำงานเดิมไว้"
+    Write-Info "User skipped conflict cleanup - leaving apps running"
     $resSkip = @{
       ok      = $true
-      summary = "ผู้ใช้ยกเลิกการปิดโปรแกรมแย่งกล้อง"
+      summary = "Conflict cleanup skipped by user"
       details = @{ skipped = $true; detectedProcesses = $procSummary }
     } | ConvertTo-Json -Depth 5 -Compress
     Write-BootstrapLine "__PB_CMD_RESULT__:$resSkip"
@@ -2729,9 +2791,9 @@ function Invoke-CleanupConflicts {
         Stop-Process -Id $item.Id -Force -ErrorAction SilentlyContinue
       }
       $closedList.Add("$($item.Name) (PID $($item.Id))")
-      Write-Ok "ปิดโปรแกรม $($item.Name) (PID $($item.Id)) เรียบร้อยแล้ว"
+      Write-Ok "Closed $($item.Name) (PID $($item.Id))"
     } catch {
-      Write-Warn "ปิดโปรแกรม $($item.Name) (PID $($item.Id)) ไม่สำเร็จ: $($_.Exception.Message)"
+      Write-Warn "Failed to close $($item.Name) (PID $($item.Id)): $($_.Exception.Message)"
     }
   }
 
@@ -2765,19 +2827,19 @@ function Invoke-CleanupConflicts {
         entries   = @($existingEntries)
       }
       Write-Utf8NoBom $backupFile ($backupObj | ConvertTo-Json -Depth 6)
-      Write-Ok "สำรองรายการ Startup เดิมไว้ที่ $backupFile เรียบร้อยแล้ว (กู้คืนได้ 100%)"
+      Write-Ok "Backed up startup entries to $backupFile (100% reversible)"
 
       foreach ($s in $foundStartup) {
         try {
           Remove-ItemProperty -Path $s.keyPath -Name $s.valueName -ErrorAction Stop
           $disabledList.Add("$($s.hive)\$($s.valueName)")
-          Write-Ok "ปิด Auto-Start ของ $($s.valueName) ($($s.hive)) เรียบร้อยแล้ว"
+          Write-Ok "Disabled auto-start entry $($s.valueName) ($($s.hive))"
         } catch {
-          Write-Warn "ไม่สามารถลบ Startup $($s.hive)\$($s.valueName) ได้ (HKLM ต้องใช้สิทธิ์ Admin): $($_.Exception.Message)"
+          Write-Warn "Could not remove startup $($s.hive)\$($s.valueName) (HKLM requires Admin): $($_.Exception.Message)"
         }
       }
     } catch {
-      Write-Warn "สำรองรายการ Startup ไม่สำเร็จ — ยกเลิกการลบ Startup เพื่อความปลอดภัย: $($_.Exception.Message)"
+      Write-Warn "Startup backup failed - aborting startup removal for safety: $($_.Exception.Message)"
     }
   }
 
@@ -2795,7 +2857,7 @@ function Invoke-CleanupConflicts {
     $dccOk = Ensure-DigiCamControlRunning $envMap
   }
 
-  $sumText = "ปิดโปรแกรมแย่งกล้อง $($closedList.Count) ตัว, ปิด Startup $($disabledList.Count) รายการ" + $(if ($dccOk) { " (digiCamControl 5513 พร้อมใช้งาน)" } else { "" })
+  $sumText = "Closed $($closedList.Count) conflict process(es), disabled $($disabledList.Count) startup entry(ies)" + $(if ($dccOk) { " (digiCamControl 5513 ready)" } else { "" })
   Write-Ok $sumText
   $resPayload = @{
     ok      = $true
@@ -2813,32 +2875,67 @@ function Invoke-CleanupConflicts {
 }
 
 function Invoke-RepairSsh {
-  Write-Section "ซ่อมแซม OpenSSH Server (พอร์ต 22) และ PhotoBooth-RemoteSSH อัตโนมัติ"
+  Write-Section "Auto-Repair OpenSSH Server (Port 22) & PhotoBooth-RemoteSSH"
+  $isAdmin = Test-IsAdministrator
   $ok = $false
   $errText = ""
-  try {
-    $ok = [bool](Ensure-WindowsOpenSsh)
-  } catch {
-    $errText = $_.Exception.Message
-    Write-Warn "Ensure-WindowsOpenSsh มีคำเตือน: $errText"
-  }
+  $delegatedInfo = $null
 
-  # Restart PhotoBooth-RemoteSSH task if registered so Cloudflare tunnel reconnects to healthy port 22
-  try {
-    $task = Get-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
-    if ($task) {
-      Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+  if ($isAdmin) {
+    try {
+      $ok = [bool](Ensure-WindowsOpenSsh)
+    } catch {
+      $errText = $_.Exception.Message
+      Write-Warn "Ensure-WindowsOpenSsh warning: $errText"
     }
-  } catch {}
+    # Restart PhotoBooth-RemoteSSH task if registered so Cloudflare tunnel reconnects to healthy port 22
+    try {
+      $task = Get-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+      if ($task) {
+        Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH" -ErrorAction SilentlyContinue
+      }
+    } catch {}
+  } else {
+    # Booth Bridge often runs as a standard (non-elevated) user, while PhotoBooth-RemoteSSH runs as NT AUTHORITY\SYSTEM.
+    # Delegate repair to the SYSTEM watchdog via data\bridge\repair-ssh.trigger and wait up to 20s for repair-ssh-result.json.
+    $envMap = Parse-EnvFile $EnvFile
+    $dataDir = Resolve-BridgeDataDir -EnvMap $envMap
+    if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+    $triggerFile = Join-Path $dataDir "repair-ssh.trigger"
+    $resultFile = Join-Path $dataDir "repair-ssh-result.json"
+    Remove-Item -Path $resultFile -Force -ErrorAction SilentlyContinue
+    Write-Utf8NoBom $triggerFile ((Get-Date).ToUniversalTime().ToString("o"))
+    Write-Info "Running without Administrator - delegated OpenSSH repair to PhotoBooth-RemoteSSH (SYSTEM) via $triggerFile"
+
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+      if (Test-Path $resultFile) {
+        try {
+          $delegatedInfo = Get-Content -Path $resultFile -Raw -Encoding UTF8 | ConvertFrom-Json
+          break
+        } catch {}
+      }
+      Start-Sleep -Milliseconds 600
+    }
+    if (-not $delegatedInfo) {
+      $errText = "Booth Bridge has no Administrator rights and PhotoBooth-RemoteSSH did not process trigger within 20s (run Setup-OneClick.bat as Administrator once on booth PC)"
+    } elseif ($delegatedInfo.ok) {
+      $ok = $true
+    } elseif (-not $delegatedInfo.isAdmin) {
+      $errText = "PhotoBooth-RemoteSSH is running without Administrator privileges - run Setup-OneClick.bat as Administrator once on booth PC to enable SYSTEM + Port 22"
+    } elseif ($delegatedInfo.error) {
+      $errText = [string]$delegatedInfo.error
+    }
+  }
 
   $finalState = Get-OpenSshInstallationState
   $port22 = Test-LocalSshPort22
   $repaired = [bool]($finalState.ServiceStatus -eq "Running" -and $port22)
   $errSuffix = if ($errText) { ", $errText" } else { "" }
   $sumText = if ($repaired) {
-    "ซ่อม OpenSSH Server สำเร็จ: sshd Running + Port 22 LISTENING ($($finalState.ServiceBinPath))"
+    "OpenSSH repaired: sshd Running + Port 22 LISTENING ($($finalState.ServiceBinPath))"
   } else {
-    "OpenSSH Server ยังไม่พร้อม (Status=$($finalState.ServiceStatus), Port22=$port22$errSuffix)"
+    "OpenSSH not ready (Status=$($finalState.ServiceStatus), Port22=$port22$errSuffix)"
   }
   if ($repaired) { Write-Ok $sumText } else { Write-Warn $sumText }
 
@@ -2846,6 +2943,8 @@ function Invoke-RepairSsh {
     ok      = $repaired
     summary = $sumText
     details = @{
+      isAdmin         = $isAdmin
+      delegated       = [bool](-not $isAdmin)
       serviceStatus   = $finalState.ServiceStatus
       serviceBinPath  = $finalState.ServiceBinPath
       port22Listening = $port22
@@ -2857,7 +2956,7 @@ function Invoke-RepairSsh {
 }
 
 function Invoke-RestartKiosk {
-  Write-Section "รีสตาร์ต Booth Bridge และหน้าจอ Kiosk (คง PhotoBooth-RemoteSSH 24/7 ไว้)"
+  Write-Section "Restarting Booth Bridge & Kiosk (preserving PhotoBooth-RemoteSSH 24/7)"
   Invoke-StopAll
   Start-Sleep -Seconds 2
   $startBat = Join-Path $RepoRoot "Start-PhotoBooth.bat"
@@ -2869,7 +2968,7 @@ function Invoke-RestartKiosk {
   }
   $resPayload = @{
     ok      = $true
-    summary = "สั่งรีสตาร์ต Booth Bridge และหน้าจอ Kiosk เรียบร้อยแล้ว (PhotoBooth-RemoteSSH ยังทำงานปกติ)"
+    summary = "Restarted Booth Bridge and Kiosk (PhotoBooth-RemoteSSH 24/7 preserved)"
     details = @{ preservedRemoteSsh = $true }
   } | ConvertTo-Json -Depth 4 -Compress
   Write-BootstrapLine "__PB_CMD_RESULT__:$resPayload"
@@ -2877,11 +2976,11 @@ function Invoke-RestartKiosk {
 }
 
 function Invoke-ProvisionAll {
-  Write-Section "Photo Booth Studio — One-Click ProvisionAll (ติดตั้งครบทุกบริการแบบ Idempotent)"
+  Write-Section "Photo Booth Studio - One-Click ProvisionAll (Idempotent)"
 
   # Self-elevate once via UAC if invoked directly (e.g. double-clicking Setup-OneClick.bat) without Administrator rights
   if (-not (Test-IsAdministrator) -and -not $NonInteractive) {
-    Write-Info "กำลังขอสิทธิ์ Administrator (UAC) เพื่อให้ติดตั้ง OpenSSH Server, Firewall 22, digiCamControl, Remote SSH และ Power/USB Tuning ได้ครบ..."
+    Write-Info "Requesting Administrator privileges (UAC) for OpenSSH, Firewall 22, digiCamControl, Remote SSH, and Power/USB tuning..."
     $uacHandoff = $null
     try {
       $selfScript = Join-Path $RepoRoot "scripts\windows-bootstrap.ps1"
@@ -2906,9 +3005,9 @@ function Invoke-ProvisionAll {
       if ($p -and $p.ExitCode -eq 0) {
         return
       }
-      Write-Warn "การรันสิทธิ์ Administrator จบด้วย exit code $(if ($p) { $p.ExitCode } else { -1 }) — จะทำต่อเท่าที่สิทธิ์ผู้ใช้ปัจจุบันทำได้"
+      Write-Warn "Elevated run exited with code $(if ($p) { $p.ExitCode } else { -1 }) - continuing with current privileges"
     } catch {
-      Write-Warn "ไม่ได้รับสิทธิ์ UAC ($($_.Exception.Message)) — จะทำต่อในโหมดผู้ใช้ปกติ (sshd/Firewall/USB tuning ต้องใช้ Admin)"
+      Write-Warn "UAC elevation declined ($($_.Exception.Message)) - continuing as standard user (sshd/Firewall/USB tuning require Admin)"
     } finally {
       if ($uacHandoff -and (Test-Path $uacHandoff)) {
         Remove-Item $uacHandoff -Force -ErrorAction SilentlyContinue
@@ -2924,7 +3023,7 @@ function Invoke-ProvisionAll {
   try {
     Ensure-BridgeAndKioskReady
   } catch {
-    Write-Warn "ตรวจสอบ Bridge/Kiosk bundle มีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "Bridge/Kiosk bundle check warning: $($_.Exception.Message)"
   }
   $envMap = Parse-EnvFile $EnvFile
   if ((-not (Test-Path $EnvFile)) -or (-not $envMap["BOOTH_ID"]) -or (-not $envMap["BOOTH_TOKEN"])) {
@@ -2947,21 +3046,21 @@ KIOSK_SCALE_FACTOR=
 BOOTH_BUNDLE_URL=
 "@
       Write-Utf8NoBom $EnvFile $envContent
-      Write-Ok "สร้างไฟล์ .env.agent จากค่า environment เรียบร้อยแล้ว (UTF-8 without BOM)"
+      Write-Ok "Created .env.agent from environment handoff (UTF-8 without BOM)"
       $envMap = Parse-EnvFile $EnvFile
     } elseif (-not $NonInteractive) {
       Run-EnvWizard
       $envMap = Parse-EnvFile $EnvFile
     }
   } else {
-    Write-Ok "พบไฟล์ .env.agent เดิมที่สมบูรณ์อยู่แล้ว (BOOTH_ID=$($envMap['BOOTH_ID'])) — คงค่าเดิมไว้"
+    Write-Ok "Existing .env.agent is valid (BOOTH_ID=$($envMap['BOOTH_ID'])) - preserved"
   }
 
   # Step 2: OpenSSH Server (sshd) + Firewall 22 + Support SSH Public Keys + Active TCP 22 verification
   try {
     Ensure-WindowsOpenSsh | Out-Null
   } catch {
-    Write-Warn "ติดตั้ง/ซ่อม OpenSSH Server มีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "OpenSSH Server setup warning: $($_.Exception.Message)"
   }
 
   # Step 3: digiCamControl Auto-Install + settings.xml (5513 + StartMinimized) + launch & verify HTTP 200
@@ -2969,14 +3068,14 @@ BOOTH_BUNDLE_URL=
     Ensure-DigiCamControlInstalled | Out-Null
     Ensure-DigiCamControlRunning $envMap | Out-Null
   } catch {
-    Write-Warn "ติดตั้ง/เปิด digiCamControl มีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "digiCamControl setup warning: $($_.Exception.Message)"
   }
 
   # Step 4: Independent 24/7 Remote SSH Tunnel Watchdog (cloudflared + PhotoBooth-RemoteSSH task)
   try {
     Invoke-InstallRemoteSsh
   } catch {
-    Write-Warn "ติดตั้ง PhotoBooth-RemoteSSH มีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "PhotoBooth-RemoteSSH setup warning: $($_.Exception.Message)"
   }
 
   # Step 5: Windows Power Plan / USB Selective Suspend Stability Tuning + Kiosk Auto-Start
@@ -2984,21 +3083,21 @@ BOOTH_BUNDLE_URL=
   try {
     Invoke-InstallAutoStart -ForceEnable -SkipRemoteSsh
   } catch {
-    Write-Warn "ตั้งค่า Kiosk Auto-Start มีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "Kiosk Auto-Start setup warning: $($_.Exception.Message)"
   }
 
   # Step 5b: Interactive whitelisted camera-conflict cleanup (asks confirmation before closing LumaBooth/dslrBooth/etc.)
   try {
     Invoke-CleanupConflicts | Out-Null
   } catch {
-    Write-Warn "ตรวจ/ปิดโปรแกรมแย่งกล้องมีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "Camera conflict cleanup warning: $($_.Exception.Message)"
   }
 
   # Step 6: Full-System Hardware & Readiness Audit (Scorecard + JSON report to Central)
   try {
     Invoke-Doctor -Source "provision_all" | Out-Null
   } catch {
-    Write-Warn "รัน Doctor ท้ายการติดตั้งมีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "Doctor audit warning: $($_.Exception.Message)"
   }
 }
 

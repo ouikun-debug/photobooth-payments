@@ -472,4 +472,111 @@ test('windows-bootstrap.ps1 OpenSSH MSI-1603 guard, StartPending recovery, dupli
   assert.match(bootstrapSrc, /"CleanupConflicts"\s*\{\s*Invoke-CleanupConflicts -Approve:\$AutoApprove\s*\}/);
   assert.match(bootstrapSrc, /"RepairSsh"\s*\{\s*Invoke-RepairSsh\s*\}/);
   assert.match(bootstrapSrc, /"RestartKiosk"\s*\{\s*Invoke-RestartKiosk\s*\}/);
+
+  // 6. SYSTEM delegation via repair-ssh.trigger + LocalSystem service account + safe OTA RemoteSSH refresh when port 22 closed
+  assert.match(
+    bootstrapSrc,
+    /function Invoke-RepairSsh[\s\S]*?repair-ssh\.trigger[\s\S]*?repair-ssh-result\.json/,
+  );
+  assert.match(bootstrapSrc, /sc\.exe config sshd[\s\S]*?obj= LocalSystem/);
+  assert.match(
+    bootstrapSrc,
+    /if \(-not \(Test-LocalSshPort22\)\)[\s\S]*?Stop-ScheduledTask -TaskName "PhotoBooth-RemoteSSH"[\s\S]*?Start-ScheduledTask -TaskName "PhotoBooth-RemoteSSH"/,
+  );
+});
+
+test('remote-ssh-tunnel.ps1 SYSTEM self-heal, InnerException diagnostics, trigger handoff, and Admin UI live polling invariants', () => {
+  const tunnelPath = path.join(process.cwd(), 'scripts', 'remote-ssh-tunnel.ps1');
+  const tunnelSrc = fs.readFileSync(tunnelPath, 'utf8');
+
+  assert.match(tunnelSrc, /function Test-IsAdministrator/);
+  assert.match(tunnelSrc, /function Get-SshdDiagnosticDetail[\s\S]*?InnerException[\s\S]*?Win32_Service/);
+  assert.match(
+    tunnelSrc,
+    /function Repair-SshdAsSystem[\s\S]*?sc\.exe config sshd[\s\S]*?obj= LocalSystem[\s\S]*?NT SERVICE\\sshd/,
+  );
+  assert.match(tunnelSrc, /repair-ssh\.trigger/);
+  assert.match(tunnelSrc, /repair-ssh-result\.json/);
+  assert.match(
+    tunnelSrc,
+    /Test-Path \$repairTriggerFile[\s\S]*?Ensure-SshdRunning -ForceRepair[\s\S]*?\$repairResultFile/,
+  );
+  assert.match(tunnelSrc, /if \(-not \$isAdmin\)[\s\S]*?Setup-OneClick\.bat/);
+  assert.match(tunnelSrc, /-not \(Test-LocalSshPort22\)[\s\S]*?Detected updated remote-ssh-tunnel\.ps1/);
+
+  // RemoteRemediationBar must NOT freeze on stale queued localCmd via createdAt >= comparison, and must auto-poll while pending
+  const barPath = path.join(process.cwd(), 'web', 'admin', 'src', 'components', 'RemoteRemediationBar.tsx');
+  const barSrc = fs.readFileSync(barPath, 'utf8');
+  assert.match(barSrc, /export function selectLatestRemoteCommand/);
+  assert.doesNotMatch(
+    barSrc,
+    /Date\.parse\(localCmd\.createdAt\) >= Date\.parse\(latestCommand\.createdAt\)/,
+  );
+  assert.match(barSrc, /remote-commands\?limit=5/);
+  assert.match(barSrc, /onCommandCompleted/);
+});
+
+test('POST /api/booths/:boothId/remote-access preserves rich 360-char sshd diagnostic errors without touching last_seen_at', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-remote-access-err-'));
+  const db = openDatabase(':memory:');
+  const mediaStore = createMediaStore(path.join(tmpDir, 'media'));
+  const alertEngine = createAlertEngine({ db });
+  const app = createApp({
+    db,
+    stripe: { paymentIntents: {}, webhooks: { constructEvent: () => ({}) } },
+    mediaStore,
+    mailer: { isConfigured: false, async sendDownloadEmail() {}, close() {} },
+    alertEngine,
+    config: {
+      nodeEnv: 'test',
+      publicBaseUrl: 'https://photobooth.example.com',
+      webhookSecret: 'whsec_remote_diag_test',
+      adminToken: ADMIN_TOKEN,
+      enableRateLimit: false,
+      secureCookie: false,
+    },
+  });
+  const { server, baseUrl } = await startServer(app);
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' };
+
+  try {
+    const created = await (
+      await fetch(`${baseUrl}/api/admin/booths`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ id: 'diag-booth', name: 'Diag Booth' }),
+      })
+    ).json();
+    const boothToken = created.deviceToken;
+
+    const longDiag =
+      "sshd: Stopped (PhotoBooth-RemoteSSH running without Administrator as 'LHOB PHON' - run Setup-OneClick.bat as Admin once on booth) [Access is denied | StartMode=Manual, Account=LocalSystem, Exe=C:\\Windows\\System32\\OpenSSH\\sshd.exe (exists=True) | extra=" +
+      'x'.repeat(200) +
+      ']';
+
+    const res = await fetch(`${baseUrl}/api/booths/diag-booth/remote-access`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boothToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        running: true,
+        mode: 'quick',
+        remoteUrl: 'https://diag-test-tunnel.trycloudflare.com',
+        sshdStatus: 'Error',
+        sshUser: 'LHOB PHON',
+        error: longDiag,
+      }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.cloudflareTunnel.error.length, 360);
+    assert.match(data.cloudflareTunnel.error, /Access is denied/);
+    assert.match(data.cloudflareTunnel.error, /Setup-OneClick\.bat/);
+
+    const row = db.prepare(`SELECT last_seen_at FROM booths WHERE id = 'diag-booth'`).get();
+    assert.equal(row.last_seen_at, null);
+  } finally {
+    server.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

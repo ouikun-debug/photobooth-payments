@@ -165,7 +165,7 @@ export function createBoothRouter({
         : null;
     const sshUser = sanitizeCfSshUser(body.sshUser ?? body.remoteSshUser ?? body.windowsUsername);
     const error =
-      typeof body.error === 'string' && body.error.trim() ? body.error.trim().slice(0, 200) : null;
+      typeof body.error === 'string' && body.error.trim() ? body.error.trim().slice(0, 360) : null;
     const updatedAt =
       typeof body.updatedAt === 'string' && body.updatedAt.trim()
         ? body.updatedAt.trim().slice(0, 40)
@@ -339,7 +339,7 @@ export function createBoothRouter({
           serviceStatus:
             typeof rawCf.serviceStatus === 'string' ? rawCf.serviceStatus.trim().slice(0, 32) : null,
           error:
-            typeof rawCf.error === 'string' && rawCf.error.trim() ? rawCf.error.trim().slice(0, 200) : null,
+            typeof rawCf.error === 'string' && rawCf.error.trim() ? rawCf.error.trim().slice(0, 360) : null,
           updatedAt: typeof rawCf.updatedAt === 'string' ? rawCf.updatedAt.slice(0, 40) : nowIso(),
         }
       : undefined;

@@ -351,7 +351,15 @@ export function BoothsBrandingTab({ role }: { role: AuthRole }) {
                   latestCommand={b.latestRemoteCommand}
                   lastDiagnostics={b.hardwareStatus?.lastDiagnostics}
                   onCommandQueued={() => {
-                    setNotice(`ส่งคำสั่งซ่อมบำรุงไปยังเครื่อง ${b.name} เรียบร้อยแล้ว (รอตู้รับคำสั่งในรอบ Heartbeat ถัดไป)`);
+                    setNotice(`ส่งคำสั่งซ่อมบำรุงไปยังเครื่อง ${b.name} เรียบร้อยแล้ว (กำลังติดตามสถานะอัตโนมัติ...)`);
+                    void loadAll();
+                  }}
+                  onCommandCompleted={(cmd) => {
+                    setNotice(
+                      cmd.status === 'succeeded'
+                        ? `คำสั่งซ่อมบำรุงเครื่อง ${b.name} สำเร็จแล้ว${cmd.summary ? `: ${cmd.summary}` : ''}`
+                        : `คำสั่งซ่อมบำรุงเครื่อง ${b.name} ไม่สำเร็จ${cmd.summary ? `: ${cmd.summary}` : ''}`,
+                    );
                     void loadAll();
                   }}
                 />
