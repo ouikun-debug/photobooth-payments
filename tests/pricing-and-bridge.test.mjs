@@ -1571,14 +1571,16 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   for (const psFile of [installPath, bootstrapPath, remoteSshPath]) {
     const src = fs.readFileSync(psFile, 'utf8');
     const definedFns = new Set([...src.matchAll(/^\s*function\s+([A-Za-z0-9_-]+)/gm)].map((m) => m[1]));
-    // Merge functions from dotsourced companions (OpenSSH SSOT healer)
-    if (src.includes('openssh-heal.ps1')) {
-      const healCompanion = path.join(path.dirname(psFile), 'openssh-heal.ps1');
-      if (fs.existsSync(healCompanion)) {
-        const companionSrc = fs.readFileSync(healCompanion, 'utf8');
-        for (const fn of companionSrc.matchAll(/^\s*function\s+([A-Za-z0-9_-]+)/gm)) {
-          definedFns.add(fn[1]);
-        }
+    // Merge functions from dotsourced companions (OpenSSH SSOT healer + policy helpers)
+    const companionNames = [];
+    if (src.includes('openssh-heal.ps1')) companionNames.push('openssh-heal.ps1');
+    if (src.includes('openssh-policy.ps1')) companionNames.push(path.join('lib', 'openssh-policy.ps1'));
+    for (const companionRel of companionNames) {
+      const companionPath = path.join(path.dirname(psFile), companionRel);
+      if (!fs.existsSync(companionPath)) continue;
+      const companionSrc = fs.readFileSync(companionPath, 'utf8');
+      for (const fn of companionSrc.matchAll(/^\s*function\s+([A-Za-z0-9_-]+)/gm)) {
+        definedFns.add(fn[1]);
       }
     }
     const invokedFns = new Set(

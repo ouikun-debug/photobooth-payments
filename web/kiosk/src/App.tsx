@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   ArrowLeft,
@@ -33,9 +33,16 @@ import type {
   SessionUploadResponse,
 } from '../../shared/types';
 import { CaptureStudio } from './components/CaptureStudio';
-import { TicketQrScanner } from './components/TicketQrScanner';
-import { LocalSetupModal } from './components/LocalSetupModal';
 import { OtaUpdatingModal } from './components/OtaUpdatingModal';
+
+const TicketQrScanner = lazy(async () => {
+  const mod = await import('./components/TicketQrScanner');
+  return { default: mod.TicketQrScanner };
+});
+const LocalSetupModal = lazy(async () => {
+  const mod = await import('./components/LocalSetupModal');
+  return { default: mod.LocalSetupModal };
+});
 import { FILTER_PRESETS, getFilterCss } from './utils/filters';
 import { createAnimatedGifDataUrl, formatFilmDateStamp, renderCompositeDataUrl } from './utils/composer';
 import { captureSecuritySnapshot } from './utils/securitySnapshot';
@@ -876,14 +883,18 @@ export default function App() {
         </div>
       )}
 
-      <LocalSetupModal
-        open={showLocalSetup}
-        onClose={() => setShowLocalSetup(false)}
-        onSaved={() => {
-          checkReadiness();
-          loadBootstrap();
-        }}
-      />
+      {showLocalSetup && (
+        <Suspense fallback={null}>
+          <LocalSetupModal
+            open={showLocalSetup}
+            onClose={() => setShowLocalSetup(false)}
+            onSaved={() => {
+              checkReadiness();
+              loadBootstrap();
+            }}
+          />
+        </Suspense>
+      )}
 
       {otaOverlayProgress && <OtaUpdatingModal otaProgress={otaOverlayProgress} />}
 
@@ -1580,7 +1591,9 @@ export default function App() {
 
                   {payTab === 'ticket' && (
                     <div style={{ display: 'grid', gap: 14, textAlign: 'center' }}>
-                      <TicketQrScanner onDetected={redeemTicketCode} />
+                      <Suspense fallback={<p style={{ opacity: 0.7 }}>กำลังโหลดสแกนเนอร์…</p>}>
+                        <TicketQrScanner onDetected={redeemTicketCode} />
+                      </Suspense>
                       <form
                         onSubmit={(e) => {
                           e.preventDefault();

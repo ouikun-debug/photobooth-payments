@@ -5,6 +5,7 @@ import { mergeBoothConfig, sanitizeSshPublicKeys } from '../defaults.mjs';
 import { getGlobalBoothConfig, nowIso, resolveBoothMaintenance } from '../db.mjs';
 import { calculateOrderPricing, validateTicketUsability, validateVoucherUsability } from '../pricing.mjs';
 import { sha256 } from '../auth.mjs';
+import { writeBoothStatus } from '../booth-status.mjs';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SAFE_CF_HOSTNAME_RE =
@@ -115,7 +116,7 @@ export function createBoothRouter({
   // --- Independent 24/7 Remote SSH Tunnel Watchdog Report ---
   // Mounted BEFORE requireBooth so it authenticates via BOOTH_ID + BOOTH_TOKEN WITHOUT
   // updating booths.last_seen_at or clearing booth_offline incidents when Bridge is down.
-  const updateRemoteAccessStatus = db.transaction((boothId, report) => {
+  const updateRemoteAccessStatus = (boothId, report) => {
     const row = db.prepare(`SELECT status_json FROM booths WHERE id = ?`).get(boothId);
     const currentStatus = parseJsonSafe(row?.status_json || '{}', {}) || {};
     const prevCf =
@@ -139,17 +140,17 @@ export function createBoothRouter({
       remoteUpdatedAt: report.updatedAt,
       serviceStatus: typeof prevCf.serviceStatus === 'string' ? prevCf.serviceStatus : null,
       error: report.error ?? null,
+      sshdError: report.error ?? (report.sshdStatus === 'Running' ? null : (prevCf.sshdError ?? null)),
+      tunnelError: typeof prevCf.tunnelError === 'string' ? prevCf.tunnelError : null,
+      ...(report.lastSshdHeal ? { lastSshdHeal: report.lastSshdHeal } : {}),
       updatedAt: typeof prevCf.updatedAt === 'string' ? prevCf.updatedAt : report.updatedAt,
     };
 
-    const nextStatus = {
-      ...currentStatus,
-      cloudflareTunnel: nextCf,
-    };
-
-    db.prepare(`UPDATE booths SET status_json = ? WHERE id = ?`).run(JSON.stringify(nextStatus), boothId);
-    return nextCf;
-  });
+    const nextStatus = writeBoothStatus(db, boothId, { cloudflareTunnel: nextCf }, 'remote-access', {
+      nowIso,
+    });
+    return nextStatus.cloudflareTunnel;
+  };
 
   router.post('/remote-access', boothAuth.requireBoothNoTouch || boothAuth.requireBooth, (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -173,6 +174,24 @@ export function createBoothRouter({
       typeof body.updatedAt === 'string' && body.updatedAt.trim()
         ? body.updatedAt.trim().slice(0, 40)
         : nowIso();
+    const lastSshdHeal =
+      body.lastSshdHeal && typeof body.lastSshdHeal === 'object'
+        ? {
+            ok: Boolean(body.lastSshdHeal.ok),
+            sshdMode:
+              typeof body.lastSshdHeal.sshdMode === 'string'
+                ? body.lastSshdHeal.sshdMode.slice(0, 32)
+                : sshdMode,
+            diagnosticError:
+              typeof body.lastSshdHeal.diagnosticError === 'string'
+                ? body.lastSshdHeal.diagnosticError.slice(0, 360)
+                : error,
+            scmEventIds: Array.isArray(body.lastSshdHeal.scmEventIds)
+              ? body.lastSshdHeal.scmEventIds.slice(0, 8).map((n) => Number(n) || 0)
+              : [],
+            updatedAt,
+          }
+        : null;
 
     const merged = updateRemoteAccessStatus(req.booth.id, {
       mode,
@@ -183,6 +202,7 @@ export function createBoothRouter({
       sshUser,
       error,
       updatedAt,
+      ...(lastSshdHeal ? { lastSshdHeal } : {}),
     });
 
     return res.json({
@@ -357,6 +377,44 @@ export function createBoothRouter({
                   prevCf.error.trim()
                 ? prevCf.error.trim().slice(0, 360)
                 : null,
+          tunnelError:
+            typeof rawCf.tunnelError === 'string' && rawCf.tunnelError.trim()
+              ? rawCf.tunnelError.trim().slice(0, 360)
+              : typeof prevCf?.tunnelError === 'string'
+                ? prevCf.tunnelError
+                : null,
+          sshdError:
+            typeof rawCf.sshdError === 'string' && rawCf.sshdError.trim()
+              ? rawCf.sshdError.trim().slice(0, 360)
+              : typeof rawCf.error === 'string' && rawCf.error.trim() && rawCf.remoteStandalone
+                ? rawCf.error.trim().slice(0, 360)
+                : typeof prevCf?.sshdError === 'string'
+                  ? prevCf.sshdError
+                  : null,
+          ...(rawCf.lastSshdHeal && typeof rawCf.lastSshdHeal === 'object'
+            ? {
+                lastSshdHeal: {
+                  ok: Boolean(rawCf.lastSshdHeal.ok),
+                  sshdMode:
+                    typeof rawCf.lastSshdHeal.sshdMode === 'string'
+                      ? rawCf.lastSshdHeal.sshdMode.slice(0, 32)
+                      : null,
+                  diagnosticError:
+                    typeof rawCf.lastSshdHeal.diagnosticError === 'string'
+                      ? rawCf.lastSshdHeal.diagnosticError.slice(0, 360)
+                      : null,
+                  scmEventIds: Array.isArray(rawCf.lastSshdHeal.scmEventIds)
+                    ? rawCf.lastSshdHeal.scmEventIds.slice(0, 8).map((n) => Number(n) || 0)
+                    : [],
+                  updatedAt:
+                    typeof rawCf.lastSshdHeal.updatedAt === 'string'
+                      ? rawCf.lastSshdHeal.updatedAt.slice(0, 40)
+                      : nowIso(),
+                },
+              }
+            : prevCf?.lastSshdHeal
+              ? { lastSshdHeal: prevCf.lastSshdHeal }
+              : {}),
           updatedAt: typeof rawCf.updatedAt === 'string' ? rawCf.updatedAt.slice(0, 40) : nowIso(),
         }
       : undefined;
@@ -425,8 +483,6 @@ export function createBoothRouter({
       ...(hardwareHealth ? { hardwareHealth } : {}),
       ...(hardwareInventory ? { hardwareInventory } : {}),
       ...(cloudflareTunnel ? { cloudflareTunnel } : {}),
-      // Preserve Doctor scorecard across heartbeats (never wipe lastDiagnostics)
-      ...(prevStatus.lastDiagnostics ? { lastDiagnostics: prevStatus.lastDiagnostics } : {}),
       updatedAt: nowIso(),
     });
 
@@ -613,16 +669,10 @@ export function createBoothRouter({
   });
 
   // --- Full-System Doctor / ProvisionAll Diagnostic Scorecard Ingestion ---
-  const saveDiagnosticsReport = db.transaction((boothId, report) => {
-    const row = db.prepare(`SELECT status_json FROM booths WHERE id = ?`).get(boothId);
-    const currentStatus = parseJsonSafe(row?.status_json || '{}', {}) || {};
-    const nextStatus = {
-      ...currentStatus,
-      lastDiagnostics: report,
-    };
-    db.prepare(`UPDATE booths SET status_json = ? WHERE id = ?`).run(JSON.stringify(nextStatus), boothId);
+  const saveDiagnosticsReport = (boothId, report) => {
+    writeBoothStatus(db, boothId, { lastDiagnostics: report }, 'diagnostics', { nowIso });
     return report;
-  });
+  };
 
   router.post('/diagnostics', (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};

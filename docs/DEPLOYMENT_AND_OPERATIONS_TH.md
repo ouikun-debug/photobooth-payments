@@ -149,6 +149,18 @@ ssh bsm "docker exec bsm-costing-nginx-1 nginx -t && docker exec bsm-costing-ngi
 
 # สำรองข้อมูลฐานข้อมูล SQLite และโฟลเดอร์รูป (สร้างไฟล์ .tar.gz เก็บไว้ที่ /root/backups)
 ssh bsm "mkdir -p /root/backups && docker run --rm -v photobooth-payments_photobooth-data:/data:ro -v /root/backups:/backup alpine tar -czf /backup/photobooth-\$(date +%F-%H%M).tar.gz -C /data ."
+
+### 3.4.1 Off-site encrypted backup design (v1.2.29+)
+
+Local `/root/backups` on the VPS is **not** disaster-recovery complete. Target design:
+
+1. **Nightly snapshot** (cron on VPS): freeze SQLite with `sqlite3 .backup` into a staging dir, then `tar` `photobooth.sqlite*` + `media/` + optional `admin_audit_log` export.
+2. **Encrypt before leave-host**: `age -r <backup-pubkey> -o photobooth-YYYYMMDD.tar.gz.age` (or `gpg --recipient`). Never ship plaintext off-box.
+3. **Off-site copy**: `rclone copy` / `aws s3 cp` to a second provider (B2/R2/S3) with object-lock or versioning enabled. Keep ≥14 daily + 4 weekly.
+4. **Restore drill (quarterly)**: decrypt → restore into a throwaway Docker volume → `PRAGMA integrity_check` + spot-check Admin login + one booth heartbeat row + one download token.
+5. **Audit trail**: privileged Admin writes append to `admin_audit_log` (migration v9). Export with backups; app code must never UPDATE/DELETE audit rows.
+
+Until off-site sync is automated, treat VPS disk failure as data-loss risk for guest media older than the last manual tar.
 ```
 
 ---

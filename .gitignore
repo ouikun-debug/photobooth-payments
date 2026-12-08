@@ -20,6 +20,8 @@ coverage/
 *.msi
 *.exe
 *.dmg
+# Exception: offline OpenSSH FoD/airgap packages required by Windows One-Click
+!vendor/OpenSSH/*.zip
 
 # Runtime data, media, SQLite & backups
 data/

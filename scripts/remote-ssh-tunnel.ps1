@@ -44,6 +44,10 @@ if (Test-Path $OpenSshHealPath) {
 } else {
   Write-Host "[WARN] openssh-heal.ps1 missing at $OpenSshHealPath"
 }
+$OpenSshPolicyPath = Join-Path $PSScriptRoot "lib\openssh-policy.ps1"
+if (Test-Path $OpenSshPolicyPath) {
+  . $OpenSshPolicyPath
+}
 
 function Ensure-Dir([string]$Path) {
   if ($Path -and -not (Test-Path $Path)) {
@@ -363,6 +367,7 @@ function Stop-StuckSshdProcess {
 }
 
 function Get-SshdDiagnosticDetail {
+  # Thin wrapper only — full CaptureDiag lives in openssh-heal.ps1 (SSOT). Prefer heal snapshot.
   param([object]$ExceptionObj = $null)
   $parts = New-Object System.Collections.Generic.List[string]
   try {
@@ -378,45 +383,19 @@ function Get-SshdDiagnosticDetail {
   } catch {}
 
   try {
-    $cim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-    if ($cim) {
-      $exe = ""
-      if ($cim.PathName) {
-        if ($cim.PathName -match '^"([^"]+)"') { $exe = $Matches[1] } else { $exe = ($cim.PathName -split "\s+")[0] }
-      }
-      $exeExists = ($exe -and (Test-Path $exe))
-      $parts.Add("StartMode=$($cim.StartMode), Account=$($cim.StartName), Exe=$exe (exists=$exeExists)")
-      if ($exeExists) {
-        $prevEap = $ErrorActionPreference
-        try {
-          $ErrorActionPreference = "Continue"
-          $cfgOut = (& $exe -t 2>&1 | Out-String).Trim()
-          if ($cfgOut) {
-            $oneLine = ($cfgOut -replace "\s+", " ").Trim()
-            $parts.Add("sshd -t: $oneLine")
-          }
-        } finally {
-          $ErrorActionPreference = $prevEap
-        }
+    $heal = Read-LastSshdHealReport -RepoRootHint $RepoRoot
+    if ($heal) {
+      if ($heal.diagnosticError) { $parts.Add([string]$heal.diagnosticError) }
+      if ($heal.sshdMode) { $parts.Add("sshdMode=$($heal.sshdMode)") }
+      if ($heal.scmEventIds -and $heal.scmEventIds.Count -gt 0) {
+        $parts.Add("SCM=" + (($heal.scmEventIds | ForEach-Object { "$_" }) -join ","))
       }
     }
   } catch {}
 
-  try {
-    $evts = @(Get-WinEvent -LogName "OpenSSH/Operational" -MaxEvents 3 -ErrorAction SilentlyContinue)
-    $evMsgs = New-Object System.Collections.Generic.List[string]
-    foreach ($ev in $evts) {
-      if ($ev -and $ev.Message) {
-        $m = ($ev.Message -replace "\s+", " ").Trim()
-        if ($m.Length -gt 120) { $m = $m.Substring(0, 120) }
-        $evMsgs.Add("[$($ev.Id)] $m")
-      }
-    }
-    if ($evMsgs.Count -gt 0) {
-      $parts.Add("Events: " + ($evMsgs -join "; "))
-    }
-  } catch {}
-
+  if ($parts.Count -eq 0) {
+    $parts.Add("sshd not ready (run openssh-heal / Repair OpenSSH)")
+  }
   $joined = ($parts -join " | ")
   if ($joined.Length -gt 340) { $joined = $joined.Substring(0, 340) }
   return $joined

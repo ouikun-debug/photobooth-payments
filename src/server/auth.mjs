@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { nowIso } from './db.mjs';
+import { writeBoothStatus } from './booth-status.mjs';
 
 export const ADMIN_COOKIE_NAME = 'pb_admin_session';
 
@@ -278,14 +279,11 @@ export function createBoothAuth(db, { lastSeenThrottleMs = 20_000 } = {}) {
     return next();
   }
 
-  function touchLastSeen(boothId, statusJson = null) {
+  function touchLastSeen(boothId, statusJson = null, { mergeSource = 'heartbeat' } = {}) {
     lastSeenCache.set(boothId, Date.now());
     if (statusJson !== null) {
-      db.prepare(`UPDATE booths SET last_seen_at = ?, status_json = ? WHERE id = ?`).run(
-        nowIso(),
-        JSON.stringify(statusJson),
-        boothId,
-      );
+      // Deep-merge SSOT: never replace the whole blob (preserves lastDiagnostics / inventory / errors)
+      writeBoothStatus(db, boothId, statusJson, mergeSource, { touchLastSeen: true, nowIso });
     } else {
       updateLastSeen.run(nowIso(), boothId);
     }

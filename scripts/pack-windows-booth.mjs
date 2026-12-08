@@ -71,6 +71,7 @@ const filesToCopy = [
   'scripts/windows-bootstrap.ps1',
   'scripts/remote-ssh-tunnel.ps1',
   'scripts/openssh-heal.ps1',
+  'scripts/lib/openssh-policy.ps1',
   'scripts/start-kiosk.ps1',
   'dist/kiosk',
   'src/bridge',
@@ -81,24 +82,16 @@ for (const item of filesToCopy) {
   copySafe(item);
 }
 
-// Optional offline OpenSSH ZIP for venues without GitHub/Windows FoD (place under vendor/OpenSSH/)
+// Offline OpenSSH ZIP (airgap) — require a real Win64 package, never README-only
 const vendorOpenSsh = path.join(repoRoot, 'vendor', 'OpenSSH');
-if (fs.existsSync(vendorOpenSsh)) {
-  copySafe('vendor/OpenSSH');
-  console.log('Included offline OpenSSH vendor bundle');
-} else {
-  fs.mkdirSync(path.join(bundleDir, 'vendor', 'OpenSSH'), { recursive: true });
-  fs.writeFileSync(
-    path.join(bundleDir, 'vendor', 'OpenSSH', 'README.txt'),
-    [
-      'Optional offline OpenSSH Server package for One-Click installs without GitHub/Windows FoD.',
-      'Place OpenSSH-Win64.zip and/or OpenSSH-ARM64.zip from PowerShell/Win32-OpenSSH releases here,',
-      'then re-run npm run pack:windows / release:publish.',
-      '',
-    ].join('\n'),
-    'utf8',
+const vendorWin64 = path.join(vendorOpenSsh, 'OpenSSH-Win64.zip');
+if (!fs.existsSync(vendorWin64) || fs.statSync(vendorWin64).size < 1_000_000) {
+  throw new Error(
+    'Missing vendor/OpenSSH/OpenSSH-Win64.zip (real offline package). Download from PowerShell/Win32-OpenSSH releases before pack:windows.',
   );
 }
+copySafe('vendor/OpenSSH');
+console.log('Included offline OpenSSH vendor bundle (OpenSSH-Win64.zip)');
 
 fs.writeFileSync(path.join(bundleDir, 'version.json'), `${JSON.stringify(versionInfo, null, 2)}\n`, 'utf8');
 

@@ -502,6 +502,34 @@ export function migrateDatabase(db) {
 
     runMigrationV8();
   }
+
+  if (currentVersion < 9) {
+    const runMigrationV9 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS admin_audit_log (
+          id TEXT PRIMARY KEY,
+          actor_role TEXT NOT NULL,
+          actor_owner_id TEXT REFERENCES owners(id) ON DELETE SET NULL,
+          actor_label TEXT NOT NULL DEFAULT '',
+          action TEXT NOT NULL,
+          resource_type TEXT NOT NULL DEFAULT 'unknown',
+          resource_id TEXT,
+          details_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_admin_audit_created
+          ON admin_audit_log(created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_admin_audit_resource
+          ON admin_audit_log(resource_type, resource_id, created_at DESC);
+      `);
+
+      db.pragma('user_version = 9');
+    });
+
+    runMigrationV9();
+  }
 }
 
 export const DEFAULT_EMERGENCY_MAINTENANCE = {

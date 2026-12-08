@@ -1631,6 +1631,8 @@ async function syncHeartbeat() {
           paperRemaining: printerHealth.paper?.remaining ?? null,
           paperCapacity: printerHealth.paper?.rollCapacity ?? null,
           queuedUploads: centralClient.queuedCount(),
+          uploadDeadLetter: centralClient.deadLetterCount?.() || 0,
+          uploadAuthHold: Boolean(centralClient.queueStats?.().authHold),
           diskFreeMb,
         },
         ...(latestHardwareReport ? { hardwareInventory: latestHardwareReport } : {}),

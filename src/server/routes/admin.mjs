@@ -11,6 +11,12 @@ import {
 } from '../defaults.mjs';
 import { getGlobalBoothConfig, nowIso, saveGlobalBoothConfig } from '../db.mjs';
 import { sha256, verifyPassword } from '../auth.mjs';
+import { writeAdminAudit, listAdminAudit } from '../audit-log.mjs';
+import {
+  isOwnerActor,
+  ownerScopeId as resolveOwnerScopeId,
+  canAccessOwnerResource,
+} from '../owner-scope.mjs';
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 
@@ -83,7 +89,27 @@ function isUniqueConstraintError(err) {
 export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, publicBaseUrl }) {
   const router = express.Router();
 
-  const isOwner = (req) => req.actor?.role === 'owner';
+  const isOwner = (req) => isOwnerActor(req);
+  const ownerScopeId = (req) => resolveOwnerScopeId(req);
+
+  router.get('/audit-log', (req, res) => {
+    const scope = ownerScopeId(req);
+    const limit = Number(req.query.limit || 50);
+    const rows = listAdminAudit(db, { limit, ownerId: scope });
+    return res.json({
+      entries: rows.map((r) => ({
+        id: r.id,
+        actorRole: r.actor_role,
+        actorOwnerId: r.actor_owner_id,
+        actorLabel: r.actor_label,
+        action: r.action,
+        resourceType: r.resource_type,
+        resourceId: r.resource_id,
+        details: parseJsonSafe(r.details_json, {}),
+        createdAt: r.created_at,
+      })),
+    });
+  });
 
   // --- Auth endpoints ---
   router.post('/login', loginLimiter, (req, res) => {
@@ -180,7 +206,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const status =
       typeof req.query.status === 'string' && req.query.status.trim() ? req.query.status.trim() : null;
     const q = typeof req.query.q === 'string' && req.query.q.trim() ? req.query.q.trim() : null;
-    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const ownerScopeId = resolveOwnerScopeId(req);
 
     const totalsWhere = ['COALESCE(o.paid_at, o.created_at) >= ?', 'COALESCE(o.paid_at, o.created_at) <= ?'];
     const totalsParams = [from, to];
@@ -585,7 +611,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   // --- Admin-only Security Snapshots (Opt-in PDPA audit viewer) ---
   router.get('/security-snapshots', (req, res) => {
-    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const ownerScopeId = resolveOwnerScopeId(req);
     const boothId =
       typeof req.query.boothId === 'string' && req.query.boothId.trim() ? req.query.boothId.trim() : null;
     const trigger =
@@ -627,7 +653,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   router.get('/security-snapshots/:id/image', (req, res) => {
-    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const ownerScopeId = resolveOwnerScopeId(req);
     const row = db
       .prepare(
         `SELECT ss.image_path, ss.expires_at, b.owner_id
@@ -652,7 +678,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   });
 
   router.delete('/security-snapshots/:id', (req, res) => {
-    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const ownerScopeId = resolveOwnerScopeId(req);
     const row = db
       .prepare(
         `SELECT ss.id, ss.image_path, b.owner_id
@@ -676,7 +702,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     const to = parseIsoParam(req.query.to, '9999-12-31T23:59:59.999Z');
     const boothId =
       typeof req.query.boothId === 'string' && req.query.boothId.trim() ? req.query.boothId.trim() : null;
-    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const ownerScopeId = resolveOwnerScopeId(req);
 
     const where = ['COALESCE(o.paid_at, o.created_at) >= ?', 'COALESCE(o.paid_at, o.created_at) <= ?'];
     const params = [from, to];
@@ -765,7 +791,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
          WHERE o.id = ?`,
       )
       .get(req.params.orderId);
-    if (!order || (isOwner(req) && order.booth_owner_id !== req.actor.ownerId)) {
+    if (!order || !canAccessOwnerResource(req, order.booth_owner_id)) {
       return res.status(404).json({ error: 'order_not_found' });
     }
     if (!['paid', 'paid_after_cancel'].includes(order.payment_status)) {
@@ -794,7 +820,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
          WHERE o.id = ?`,
       )
       .get(req.params.orderId);
-    if (!order || (isOwner(req) && order.booth_owner_id !== req.actor.ownerId)) {
+    if (!order || !canAccessOwnerResource(req, order.booth_owner_id)) {
       return res.status(404).json({ error: 'order_not_found' });
     }
 
@@ -838,7 +864,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   // --- Booth Management ---
   router.get('/booths', (req, res) => {
     const globalCfg = getGlobalBoothConfig(db);
-    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const ownerScopeId = resolveOwnerScopeId(req);
     const rows = ownerScopeId
       ? db
           .prepare(
@@ -937,6 +963,13 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       db.prepare(
         `INSERT INTO booths (id, name, location, token_hash, owner_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
       ).run(id, name.trim(), cleanLocation, sha256(token), resolvedOwnerId, nowIso());
+      writeAdminAudit(db, {
+        actor: req.actor,
+        action: 'booth.create',
+        resourceType: 'booth',
+        resourceId: id,
+        details: { name: name.trim(), ownerId: resolvedOwnerId },
+      });
       return res.status(201).json({
         id,
         name: name.trim(),
@@ -955,7 +988,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.patch('/booths/:id', (req, res) => {
     const booth = db.prepare(`SELECT * FROM booths WHERE id = ?`).get(req.params.id);
-    if (!booth || (isOwner(req) && booth.owner_id !== req.actor.ownerId)) {
+    if (!booth || !canAccessOwnerResource(req, booth.owner_id)) {
       return res.status(404).json({ error: 'booth_not_found' });
     }
 
@@ -1006,6 +1039,13 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     db.prepare(
       `UPDATE booths SET name = ?, location = ?, enabled = ?, release_channel = ?, owner_id = ?, config_json = ? WHERE id = ?`,
     ).run(name, location, enabled, releaseChannel, nextOwnerId, configJson, booth.id);
+    writeAdminAudit(db, {
+      actor: req.actor,
+      action: 'booth.update',
+      resourceType: 'booth',
+      resourceId: booth.id,
+      details: { name, enabled: Boolean(enabled), releaseChannel, ownerId: nextOwnerId },
+    });
     return res.json({
       ok: true,
       id: booth.id,
@@ -1019,11 +1059,18 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.post('/booths/:id/rotate-token', (req, res) => {
     const booth = db.prepare(`SELECT id, owner_id FROM booths WHERE id = ?`).get(req.params.id);
-    if (!booth || (isOwner(req) && booth.owner_id !== req.actor.ownerId)) {
+    if (!booth || !canAccessOwnerResource(req, booth.owner_id)) {
       return res.status(404).json({ error: 'booth_not_found' });
     }
     const token = crypto.randomBytes(32).toString('base64url');
     db.prepare(`UPDATE booths SET token_hash = ? WHERE id = ?`).run(sha256(token), booth.id);
+    writeAdminAudit(db, {
+      actor: req.actor,
+      action: 'booth.rotate_token',
+      resourceType: 'booth',
+      resourceId: booth.id,
+      details: { revokedPrevious: true },
+    });
     return res.json({
       id: booth.id,
       deviceToken: token,
@@ -1051,7 +1098,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.get('/booths/:id/remote-commands', (req, res) => {
     const booth = db.prepare(`SELECT id, owner_id FROM booths WHERE id = ?`).get(req.params.id);
-    if (!booth || (isOwner(req) && booth.owner_id !== req.actor.ownerId)) {
+    if (!booth || !canAccessOwnerResource(req, booth.owner_id)) {
       return res.status(404).json({ error: 'booth_not_found' });
     }
     const rows = db
@@ -1070,7 +1117,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.post('/booths/:id/remote-command', (req, res) => {
     const booth = db.prepare(`SELECT id, name, owner_id FROM booths WHERE id = ?`).get(req.params.id);
-    if (!booth || (isOwner(req) && booth.owner_id !== req.actor.ownerId)) {
+    if (!booth || !canAccessOwnerResource(req, booth.owner_id)) {
       return res.status(404).json({ error: 'booth_not_found' });
     }
 
@@ -1140,6 +1187,13 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       );
     });
     insertTx();
+    writeAdminAudit(db, {
+      actor: req.actor,
+      action: 'booth.remote_command',
+      resourceType: 'booth',
+      resourceId: booth.id,
+      details: { commandId: cmdId, command },
+    });
 
     const created = db.prepare(`SELECT * FROM booth_remote_commands WHERE id = ?`).get(cmdId);
     return res.status(201).json({
@@ -1150,7 +1204,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   // --- Frame Categories ---
   router.get('/categories', (req, res) => {
-    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const ownerScopeId = resolveOwnerScopeId(req);
     const rows = ownerScopeId
       ? db
           .prepare(
@@ -1235,7 +1289,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   router.patch('/categories/:id', (req, res) => {
     const existing = db.prepare(`SELECT * FROM frame_categories WHERE id = ?`).get(req.params.id);
     if (!existing) return res.status(404).json({ error: 'category_not_found' });
-    if (isOwner(req) && existing.owner_id !== req.actor.ownerId) {
+    if (!canAccessOwnerResource(req, existing.owner_id)) {
       return res.status(403).json({ error: 'forbidden' });
     }
 
@@ -1294,7 +1348,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
   router.delete('/categories/:id', (req, res) => {
     const existing = db.prepare(`SELECT * FROM frame_categories WHERE id = ?`).get(req.params.id);
     if (!existing) return res.status(404).json({ error: 'category_not_found' });
-    if (isOwner(req) && existing.owner_id !== req.actor.ownerId) {
+    if (!canAccessOwnerResource(req, existing.owner_id)) {
       return res.status(403).json({ error: 'forbidden' });
     }
     const hasOrders = db.prepare(`SELECT 1 FROM orders WHERE category_id = ? LIMIT 1`).get(existing.id);
@@ -1308,7 +1362,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   // --- Frames ---
   router.get('/frames', (req, res) => {
-    const ownerScopeId = isOwner(req) ? req.actor.ownerId : null;
+    const ownerScopeId = resolveOwnerScopeId(req);
     const rawRows = ownerScopeId
       ? db
           .prepare(
@@ -1383,7 +1437,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     }
     const category = db.prepare(`SELECT id, owner_id FROM frame_categories WHERE id = ?`).get(categoryId);
     if (!category) return res.status(400).json({ error: 'unknown_category' });
-    if (isOwner(req) && category.owner_id !== req.actor.ownerId) {
+    if (!canAccessOwnerResource(req, category.owner_id)) {
       return res.status(403).json({ error: 'forbidden' });
     }
     if (isOwner(req) && Array.isArray(boothIds) && boothIds.length > 0) {
@@ -1449,7 +1503,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       )
       .get(req.params.id);
     if (!existing) return res.status(404).json({ error: 'frame_not_found' });
-    if (isOwner(req) && existing.category_owner_id !== req.actor.ownerId) {
+    if (!canAccessOwnerResource(req, existing.category_owner_id)) {
       return res.status(403).json({ error: 'forbidden' });
     }
 
@@ -1520,7 +1574,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
       )
       .get(req.params.id);
     if (!existing) return res.status(404).json({ error: 'frame_not_found' });
-    if (isOwner(req) && existing.category_owner_id !== req.actor.ownerId) {
+    if (!canAccessOwnerResource(req, existing.category_owner_id)) {
       return res.status(403).json({ error: 'forbidden' });
     }
     const hasOrders = db.prepare(`SELECT 1 FROM orders WHERE frame_id = ? LIMIT 1`).get(existing.id);
@@ -1602,7 +1656,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.patch('/vouchers/:id', (req, res) => {
     const existing = db.prepare(`SELECT * FROM vouchers WHERE id = ?`).get(req.params.id);
-    if (!existing || (isOwner(req) && existing.owner_id !== req.actor.ownerId)) {
+    if (!existing || !canAccessOwnerResource(req, existing.owner_id)) {
       return res.status(404).json({ error: 'voucher_not_found' });
     }
     const enabled = req.body?.enabled !== undefined ? (req.body.enabled ? 1 : 0) : existing.enabled;
@@ -1620,7 +1674,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.delete('/vouchers/:id', (req, res) => {
     const existing = db.prepare(`SELECT * FROM vouchers WHERE id = ?`).get(req.params.id);
-    if (!existing || (isOwner(req) && existing.owner_id !== req.actor.ownerId)) {
+    if (!existing || !canAccessOwnerResource(req, existing.owner_id)) {
       return res.status(404).json({ error: 'voucher_not_found' });
     }
     if (existing.used_count > 0) {
@@ -1685,7 +1739,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
     if (categoryId) {
       const cat = db.prepare(`SELECT id, owner_id FROM frame_categories WHERE id = ?`).get(categoryId);
       if (!cat) return res.status(400).json({ error: 'unknown_category' });
-      if (isOwner(req) && cat.owner_id !== null && cat.owner_id !== req.actor.ownerId) {
+      if (isOwner(req) && !canAccessOwnerResource(req, cat.owner_id, { allowShared: true })) {
         return res.status(403).json({ error: 'forbidden' });
       }
     }
@@ -1735,7 +1789,7 @@ export function createAdminRouter({ db, adminAuth, mediaStore, loginLimiter, pub
 
   router.post('/tickets/:id/revoke', (req, res) => {
     const existing = db.prepare(`SELECT id, owner_id FROM tickets WHERE id = ?`).get(req.params.id);
-    if (!existing || (isOwner(req) && existing.owner_id !== req.actor.ownerId)) {
+    if (!existing || !canAccessOwnerResource(req, existing.owner_id)) {
       return res.status(404).json({ error: 'ticket_not_found' });
     }
     const info = db

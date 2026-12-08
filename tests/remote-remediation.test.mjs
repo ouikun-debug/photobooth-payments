@@ -220,7 +220,7 @@ test('Central remote remediation API enforces whitelist (400), confirmation (400
 
   try {
     // Verify SQLite migration v8 created booth_remote_commands
-    assert.equal(db.pragma('user_version', { simple: true }), 8);
+    assert.equal(db.pragma('user_version', { simple: true }), 9);
 
     // Register Owner A (booth-a) and Owner B (booth-b) for strict multi-tenant isolation checks
     const codeA = await (
@@ -497,8 +497,12 @@ test('remote-ssh-tunnel.ps1 SYSTEM self-heal, InnerException diagnostics, trigge
   const tunnelSrc = fs.readFileSync(tunnelPath, 'utf8');
 
   assert.match(tunnelSrc, /openssh-heal\.ps1/);
+  assert.match(tunnelSrc, /openssh-policy\.ps1/);
   assert.match(tunnelSrc, /function Test-IsAdministrator/);
-  assert.match(tunnelSrc, /function Get-SshdDiagnosticDetail[\s\S]*?InnerException[\s\S]*?Win32_Service/);
+  assert.match(
+    tunnelSrc,
+    /function Get-SshdDiagnosticDetail[\s\S]*?openssh-heal\.ps1 \(SSOT\)[\s\S]*?Read-LastSshdHealReport/,
+  );
   assert.match(
     tunnelSrc,
     /function Repair-SshdAsSystem[\s\S]*?Invoke-OpenSshHeal[\s\S]*?AllowManagedFallback/,
@@ -692,8 +696,12 @@ test('OpenSSH observability: getPublicStatus prefers standalone.error; heartbeat
   assert.match(cfSrc, /sshdError:\s*standalone\.error/);
 
   const boothSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'server', 'routes', 'booth.mjs'), 'utf8');
-  assert.match(boothSrc, /Preserve Doctor scorecard across heartbeats[\s\S]*?lastDiagnostics/);
+  assert.match(boothSrc, /writeBoothStatus/);
+  assert.match(boothSrc, /lastSshdHeal/);
   assert.match(boothSrc, /remoteSshdMode/);
+  const statusSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'server', 'booth-status.mjs'), 'utf8');
+  assert.match(statusSrc, /lastDiagnostics/);
+  assert.match(statusSrc, /mergeBoothStatus/);
 
   const badgeSrc = fs.readFileSync(
     path.join(process.cwd(), 'web', 'admin', 'src', 'components', 'CfTunnelBadge.tsx'),

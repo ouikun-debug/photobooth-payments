@@ -16,16 +16,26 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.25` Live (`eb87c1b`) / `v1.2.26` Ready Locally** | `v1.2.26` รวม **Single OpenSSH Healer SSOT** (`scripts/openssh-heal.ps1`), SCM Event 7000/7009/7023/7024 + foreground `sshd -d -e -p 2222` probe, loopback `sshd -D` `managed_fallback`, observability fixes (`getPublicStatus` / `lastDiagnostics` / Admin badges), และ One-Click fail-on-sshd (**รอยืนยัน commit / push / deploy / OTA**) |
-| **SQLite Schema Version** | **`PRAGMA user_version = 8`** | WAL mode, Foreign Keys ON, Migration v8 (ตาราง `booth_remote_commands`) |
-| **Automated Test Suite** | 🟢 **63 / 63 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint, Prettier, `tsc`, `node:test` (63 suites รวม SSOT heal / SCM 7009 fallback / observability), Vite Admin+Kiosk |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.26` OTA กำลังขึ้น `columboo` / Local `v1.2.29` Architecture Debt** | Production กำลัง apply OTA `v1.2.26` บน `columboo`; โค้ด local รวม **Phase B–E** (`mergeBoothStatus`, upload queue durability, Windows hygiene, owner-scope + audit + kiosk split) **รอ confirm commit/push/deploy/OTA** |
+| **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) |
+| **Automated Test Suite** | 🟢 **72 / 72 ผ่านทั้งหมด** | รวม `tests/booth-status-and-queue.test.mjs` (merge race, 401 hold, DLQ, owner-scope, audit, vendor OpenSSH zip); Kiosk lazy chunks: main `330 kB` + `TicketQrScanner` `132 kB` + `LocalSetupModal` `36 kB` |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.25` Published / `v1.2.26` Ready** | `v1.2.26` พร้อมเผยแพร่หลังยืนยัน — คาดว่าแก้ Event 7009 บน `columboo` ด้วย `managed_fallback` หรือ visibility เต็ม |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.26` Emergency OTA บน `columboo` / Local `v1.2.29`** | หลัง OTA `1.2.26` ต้องเก็บหลักฐาน heal; จากนั้น ship `1.2.29` สำหรับ SSOT/queue/Windows hygiene |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.27`–`v1.2.29` Architecture Debt (Status SSOT + Media Queue + Windows Hygiene + Platform)
+**หัวข้อ:** ปิดหนี้ชั้น SSOT / merge / durability หลัง OpenSSH `v1.2.26` ตาม Senior Roadmap (Phase B–E)
+- **Phase B (`v1.2.27` semantics)**: `src/server/booth-status.mjs` — `deepMergeStatus` / `mergeBoothStatus` / `writeBoothStatus` (schemaVersion); heartbeat / remote-access / diagnostics / `touchLastSeen` ไม่ replace ทั้ง blob; persist `tunnelError` + `sshdError` + `lastSshdHeal`; Bridge อ่าน `last-sshd-heal.json` ขึ้น heartbeat
+- **Phase C (`v1.2.28` semantics)**: Bridge upload queue — **ห้าม unlink บน 401/403** (auth hold + backoff), DLQ, content-addressed payloads, quarantine 413; telemetry `uploadDeadLetter` / `uploadAuthHold`
+- **Phase D (`v1.2.29`)**: ตัด parallel OpenSSH EventLog diag ใน tunnel → heal SSOT; `scripts/lib/openssh-policy.ps1`; ProvisionAll fail-closed เมื่อ `managed_fallback` ≠ service healthy; `vendor/OpenSSH/OpenSSH-Win64.zip` จริง + pack บังคับมี zip
+- **Phase E**: `owner-scope.mjs` SSOT ใน Admin; `admin_audit_log` (migration v9) + `GET /api/admin/audit-log`; Kiosk lazy-split `TicketQrScanner` / `LocalSetupModal`; off-site encrypted backup design ใน `docs/DEPLOYMENT_AND_OPERATIONS_TH.md`
+- **Tests**: `tests/booth-status-and-queue.test.mjs`
+- **DB**: `PRAGMA user_version = 9`
+- **Evidence (`columboo`)**: Emergency OTA `v1.2.26` (`6945d571-…`) + `restart_kiosk` ถูก queue แล้ว แต่ตู้ค้าง `last_seen_at=2026-12-08T12:17:56Z` / `bridge=1.2.24` ระหว่าง `ota=verifying@78%` แล้วกลับเป็น `queued` — **ต้อง power-cycle หรือรัน `Update-PhotoBooth.bat` ที่หน้างาน** แล้วค่อย `repair_ssh` เก็บ `Running+Port22` หรือ `managed_fallback` + `last-sshd-heal.json` ใน Admin (ถ้าได้แค่ fallback → เปิด incident Antivirus/SCM แยก)
 
 ### 2026-12-08 — `v1.2.26` Single OpenSSH Healer + SCM 7009 CaptureDiag/Probe + loopback `sshd -D` fallback + One-Click fail-closed
 **หัวข้อ:** แก้สถาปัตยกรรมซ่อม `sshd` ที่ซ้อนหลายชั้น + เคส `columboo` ที่ `sshd -t` ผ่านแต่ `Start-Service` ติด **SCM Event 7009**
@@ -448,14 +458,18 @@
 - [x] **ตรวจเช็ก Nginx & Cloudflare Caching/Brotli บน `bsm`**: ตรวจสอบ `/opt/bsm-costing/nginx/conf.d/photobooth.conf` และยิงตรวจโดเมนจริงแล้ว — ส่ง `content-encoding: br` (`12.3 KB` สำหรับ `index-*.js`), `cache-control: public, max-age=31536000, immutable`, `COOP: same-origin` และ `HSTS` ครบถ้วน
 - [x] **Embed Git Commit SHA ใน `/health`**: เพิ่ม `resolveServerBuildInfo()` + `Dockerfile` `ARG BUILD_COMMIT` + `compose.yaml` + Automated Tests (พร้อมทำงานทันทีเมื่อ Deploy รอบถัดไป)
 - [x] **Commit, Push, Deploy `v1.2.3` + Publish Windows Booth OTA (`npm run release:publish`)**: Deploy ขึ้น VPS (`Host bsm`) พร้อม `BUILD_COMMIT` และเผยแพร่ Windows Booth OTA `v1.2.3` (`stable`) เรียบร้อยแล้ว
-- [x] **OpenSSH Single Healer + SCM 7009 hardening (`v1.2.26` local)**: `openssh-heal.ps1` SSOT, CaptureDiag (SCM+probe), loopback `managed_fallback`, observability + One-Click fail-closed
-- [ ] **Ship `v1.2.26` + verify on `columboo`**: commit/push/deploy/OTA แล้วพิสูจน์ `Running+Port22` หรือ `sshdMode=managed_fallback` + Admin `[WARN]` + `last-sshd-heal.json`
+- [x] **OpenSSH Single Healer + SCM 7009 hardening (`v1.2.26`)**: `openssh-heal.ps1` SSOT, CaptureDiag (SCM+probe), loopback `managed_fallback`, observability + One-Click fail-closed (บน origin; OTA `columboo` กำลัง apply)
+- [ ] **Close `columboo` evidence gate after OTA `v1.2.26`**: ต้องได้ `Running+Port22` หรือ `sshdMode=managed_fallback` + Admin `[WARN]` + `last-sshd-heal.json` (ถ้าได้แค่ fallback → เปิด incident Antivirus/SCM แยก)
+- [x] **`mergeBoothStatus` SSOT + split `tunnelError`/`sshdError` + heal snapshot (`v1.2.27` local)**: deep-merge `status_json`, preserve Doctor/inventory/errors
+- [x] **Bridge upload queue durability (`v1.2.28` local)**: no 401 drop, backoff, DLQ, content-addressed payloads
+- [x] **Windows module hygiene (`v1.2.29` local)**: heal-only diagnostics path, ProvisionAll fallback ≠ success, `openssh-policy.ps1`, real `vendor/OpenSSH/OpenSSH-Win64.zip`
 
 ### ระยะสั้น (P1 — 1–2 สัปดาห์)
 - [ ] **Scheduled Automated Reports (LINE / Email Daily & Weekly Digest)**: สรุปยอดขาย, อันดับกรอบขายดี, อัตราปิดการขาย และสถานะกระดาษปริ้นเตอร์ส่งเข้า LINE/อีเมลเจ้าของตู้ทุกคืนเวลา 23:00 น. (UTC+7)
 - [ ] **Frame Template Marketplace / Clone & Bulk Assign**: ปุ่ม Duplicate กรอบรูปข้ามหมวดหมู่ และกำหนดกรอบรูปให้หลายเครื่องบูธพร้อมกันในคลิกเดียว
-- [ ] **Kiosk Bundle Code-Splitting & Asset Preloading**: แยก chunk ฝั่ง `web/kiosk` (เช่น `jsQR` / `TicketQrScanner` และ `LocalSetupModal` ให้โหลดแบบ lazy) เพื่อลดขนาด bundle ของหน้าตู้จาก `454 kB` ให้เปิดหน้า Welcome เร็วขึ้นบน Mini PC สเปกประหยัด
+- [x] **Kiosk Bundle Code-Splitting (`TicketQrScanner` / `LocalSetupModal` lazy)**: ทำแล้วใน `v1.2.29` local — วัดขนาด chunk หลัง build/deploy
 - [ ] **Automated Browser E2E Regression Script**: เพิ่มสคริปต์ Playwright ตรวจ smoke test ทั้ง Desktop & iPhone (0 console errors, no overflow, critical flows) เพื่อรันซ้ำได้ในคำสั่งเดียวก่อน release
+- [x] **Owner-scope SSOT middleware (`owner-scope.mjs`)**: รวม helper RBAC แทน copy-paste ใน Admin routes
 
 ### ระยะกลาง (P2 — 1–2 เดือน)
 - [ ] **Owner Payout & Revenue Share Settlement**: ระบบคำนวณส่วนแบ่งรายได้ (GP / ค่าเช่าพื้นที่รายสาขา) และ Export ใบสรุปยอดประจำเดือน (PDF/CSV) สำหรับพาร์ตเนอร์เจ้าของสถานที่
@@ -464,9 +478,10 @@
 - [ ] **Stripe PromptPay Settlement Reconciliation**: เทียบยอดอัตโนมัติระหว่างตาราง `orders` ใน SQLite กับ Stripe Balance Transactions เพื่อแจ้งเตือนความคลาดเคลื่อนทันที
 
 ### ระยะยาว (P3 — Scaling & SaaS)
-- [ ] **Automated Off-Site Encrypted Backups**: ซิงก์ไฟล์ WAL-safe SQLite Backup ขึ้น Cloudflare R2 / S3 อัตโนมัติทุกวันพร้อมตรวจสอบความสมบูรณ์ (restore drill)
+- [x] **Off-site encrypted backup design documented**: ขั้นตอน age/gpg + rclone/R2 + restore drill ใน `docs/DEPLOYMENT_AND_OPERATIONS_TH.md` (ยังไม่ automate cron)
+- [ ] **Automated Off-Site Encrypted Backups (implement)**: ซิงก์ WAL-safe SQLite Backup ขึ้น Cloudflare R2 / S3 อัตโนมัติทุกวันพร้อม restore drill จริง
 - [ ] **Custom White-Label Portal ต่อเจ้าของตู้ (Multi-Domain)**: รองรับ Custom Domain ทั้งหน้า Admin และหน้า Download Portal (`/d/:token`) แยกรายแบรนด์ของลูกค้า B2B
-- [ ] **Audit Log ฉบับเต็ม (Immutable Admin Activity Trail)**: บันทึกประวัติการแก้ราคา, สร้างคูปอง, ลบภาพความปลอดภัย, Rotate Token และการกด Refund/Retry แยกรายผู้ใช้
+- [x] **Admin audit log foundation (`admin_audit_log` v9)**: privileged booth create/update/rotate-token/remote-command + `GET /api/admin/audit-log` (ขยายให้ครบ voucher/refund ภายหลัง)
 
 ---
 

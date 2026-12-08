@@ -58,6 +58,37 @@ export function isProcessAlive(pid) {
  * Reads data/bridge/remote-ssh-state.json written by the standalone
  * PhotoBooth-RemoteSSH watchdog (scripts/remote-ssh-tunnel.ps1) and verifies PID liveness.
  */
+/**
+ * Compact heal SSOT snapshot from data/bridge/last-sshd-heal.json (openssh-heal.ps1).
+ * Bounded for heartbeat / Admin telemetry — never embed full probe logs.
+ */
+export function readLastSshdHealSnapshot(
+  healFilePath,
+  { existsSync = fs.existsSync, readFileSync = fs.readFileSync } = {},
+) {
+  if (!healFilePath) return null;
+  try {
+    if (!existsSync(healFilePath)) return null;
+    const raw = String(readFileSync(healFilePath, 'utf8') || '').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      ok: Boolean(parsed.ok),
+      sshdMode: typeof parsed.sshdMode === 'string' ? parsed.sshdMode.trim().slice(0, 32) : null,
+      diagnosticError:
+        typeof parsed.diagnosticError === 'string' ? parsed.diagnosticError.trim().slice(0, 360) : null,
+      scmEventIds: Array.isArray(parsed.scmEventIds)
+        ? parsed.scmEventIds.slice(0, 8).map((n) => Number(n) || 0)
+        : [],
+      port22: Boolean(parsed.port22),
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt.slice(0, 40) : null,
+      source: typeof parsed.source === 'string' ? parsed.source.trim().slice(0, 64) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function readStandaloneRemoteSshState(
   stateFilePath,
   { existsSync = fs.existsSync, readFileSync = fs.readFileSync, isPidAliveImpl = isProcessAlive } = {},
@@ -424,6 +455,7 @@ export function createCfTunnelManager({
     remoteSshStatePath || (dataDir ? path.join(dataDir, 'remote-ssh-state.json') : null);
   const resolvedBridgePidsPath =
     bridgePidsPath || (dataDir ? path.join(dataDir, 'bridge-tunnel-pids.json') : null);
+  const resolvedHealPath = dataDir ? path.join(dataDir, 'last-sshd-heal.json') : null;
   let state = {
     installed: false,
     running: false,
@@ -916,6 +948,7 @@ export function createCfTunnelManager({
   function getPublicStatus() {
     const localSshUser = detectLocalSshUser({ env });
     const standalone = readLiveStandaloneSsh();
+    const lastSshdHeal = readLastSshdHealSnapshot(resolvedHealPath, { existsSync, readFileSync });
     if (standalone) {
       return {
         installed: true,
@@ -928,14 +961,15 @@ export function createCfTunnelManager({
         remoteMode: standalone.mode,
         remoteRunning: standalone.running,
         remoteSshdStatus: standalone.sshdStatus,
-        remoteSshdMode: standalone.sshdMode || null,
+        remoteSshdMode: standalone.sshdMode || lastSshdHeal?.sshdMode || null,
         remoteSshUser: standalone.sshUser || localSshUser,
         remoteUpdatedAt: standalone.updatedAt,
         serviceStatus: state.serviceStatus,
         // Prefer standalone sshd/watchdog error over Kiosk tunnel error when RemoteSSH is active
         error: standalone.error ?? state.error,
         tunnelError: state.error,
-        sshdError: standalone.error,
+        sshdError: standalone.error || lastSshdHeal?.diagnosticError || null,
+        ...(lastSshdHeal ? { lastSshdHeal } : {}),
         binaryFound: Boolean(resolvedBinary || standalone.alive),
         updatedAt: state.updatedAt,
       };
@@ -951,6 +985,9 @@ export function createCfTunnelManager({
       remoteSshUser: state.remoteUrl && state.remoteProtocol !== 'rdp' ? localSshUser : null,
       serviceStatus: state.serviceStatus,
       error: state.error,
+      tunnelError: state.error,
+      sshdError: lastSshdHeal?.diagnosticError || null,
+      ...(lastSshdHeal ? { lastSshdHeal } : {}),
       binaryFound: Boolean(resolvedBinary),
       updatedAt: state.updatedAt,
     };

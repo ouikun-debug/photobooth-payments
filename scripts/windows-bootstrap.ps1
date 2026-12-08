@@ -736,6 +736,10 @@ if (-not (Test-Path $OpenSshHealPath)) {
   throw "Missing OpenSSH healer: $OpenSshHealPath"
 }
 . $OpenSshHealPath
+$OpenSshPolicyPath = Join-Path $PSScriptRoot "lib\openssh-policy.ps1"
+if (Test-Path $OpenSshPolicyPath) {
+  . $OpenSshPolicyPath
+}
 
 function Install-Win32OpenSshStableMsi {
   # Guard against MSI exit code 1603: NEVER run Win32-OpenSSH MSI on top of an existing sshd service!
@@ -2835,8 +2839,7 @@ BOOTH_BUNDLE_URL=
     Write-Warn "Doctor audit warning: $($_.Exception.Message)"
   }
 
-  # Hard-fail ProvisionAll when sshd/tunnel Doctor checks FAIL (no more false-success exit 0)
-  $port22Ok = Test-LocalSshPort22
+  # Hard-fail ProvisionAll when sshd service is not healthy (managed_fallback ≠ success)
   $sshStatePath = Join-Path $RepoRoot "data\bridge\remote-ssh-state.json"
   $tunnelOk = $false
   if (Test-Path $sshStatePath) {
@@ -2845,14 +2848,16 @@ BOOTH_BUNDLE_URL=
       $tunnelOk = [bool]($st.running -and $st.hostname)
     } catch {}
   }
-  if (-not $port22Ok -or -not $tunnelOk -or $doctorFail -gt 0) {
+  $sshHealth = Test-OpenSshServiceHealthy -RepoRootHint $RepoRoot
+  $outcome = Get-OpenSshProvisionOutcome -Health $sshHealth -DoctorFail $doctorFail -TunnelOk $tunnelOk
+  if (-not $outcome.ok) {
     $provisionFailed = $true
   }
-  if ($provisionFailed) {
-    Write-Warn "ProvisionAll completed with FAIL (sshd Port22=$port22Ok, tunnel=$tunnelOk, doctorFail=$doctorFail)"
+  if ($provisionFailed -or -not $outcome.ok) {
+    Write-Warn $outcome.message
     exit 1
   }
-  Write-Ok "ProvisionAll completed successfully (sshd + RemoteSSH Doctor PASS)"
+  Write-Ok $outcome.message
 }
 
 function Ensure-CloudflareTunnelService($envMap) {
