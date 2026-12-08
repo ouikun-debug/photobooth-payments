@@ -16,16 +16,22 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.30` Live (`0496d4c`)** | Production ยังเป็น `1.2.30`; local พร้อม **`v1.2.32`** UI Architecture Debt (รอ confirm ก่อน commit/deploy) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.32` Live (`55b8483`)** | UI Architecture Debt U1–U3 + P3 Low-Cost Hardware roadmap docs; Admin SSOT tunnel/sshd/heal |
 | **SQLite Schema Version** | **`PRAGMA user_version = 9`** | WAL mode, Foreign Keys ON, Migration v9 (`admin_audit_log`) — ไม่มี migration ใหม่ใน `1.2.31`/`1.2.32` |
-| **Automated Test Suite** | 🟢 **80 / 80 ผ่าน (+ UI smoke)** | รวม `tests/ui-architecture.test.mjs`; Kiosk chunks: main **`73 kB`** (was ~330) + `react-vendor` `430` + `CaptureStudio`/`SelectFrame`/`Payment`/`composer` lazy + `TicketQrScanner` `133` + `LocalSetupModal` `66`; `npm run test:ui-smoke` Desktop+iPhone OK |
+| **Automated Test Suite** | 🟢 **80 / 80 ผ่าน (+ UI smoke)** | รวม `tests/ui-architecture.test.mjs`; Kiosk chunks: main **`~49–73 kB`** + `react-vendor` + lazy Capture/Select/Payment/composer + `TicketQrScanner` + `LocalSetupModal`; `npm run test:ui-smoke` Desktop+iPhone OK |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.30` Published / `columboo` Bridge down** | รอ power-cycle/OTA ตู้; Admin `v1.2.32` อ่าน `tunnelError`/`sshdError`/`lastSshdHeal` แยกได้เมื่อตู้กลับมา |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.32` Published (`5c7d9567-…`) / `columboo` ยังรอ recovery** | Central live แล้ว; ตู้ที่ Bridge down ยังต้อง power-cycle/`Update-PhotoBooth.bat` ก่อนรับ OTA — หลังขึ้นแล้ว Admin จะอ่าน split tunnel/sshd/heal ได้ตรง |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.32` Live on production + OTA published (`55b8483` / `5c7d9567-…`)
+**หัวข้อ:** Deploy Central `v1.2.32` และเผยแพร่ Windows Booth OTA stable — รวม UI Architecture Debt + P3 hardware roadmap docs
+- **Health**: `version=1.2.32`, `commit=55b8483`
+- **OTA**: `id=5c7d9567-cda2-4a67-b235-0c613e27a423`, channel `stable`
+- **หมายเหตุ field**: `columboo` ยัง Bridge-down — ต้อง power-cycle หรือรันอัปเดตที่หน้างานก่อนรับ OTA
 
 ### 2026-12-08 — Roadmap P3 Low-Cost Booth Hardware Tiers (docs only)
 **หัวข้อ:** เพิ่ม Roadmap P3 Low-Cost Booth Hardware Tiers (เน้น Windows Mini PC/จอทัชพกพาในปัจจุบัน และ Linux + gphoto2/CUPS เป็นตัวเลือกหลักในอนาคต — เฉพาะเอกสาร ยังไม่ implement)
