@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  isHeadlessDaemonUsable,
+  mustKeepDigicamFallback,
+  resolveNativeCameraPolicy,
+} from '../src/bridge/camera-native-policy.mjs';
+import { probeHeadlessDaemon } from '../src/bridge/camera-dslr-headless.mjs';
+
+test('resolveNativeCameraPolicy defaults keep digiCam and disable native runtime', () => {
+  const p = resolveNativeCameraPolicy({});
+  assert.equal(p.preferredBackend, 'digicam_devices');
+  assert.equal(p.allowMaidRuntime, false);
+  assert.equal(p.allowEdsdkRuntime, false);
+  assert.equal(p.digicamFallback, true);
+  assert.equal(p.hardCutAllowed, false);
+  assert.equal(mustKeepDigicamFallback(p), true);
+});
+
+test('resolveNativeCameraPolicy maps maid/edsdk backend names', () => {
+  assert.equal(resolveNativeCameraPolicy({ PB_CAMERA_BACKEND: 'maid' }).preferredBackend, 'maid');
+  assert.equal(resolveNativeCameraPolicy({ PB_CAMERA_BACKEND: 'canon' }).preferredBackend, 'edsdk');
+});
+
+test('hard cut requires both DIGICAM_FALLBACK=0 and ALLOW_HARD_CUT=1', () => {
+  const blocked = resolveNativeCameraPolicy({
+    PB_CAMERA_DIGICAM_FALLBACK: '0',
+    PB_CAMERA_ALLOW_HARD_CUT: '0',
+  });
+  assert.equal(blocked.hardCutAllowed, false);
+  assert.equal(mustKeepDigicamFallback(blocked), true);
+
+  const allowed = resolveNativeCameraPolicy({
+    PB_CAMERA_DIGICAM_FALLBACK: '0',
+    PB_CAMERA_ALLOW_HARD_CUT: '1',
+  });
+  assert.equal(allowed.hardCutAllowed, true);
+  assert.equal(mustKeepDigicamFallback(allowed), false);
+});
+
+test('isHeadlessDaemonUsable accepts digicam_devices; gates maid/edsdk until runtime+nativeReady', () => {
+  assert.equal(
+    isHeadlessDaemonUsable({ ok: true, daemon: 'pb-camera-daemon', backend: 'digicam_devices' }),
+    true,
+  );
+  assert.equal(
+    isHeadlessDaemonUsable({
+      ok: true,
+      daemon: 'pb-camera-daemon',
+      backend: 'maid',
+      nativeReady: false,
+    }),
+    false,
+  );
+  assert.equal(
+    isHeadlessDaemonUsable(
+      {
+        ok: true,
+        daemon: 'pb-camera-daemon',
+        backend: 'maid',
+        nativeReady: true,
+      },
+      resolveNativeCameraPolicy({ PB_CAMERA_MAID_RUNTIME: '1' }),
+    ),
+    true,
+  );
+  assert.equal(
+    isHeadlessDaemonUsable(
+      {
+        ok: true,
+        daemon: 'pb-camera-daemon',
+        backend: 'edsdk',
+        nativeReady: true,
+      },
+      resolveNativeCameraPolicy({ PB_CAMERA_EDSDK_RUNTIME: '0' }),
+    ),
+    false,
+  );
+  assert.equal(
+    isHeadlessDaemonUsable(
+      {
+        ok: true,
+        daemon: 'pb-camera-daemon',
+        backend: 'edsdk',
+        nativeReady: true,
+      },
+      resolveNativeCameraPolicy({ PB_CAMERA_EDSDK_RUNTIME: '1' }),
+    ),
+    true,
+  );
+});
+
+test('probeHeadlessDaemon rejects gated maid health even when HTTP 200', async () => {
+  const fetchImpl = async () => ({
+    ok: true,
+    async json() {
+      return {
+        ok: true,
+        daemon: 'pb-camera-daemon',
+        backend: 'maid',
+        nativeReady: false,
+        cutoverGate: 'digicam_fallback_required_until_field_soak',
+      };
+    },
+  });
+  const probe = await probeHeadlessDaemon('http://127.0.0.1:5514', {
+    fetchImpl,
+    policy: resolveNativeCameraPolicy({}),
+  });
+  assert.equal(probe.ok, false);
+  assert.equal(probe.body?.backend, 'maid');
+});

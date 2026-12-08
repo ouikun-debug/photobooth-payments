@@ -1,13 +1,21 @@
 # Photo Booth Payments & Self-Service Studio
 
-ระบบตู้ถ่ายภาพสติกเกอร์ครบวงจรแบบ **Multi-Booth / Multi-Tenant** สำหรับธุรกิจให้เช่าหรือขายตู้ถ่ายภาพ (ได้รับแรงบันดาลใจจาก Boothlab v3.0) รองรับการชำระเงิน **Thai PromptPay QR แบบแสดงบนหน้าจอตู้ทันที (Inline QR)**, คูปองส่วนลด, บัตรคิวแคชเชียร์, ระบบบัญชีเจ้าของตู้ส่วนตัวพร้อมลงทะเบียนตู้ด้วยตัวเอง, การจัดการธีม/กรอบรูปจากระยะไกล, การถ่ายภาพแบบ Hybrid (Webcam / USB DSLR), การพิมพ์อัตโนมัติบน Windows, หน้าดาวน์โหลดรูปพร้อม QR/อีเมล และระบบอัปเดตซอฟต์แวร์ผ่านโดเมน (**Domain OTA**) พร้อมตรวจสอบ **SHA-256** และ **Rollback อัตโนมัติ**
+ระบบตู้ถ่ายภาพสติกเกอร์ครบวงจรแบบ **Multi-Booth / Multi-Tenant** สำหรับธุรกิจให้เช่าหรือขายตู้ถ่ายภาพ (ได้รับแรงบันดาลใจจาก Boothlab v3.0) รองรับการชำระเงิน **Thai PromptPay QR แบบแสดงบนหน้าจอตู้ทันที (Inline QR)** ผ่าน **Stripe** หรือ **Beam Checkout** (สลับทั้งระบบได้จาก Admin), คูปองส่วนลด, บัตรคิวแคชเชียร์, ระบบบัญชีเจ้าของตู้ส่วนตัวพร้อมลงทะเบียนตู้ด้วยตัวเอง, การจัดการธีม/กรอบรูปจากระยะไกล (รวมธีม B2B **หลบฝน / `lobfon`**), การถ่ายภาพแบบ Hybrid (Webcam / USB DSLR ผ่าน **`pb-camera-daemon`** headless + digiCam fallback), การพิมพ์อัตโนมัติบน Windows, หน้าดาวน์โหลดรูปพร้อม QR/อีเมล และระบบอัปเดตซอฟต์แวร์ผ่านโดเมน (**Domain OTA**) พร้อมตรวจสอบ **SHA-256** และ **Rollback อัตโนมัติ**
 
-- **โดเมนเซิร์ฟเวอร์กลาง (Production):** `https://photobooth.betweensunandmoon.coffee`
+| สถานะปัจจุบัน (อัปเดตเอกสาร) | |
+|---|---|
+| **Production** | `https://photobooth.betweensunandmoon.coffee` · Host `bsm` · Docker `payments` หลัง Nginx + Cloudflare Full (Strict) |
+| **เวอร์ชัน** | **`v1.2.40`** · SQLite **`PRAGMA user_version = 10`** · OTA channel `stable` |
+| **สถานะละเอียด** | [`docs/CHANGELOG_AND_ROADMAP_TH.md`](docs/CHANGELOG_AND_ROADMAP_TH.md) (commit / OTA id / roadmap) |
+
 - **คู่มือประกอบเพิ่มเติม:**
-  - [`docs/DEPLOYMENT_AND_OPERATIONS_TH.md`](docs/DEPLOYMENT_AND_OPERATIONS_TH.md) — คู่มือ Deploy VPS (`Host bsm`), ตั้งค่า Stripe/Cloudflare และคู่มือลงเครื่อง Windows ฉบับปฏิบัติการ
+  - [`docs/CHANGELOG_AND_ROADMAP_TH.md`](docs/CHANGELOG_AND_ROADMAP_TH.md) — สถานะ production, changelog, roadmap (อ่านก่อนเริ่มงานทุกครั้ง)
+  - [`docs/DEPLOYMENT_AND_OPERATIONS_TH.md`](docs/DEPLOYMENT_AND_OPERATIONS_TH.md) — Deploy VPS (`Host bsm`), Stripe/Beam/Cloudflare, ลงเครื่อง Windows + Remote SSH
+  - [`docs/ANALYTICS_MOBILE_UX_AND_PERFORMANCE_TH.md`](docs/ANALYTICS_MOBILE_UX_AND_PERFORMANCE_TH.md) — Analytics / PDPA / Mobile UX / Admin dark mode
   - [`AGENTS.md`](AGENTS.md) — กฎเหล็กด้านความปลอดภัย การเงิน และมาตรฐานโค้ดของโปรเจกต์
-  - [`docs/architecture.md`](docs/architecture.md) — รายละเอียดโครงสร้าง API และฐานข้อมูลเชิงเทคนิค
-  - [`docs/kiosk-and-hardware.md`](docs/kiosk-and-hardware.md) — รายละเอียดฮาร์ดแวร์ กล้อง DSLR และการพิมพ์
+  - [`docs/architecture.md`](docs/architecture.md) — โครงสร้าง API และฐานข้อมูลเชิงเทคนิค
+  - [`docs/kiosk-and-hardware.md`](docs/kiosk-and-hardware.md) — ฮาร์ดแวร์ DSLR, `pb-camera-daemon`, การพิมพ์
+  - [`native/camera-daemon/README.md`](native/camera-daemon/README.md) — headless DSLR daemon (`127.0.0.1:5514`)
 
 ---
 
@@ -21,7 +29,8 @@ flowchart TB
     SuperAdmin["Super Admin (ADMIN_TOKEN)"]
     Owner["เจ้าของตู้ (Email / Password)"]
     Guest["ลูกค้าที่มาถ่ายรูป (สแกน QR /d/:token)"]
-    Stripe["Stripe PromptPay & Signed Webhooks"]
+    Stripe["Stripe PromptPay (default)"]
+    Beam["Beam Checkout QR_PROMPT_PAY"]
   end
 
   subgraph CentralVPS [เซิร์ฟเวอร์กลาง - Host bsm / Docker]
@@ -43,12 +52,17 @@ flowchart TB
   subgraph BoothPC [เครื่องตู้ Windows ของลูกค้า]
     Kiosk["Kiosk Studio SPA (dist/kiosk - Chromium --kiosk)"]
     Bridge["Windows Booth Bridge (127.0.0.1:8181 - Zero C++ Addons)"]
+    CamDaemon["pb-camera-daemon :5514 (headless DSLR)"]
+    DigiCam["digiCamControl :5513 (fallback)"]
     Hardware["Webcam / USB DSLR + Windows Printer"]
     RetryQ["Offline Retry Queue (data/bridge/queue.json)"]
     CustCF["ตัวเลือกเสริม: cloudflared ของลูกค้าเอง"]
 
     Kiosk --> Bridge
-    Bridge --> Hardware
+    Bridge --> CamDaemon
+    Bridge --> DigiCam
+    CamDaemon --> Hardware
+    DigiCam --> Hardware
     Bridge --> RetryQ
   end
 
@@ -56,18 +70,20 @@ flowchart TB
   Owner --> CF
   Guest --> CF
   Stripe -->|"POST /webhooks/stripe (Raw Body Verify)"| CF
+  Beam -->|"POST /webhooks/beam (HMAC Verify)"| CF
   Bridge -->|"Outbound HTTPS + BOOTH_TOKEN (Config, Order, Upload, OTA)"| CF
   CustCF -.->|"แยกบัญชี Cloudflare ลูกค้า 100%"| CustomerCF["บัญชี Cloudflare ของลูกค้าเอง"]
 ```
 
-### ส่วนประกอบทั้ง 4 ส่วน
+### ส่วนประกอบหลัก
 
 | ส่วนระบบ | โฟลเดอร์ | หน้าที่หลัก |
 |---|---|---|
-| **Central Service** | `src/server/` | API กลาง, คำนวณราคาเป็นสตางค์ (`satang`), รับ Stripe Webhook, จัดการสิทธิ์ Super Admin / Owner / Booth, เก็บไฟล์รูปและแพ็กเกจอัปเดต, ส่งอีเมล และหน้าดาวน์โหลด `/d/:token` |
-| **Admin & Owner Portal** | `web/admin/` | หน้าเว็บจัดการที่ `https://photobooth.betweensunandmoon.coffee` รองรับทั้ง **Super Admin** (คุมทั้งหมด) และ **Owner** (เห็นเฉพาะตู้และยอดขายของตัวเอง) |
-| **Windows Booth Bridge** | `src/bridge/` | เซอร์วิสขนาดเบาบนเครื่องตู้ (`127.0.0.1:8181`) ใช้เฉพาะ `express` ไม่มี native C++/SQLite addon จัดการ Cache กรอบรูป, ตรวจความพร้อมกล้อง/ปริ้นเตอร์, คุมกล้อง DSLR, สั่งพิมพ์แบบเงียบ และคิวอัปโหลดรูปกันเน็ตหลุด |
-| **Kiosk Studio** | `web/kiosk/` | หน้าจอทัชสกรีนเต็มจอ (`Chromium --kiosk`) โหลดจาก Bridge ภายในเครื่อง ทำให้ทำงานลื่นและไม่หลุดออกนอกจอ |
+| **Central Service** | `src/server/` | API กลาง, คำนวณราคาเป็นสตางค์ (`satang`), PromptPay ผ่าน **Stripe** หรือ **Beam** (global `payment_provider`), webhook ลงนาม, สิทธิ์ Super Admin / Owner / Booth, มีเดีย, OTA zip, อีเมล, `/d/:token` |
+| **Admin & Owner Portal** | `web/admin/` | Dashboard ที่โดเมน production — Super Admin / Owner, โหมดสว่าง/มืด/ตามระบบ, มือถือ bottom tab, การ์ด **ช่องทาง PromptPay** (เฉพาะ Super Admin) |
+| **Windows Booth Bridge** | `src/bridge/` | Loopback `127.0.0.1:8181`, ไม่มี native C++/SQLite — cache กรอบ, readiness, DSLR adapter (headless↔digiCam failover), พิมพ์เงียบ, คิวอัปโหลด, OTA apply |
+| **Kiosk Studio** | `web/kiosk/` | ทัชเต็มจอ (`Chromium --kiosk`) จาก Bridge — Welcome → กรอบ → PromptPay QR → Capture (spinner หลังชัตเตอร์) → Review → พิมพ์/ดาวน์โหลด; ธีมมาตรฐาน + **`lobfon`** |
+| **Camera daemon** | `native/camera-daemon/` | `pb-camera-daemon.exe` ที่ `:5514` ใช้ digiCam `Devices.dll` แบบ headless (ไม่เปิด WPF); สร้างบนตู้ด้วย `build.ps1` เมื่อยังไม่มี exe |
 
 ---
 
@@ -75,7 +91,7 @@ flowchart TB
 
 | บทบาท | วิธีเข้าสู่ระบบ | สิ่งที่เห็นและทำได้ | สิ่งที่ถูกบล็อก |
 |---|---|---|---|
-| **Super Admin** | แท็บ **Super Admin** ด้วย `ADMIN_TOKEN` (Cookie `HttpOnly; Secure; SameSite=Strict`) | ดูยอดขายทุกตู้และสรุปยอดแยกตามเจ้าของตู้, สร้าง/ระงับรหัสเปิดใช้งาน (`PB-XXXX-XXXX`), ระงับบัญชีเจ้าของตู้, ตั้งค่าหลัก (Global Settings), อัปโหลด/ปล่อยอัปเดต Windows OTA | — |
+| **Super Admin** | แท็บ **Super Admin** ด้วย `ADMIN_TOKEN` (Cookie `HttpOnly; Secure; SameSite=Strict`) | ดูยอดขายทุกตู้, สร้าง/ระงับรหัสเปิดใช้งาน (`PB-XXXX-XXXX`), ระงับ Owner, Global Settings, อัปโหลด/ปล่อย Windows OTA, สลับ **Stripe ↔ Beam** และใส่ Merchant ID / API Key / Webhook HMAC ที่แท็บ **อัปเดต & ตัวติดตั้ง Windows** → การ์ด **ช่องทาง PromptPay**, Remote remediation / SSH one-liners | — |
 | **เจ้าของตู้ (Owner)** | แท็บ **เจ้าของตู้เข้าสู่ระบบ** (Email + Password แฮชด้วย `scrypt`) หรือ **ลงทะเบียนตู้ใหม่** | ดูยอดขาย/ออเดอร์/Export CSV **เฉพาะตู้ตัวเอง**, ปรับธีม/ข้อความ/โดเมนตู้ตัวเอง, หมุน `BOOTH_TOKEN`, ผูกตู้เพิ่มด้วยรหัสเปิดใช้งาน, สร้างหมวดหมู่/กรอบรูป/ราคา/คูปอง/บัตรคิวของร้านตัวเอง, สั่งเช็กอัปเดต OTA ตู้ตัวเอง | ห้ามดู/แก้ข้อมูลเจ้าของตู้อื่น, ห้ามแก้ Global Settings, ห้ามอัปโหลด/ลบ Windows Releases, ห้ามสร้าง Activation Code (`403 Forbidden`) |
 | **เครื่องตู้ (Booth PC)** | `Authorization: Bearer <BOOTH_TOKEN>` (เก็บฝั่งเซิร์ฟเวอร์เป็น SHA-256 hash) | โหลด Config/กรอบรูป, สร้างออเดอร์, อัปโหลดรูป, ส่ง Heartbeat, ดาวน์โหลดแพ็กเกจ OTA `.zip` เฉพาะเครื่องตัวเอง | ไม่ได้รับ Stripe Key, ไม่ได้รับ `ADMIN_TOKEN`, ไม่สามารถใช้คูปอง/บัตรคิวข้ามเจ้าของตู้ได้ |
 | **ลูกค้าหน้าตู้ (Guest)** | ไม่ต้องล็อกอิน | ถ่ายรูปหน้าตู้ และสแกน QR เปิดลิงก์ `/d/<128-bit-token>` เพื่อโหลดรูปหรือส่งเข้าอีเมล | เข้า API หลังบ้านหรือดูรูปของลูกค้าคนอื่นไม่ได้ |
@@ -112,9 +128,9 @@ sequenceDiagram
 
 ---
 
-### Flow 2: การใช้งานหน้าตู้ Kiosk และการชำระเงิน 3 ช่องทาง (Paywall & Webhook)
+### Flow 2: การใช้งานหน้าตู้ Kiosk และการชำระเงิน (Paywall & Webhook)
 
-เงินทุกบาทคำนวณเป็นจำนวนเต็มหน่วย **สตางค์ (`satang`: 100 บาท = 10000)** บนเซิร์ฟเวอร์เท่านั้น และเชื่อเฉพาะ **Stripe Signed Webhook** เป็นแหล่งความจริงเดียวสำหรับ PromptPay:
+เงินทุกบาทคำนวณเป็นจำนวนเต็มหน่วย **สตางค์ (`satang`: 100 บาท = 10000)** บนเซิร์ฟเวอร์เท่านั้น ผู้ให้บริการ PromptPay ทั้งระบบเลือกได้ที่ `global_settings.payment_provider` = **`stripe`** (ค่าเริ่มต้น) หรือ **`beam`** — แหล่งความจริงคือ webhook ที่ลงนามแล้วเท่านั้น (ห้ามเชื่อ callback จาก Kiosk)
 
 ```mermaid
 sequenceDiagram
@@ -122,29 +138,36 @@ sequenceDiagram
   participant Kiosk as Kiosk SPA (Chromium)
   participant Bridge as Booth Bridge (127.0.0.1:8181)
   participant Central as Central Server
-  participant Stripe as Stripe PromptPay
+  participant Pay as Stripe หรือ Beam
 
-  Kiosk->>Bridge: 1. GET /api/readiness (Preflight ตรวจเน็ต/กล้อง/ปริ้นเตอร์/คิวค้าง)
-  Bridge-->>Kiosk: ready = true (ถ้าไม่พร้อมจะบล็อกไม่ให้รับเงิน)
-  Guest->>Kiosk: 2. เลือกกรอบรูป + จำนวนใบพิมพ์เพิ่ม (+ คูปอง / บัตรคิว ถ้ามี)
-  Kiosk->>Bridge: 3. POST /api/orders (ส่งเฉพาะ frameId, extraPrints, code)
-  Bridge->>Central: Forward พร้อม BOOTH_TOKEN
+  Kiosk->>Bridge: 1. GET /api/readiness (Preflight เน็ต/กล้อง/ปริ้นเตอร์/คิวค้าง)
+  Bridge-->>Kiosk: ready = true (ไม่พร้อม = บล็อกไม่รับเงิน)
+  Guest->>Kiosk: 2. เลือกกรอบ + พิมพ์เพิ่ม (+ คูปอง / บัตรคิว)
+  Kiosk->>Bridge: 3. POST /api/orders (frameId, extraPrints, code)
+  Bridge->>Central: Forward + BOOTH_TOKEN
 
-  alt ช่องทาง A: ใช้บัตรคิว (Ticket) หรือ คูปองฟรี 100%
-    Central->>Central: ตรวจสิทธิ์ข้ามร้าน + ตัดสิทธิ์ใน db.transaction() -> amount = 0
-    Central-->>Kiosk: paymentStatus = paid, fulfillmentStatus = ready (เริ่มถ่ายทันที)
-  else ช่องทาง B: ชำระด้วย Thai PromptPay QR
-    Central->>Stripe: PaymentIntents.create(amount, currency='thb', promptpay, confirm=true)
-    Stripe-->>Central: ส่งข้อมูล PromptPay QR
-    Central-->>Kiosk: แสดง QR Code บนหน้าจอตู้ทันที (ห้ามเปิด popup นอกจอ)
-    Guest->>Stripe: สแกนจ่ายผ่านแอปธนาคาร
-    Stripe->>Central: POST /webhooks/stripe (payment_intent.succeeded + Signature Verify)
-    Central->>Central: ตรวจ amount, currency, order_id, booth_id -> อัปเดต paid / ready
-    Kiosk->>Central: Polling GET /api/orders/:id -> ได้สถานะ paid / ready
+  alt ช่องทาง A: บัตรคิว หรือ คูปองฟรี 100%
+    Central->>Central: ตัดสิทธิ์ใน db.transaction() -> amount = 0
+    Central-->>Kiosk: paid + ready (เริ่มถ่ายทันที)
+  else ช่องทาง B: PromptPay QR (ตาม provider ทั้งระบบ)
+    alt provider = stripe
+      Central->>Pay: PaymentIntents PromptPay confirm=true
+      Pay-->>Central: QR / next_action
+      Pay->>Central: POST /webhooks/stripe (Signature)
+    else provider = beam
+      Central->>Pay: Charges QR_PROMPT_PAY (satang)
+      Pay-->>Central: ENCODED_IMAGE QR
+      Pay->>Central: POST /webhooks/beam (X-Beam-Signature HMAC)
+    end
+    Central-->>Kiosk: แสดง QR ในหน้าตู้ (ห้าม popup นอกจอ)
+    Guest->>Pay: สแกนจ่ายแอปธนาคาร
+    Central->>Central: ตรวจ amount / currency / order_id / booth_id -> paid / ready
+    Kiosk->>Central: Poll GET /api/orders/:id
   end
 ```
 
-> **ระบบป้องกันเงินตกหล่น (`paid_after_cancel`):** หากลูกค้าสแกนจ่ายเงินหลังจากออเดอร์หมดเวลา (`expired`) ไปแล้ว Webhook จะ **ไม่ทิ้งเหตุการณ์นั้นเงียบๆ** แต่จะติดสถานะ **`paid_after_cancel`** พร้อมแจ้งเตือนสีแดงในหน้า Dashboard เพื่อให้ผู้ดูแลกด **เปิดสิทธิ์ให้ถ่ายใหม่ (Retry)** หรือ **บันทึกคืนเงิน (Resolve/Refund)** ได้อย่างโปร่งใส
+> **`paid_after_cancel`:** จ่ายหลังออเดอร์ `expired`/`failed` แล้ว webhook อัปเดต 0 แถว — ระบบ**ไม่กลืนเงียบ** แต่ติดธง + แจ้งเตือนแดง ให้ Retry / Resolve–Refund จาก Dashboard  
+> **Beam บน Admin:** Super Admin → แท็บ **อัปเดต & ตัวติดตั้ง Windows** → การ์ด **ช่องทาง PromptPay (Stripe / Beam)** — ใส่ Merchant ID / API Key / Webhook HMAC (mask หลังบันทึก); ตั้ง Lighthouse webhook ชี้ `https://<domain>/webhooks/beam` (`charge.succeeded` / `charge.failed`)
 
 ---
 
@@ -153,27 +176,29 @@ sequenceDiagram
 ```mermaid
 flowchart LR
   Paid["ชำระเงินสำเร็จ (ready)"] --> Claim["Bridge เรียก /orders/:id/start (capturing)"]
-  Claim --> Capture["ถ่ายรูปตามช่องของกรอบ (Webcam / USB DSLR)"]
-  Capture --> Retake["เลือกรูปถ่ายซ่อมรายช่อง + เลือกฟิลเตอร์"]
-  Retake --> Compose["รวมภาพ Composite + สร้าง GIF บน Kiosk"]
-  Compose --> Print["Bridge สั่งพิมพ์แบบเงียบเข้า Windows Printer"]
-  Compose --> Upload["Bridge อัปโหลดรูปขึ้น Central /sessions"]
-  Upload -->|"เน็ตปกติ"| Portal["ได้ลิงก์ /d/:token + QR ดาวน์โหลด + ส่งอีเมล"]
-  Upload -->|"เน็ตหลุดชั่วคราว"| Queue["บันทึกลง data/bridge/queue.json แล้วรีลองอัตโนมัติเมื่อเน็ตกลับมา"]
+  Claim --> Capture["ถ่ายตามช่อง (Webcam / DSLR :5514 หรือ digiCam fallback)"]
+  Capture --> Saving["Overlay กำลังบันทึก / กำลังจัดรูป (กันจอขาว)"]
+  Saving --> Retake["ถ่ายซ่อมรายช่อง + ฟิลเตอร์"]
+  Retake --> Compose["Composite + GIF บน Kiosk"]
+  Compose --> Print["Bridge พิมพ์เงียบเข้า Windows Printer"]
+  Compose --> Upload["Bridge อัปโหลด /sessions"]
+  Upload -->|"เน็ตปกติ"| Portal["ลิงก์ /d/:token + QR + อีเมล"]
+  Upload -->|"เน็ตหลุด"| Queue["data/bridge/queue.json แล้วรีลอง"]
   Queue --> Portal
 ```
 
-- **ไม่มีค้างไม่รู้จบ:** ทุกคำขอ `fetch()` บน Bridge ตั้งเวลา `AbortSignal.timeout(...)` และหน้า Kiosk มี `idleResetSeconds` คืนกลับหน้าต้อนรับอัตโนมัติ
-- **รูปไม่หายเมื่อเน็ตสะดุด:** ไฟล์ภาพและข้อมูลเซสชันจะถูกเก็บในคิวบนดิสก์ (`data/bridge/`) และส่งซ้ำอัตโนมัติทันทีที่เชื่อมต่อเซิร์ฟเวอร์กลางได้
+- **ไม่มีค้างไม่รู้จบ:** ทุก `fetch()` บน Bridge ใช้ `AbortSignal.timeout(...)`; Kiosk มี `idleResetSeconds` กลับหน้าต้อนรับ
+- **รูปไม่หายเมื่อเน็ตสะดุด:** คิวบนดิสก์ `data/bridge/` ส่งซ้ำเมื่อ Central กลับมา
+- **DSLR:** ชอบ `pb-camera-daemon` (`:5514`) ก่อน; ถ้าไม่ healthy จะ failover ไป digiCam (`:5513`) — หน้าต่าง digiCam ที่เห็นบางครั้ง = bootstrap fallback ไม่ใช่ Nikon Image SDK (`SDK-252/` เป็น NkImg/NEF เท่านั้น ไม่ใช้ tether)
 
 ---
 
-### Flow 4: การรับเงินผ่าน Stripe ส่วนกลาง และสรุปยอดโอนให้เจ้าของตู้
+### Flow 4: การรับเงินส่วนกลาง และสรุปยอดโอนให้เจ้าของตู้
 
-1. ทุกออเดอร์ PromptPay จากทุกตู้จะส่ง `metadata` ที่มี `order_id`, `booth_id`, `owner_id` ไปยังบัญชี **Stripe ส่วนกลาง**
-2. เมื่อเงินเข้าจริง (`payment_intent.succeeded`) ระบบบันทึกเวลา `paid_at` เป็น UTC ISO-8601 และแสดงผลใน Dashboard ตาม **เวลาประเทศไทย (`UTC+7`)**
-3. **เจ้าของตู้** สามารถดูยอดขายรายวัน/รายเดือนและ Export CSV เฉพาะตู้ของตัวเองได้ตลอดเวลา
-4. **Super Admin** ดูยอดขายรวมแยกตามเจ้าของตู้ได้ในแท็บ **เจ้าของตู้ & รหัสเปิดใช้งาน** และแท็บ **ภาพรวม & ยอดขาย** เพื่อใช้ประกอบรอบสรุปโอนเงิน (Settlement)
+1. ออเดอร์ PromptPay ทุกตู้ผูก `order_id` / `booth_id` / `owner_id` กับผู้ให้บริการที่เลือก (**Stripe PaymentIntent** หรือ **Beam charge**)
+2. เมื่อเงินเข้าจริง (webhook สำเร็จ) บันทึก `paid_at` เป็น UTC ISO-8601 แล้วแสดง Dashboard ตาม **เวลาไทย (`UTC+7`)**
+3. **เจ้าของตู้** ดูยอดรายวัน/เดือนและ Export CSV เฉพาะตู้ตัวเองได้
+4. **Super Admin** สรุปยอดแยกตามเจ้าของตู้ในแท็บ **เจ้าของตู้ & รหัสเปิดใช้งาน** และ **ภาพรวม & ยอดขาย** สำหรับ Settlement
 
 ---
 
@@ -183,16 +208,16 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-  Dev["เครื่อง Dev: รัน npm run release:publish"] --> Pack["แพ็ก dist/kiosk + src/bridge + scripts (~1-2 MB)"]
-  Pack --> Upload["อัปโหลด HTTPS -> POST /api/admin/releases (คำนวณ SHA-256)"]
-  Upload --> Hub["Release Hub บน photobooth.betweensunandmoon.coffee"]
-  Hub -->|"Super Admin / Owner กดแจ้งอัปเดต หรือหน้างานกด Update-PhotoBooth.bat"| Guard{"มีลูกค้ากำลังถ่ายอยู่ไหม?"}
-  Guard -->|"มี (activeOrderId != null)"| Wait["ระงับการอัปเดต ห้ามขัดจังหวะลูกค้า"]
-  Guard -->|"ว่าง"| Verify["โหลด .zip ด้วย BOOTH_TOKEN + ตรวจ SHA-256"]
-  Verify --> Backup["แบ็กอัปโค้ดเดิมลง data/backup-prev/ (ไม่แตะ .env.agent / data/bridge)"]
-  Backup --> Swap["แตกไฟล์ใหม่ + สตาร์ต Bridge + ทดสอบ /api/readiness ภายใน 15 วิ"]
-  Swap -->|"ผ่าน"| Done["แจ้ง /releases/ack เสร็จสมบูรณ์"]
-  Swap -->|"สตาร์ตไม่ขึ้น"| Rollback["Rollback กู้ไฟล์จาก data/backup-prev/ กลับอัตโนมัติ"]
+  Dev["เครื่อง Dev: RELEASE_NOTES=… npm run release:publish"] --> Pack["แพ็ก dist/kiosk + src/bridge + scripts + native/camera-daemon (~7–8 MB)"]
+  Pack --> Upload["HTTPS POST /api/admin/releases (SHA-256)"]
+  Upload --> Hub["Release Hub บนโดเมน production"]
+  Hub -->|"Super Admin fleet-push / Owner แจ้งอัปเดต / Update-PhotoBooth.bat"| Guard{"มีลูกค้ากำลังถ่ายอยู่ไหม?"}
+  Guard -->|"มี (activeOrderId != null)"| Wait["ระงับอัปเดต — ห้ามขัดลูกค้า"]
+  Guard -->|"ว่าง"| Verify["โหลด .zip + BOOTH_TOKEN + ตรวจ SHA-256"]
+  Verify --> Backup["แบ็กอัป data/backup-prev/ (ไม่แตะ .env.agent / data/bridge)"]
+  Backup --> Swap["แตกไฟล์ + สตาร์ต Bridge + /api/readiness ~15 วิ"]
+  Swap -->|"ผ่าน"| Done["POST /releases/ack"]
+  Swap -->|"สตาร์ตไม่ขึ้น"| Rollback["Rollback จาก data/backup-prev/"]
 ```
 
 ---
@@ -221,8 +246,8 @@ flowchart TB
 
 | อาการที่ลูกค้าแจ้ง | สาเหตุที่เป็นไปได้ | วิธีตรวจสอบและแก้ไข |
 |---|---|---|
-| **สแกนจ่าย PromptPay แล้ว แต่หน้าตู้ไม่เริ่มถ่าย** | 1) Webhook จาก Stripe ยังไม่ตั้งค่าหรือ Secret ไม่ตรง 2) ลูกค้าโอนเงินช้าหลังหมดเวลา (ติด `paid_after_cancel`) | 1. เช็กแท็บ **ภาพรวม & ยอดขาย** ค้นหาออเดอร์นั้น<br>2. ถ้าขึ้น **`paid_after_cancel`** หรือ **`paid` แต่ยังไม่ถ่าย** กดปุ่ม **Retry** เพื่อให้ตู้รับคิวถ่ายทันที หรือกด **Resolve / Refund** หากคืนเงินแล้ว<br>3. เช็ก Webhook Delivery ใน Stripe Dashboard (`https://photobooth.betweensunandmoon.coffee/webhooks/stripe`) |
-| **หน้าตู้ขึ้น "ระบบไม่พร้อมใช้งาน" กดเริ่มไม่ได้** | กล้องหลุด, ปริ้นเตอร์ไม่ได้เลือก/ออฟไลน์, เน็ตหลุด หรือมีออเดอร์ค้าง | รัน **`Doctor-PhotoBooth.bat`** บนเครื่องตู้เพื่อดูสาเหตุที่ฟ้องใน `/api/readiness` จากนั้นเช็กสาย USB กล้อง/ปริ้นเตอร์ หรือรีสตาร์ตด้วย `Stop-PhotoBooth.bat` แล้วเปิด `Start-PhotoBooth.bat` |
+| **สแกนจ่าย PromptPay แล้ว แต่หน้าตู้ไม่เริ่มถ่าย** | 1) Webhook ของ provider ที่ใช้อยู่ยังไม่ตั้ง/Secret ไม่ตรง 2) จ่ายช้าหลังหมดเวลา (`paid_after_cancel`) | 1. แท็บ **ภาพรวม & ยอดขาย** หาออเดอร์<br>2. ถ้า **`paid_after_cancel`** หรือ paid แต่ยังไม่ถ่าย → **Retry** หรือ **Resolve / Refund**<br>3. ถ้า provider = Stripe เช็ก Dashboard → `/webhooks/stripe`; ถ้า Beam เช็ก Lighthouse → `/webhooks/beam` + HMAC ในการ์ด **ช่องทาง PromptPay** |
+| **หน้าตู้ขึ้น "ระบบไม่พร้อมใช้งาน" กดเริ่มไม่ได้** | กล้องหลุด, daemon/digiCam ไม่ขึ้น, ปริ้นเตอร์ออฟไลน์, เน็ตหลุด หรือออเดอร์ค้าง | รัน **`Doctor-PhotoBooth.bat`** ดู `/api/readiness`; เช็ก USB + `pb-camera-daemon` / digiCam; `Stop-PhotoBooth.bat` แล้ว `Start-PhotoBooth.bat` |
 | **ตู้ขึ้น `401 unauthorized` เชื่อมเซิร์ฟเวอร์ไม่ได้** | `BOOTH_TOKEN` ผิด, ถูก Rotate ใหม่ หรือตู้ถูกกดปิดใช้งาน (`enabled = false`) | 1. เช็กในแท็บ **เครื่องบูธ** ว่าตู้เปิดใช้งานอยู่หรือไม่<br>2. หาก Token หายหรือเพี้ยน กด **Rotate Token** แล้วนำ Token ใหม่ไปใส่ใน `.env.agent` บนเครื่องตู้ (หรือรันคำสั่งติดตั้งใหม่) |
 | **ถ่ายรูปเสร็จแล้วแต่ปริ้นไม่ออก** | ชื่อปริ้นเตอร์ใน `.env.agent` (`PRINTER_NAME`) ไม่ตรงกับ Windows, กระดาษหมด หรือ Spooler ค้าง | รัน `Doctor-PhotoBooth.bat` ดูรายชื่อปริ้นเตอร์จริงใน Windows, ตั้งชื่อให้ตรงใน `.env.agent` หรือในแท็บตั้งค่าเครื่องบูธ และเช็ก Windows Print Queue |
 | **ถ่ายเสร็จแล้วเน็ตหลุด ลูกค้ายังไม่ได้รูป** | อินเทอร์เน็ตหน้าร้านสะดุดตอนอัปโหลดรูป | ไม่ต้องปิดเครื่องและห้ามลบโฟลเดอร์ `data/bridge/` เมื่อเน็ตกลับมา Bridge จะอัปโหลดจากคิวอัตโนมัติ และผู้ดูแลสามารถส่งลิงก์ `/d/<token>` จากตารางออเดอร์ใน Dashboard ให้ลูกค้าย้อนหลังได้ |
@@ -244,24 +269,29 @@ flowchart TB
 |---|---|
 | `npm run check` | รันชุดตรวจสอบครบทั้งหมด (`lint` + `format:check` + `typecheck` + `test` + `build`) **ต้องผ่านก่อน Deploy ทุกครั้ง** |
 | `npm run format` | จัดรูปแบบโค้ดทั้งโปรเจกต์ด้วย Prettier |
-| `npm test` | รัน Automated Tests (`tests/*.test.mjs`) ด้วย in-memory SQLite และ Mock Stripe |
-| `npm run build` | Build หน้าเว็บ `web/admin` (`dist/admin/`) และ `web/kiosk` (`dist/kiosk/`) |
-| `npm run pack:windows` | แพ็กชุดติดตั้ง Windows (`release/photobooth-windows-booth.zip`, ไม่ถูก commit ลง Git) |
-| `npm run release:publish` | แพ็กและอัปโหลด Windows Release ขึ้น `photobooth.betweensunandmoon.coffee` โดยตรงผ่าน HTTPS |
+| `npm test` | Automated tests (`tests/*.test.mjs`) — in-memory SQLite, mock Stripe/Beam |
+| `npm run build` | Build `web/admin` → `dist/admin/` และ `web/kiosk` → `dist/kiosk/` |
+| `npm run pack:windows` | แพ็ก `release/photobooth-windows-booth.zip` (ไม่ commit) |
+| `npm run release:publish` | แพ็ก + อัปโหลด OTA ขึ้น production (`RELEASE_NOTES=…` ได้) |
+
+> **เกตปล่อยของ:** ห้าม `git commit` / `git push` / Deploy VPS / `release:publish` โดยไม่ได้รับการยืนยันจากผู้ใช้ — ดู `.cursor/rules/require-confirm-before-release.mdc`
 
 ### การ Deploy เซิร์ฟเวอร์กลางขึ้น VPS (`Host bsm`)
 
-> **ข้อควรระวังบน `Host bsm`:** ห้ามรัน `--profile vps` (Caddy) เพราะ `bsm-costing-nginx-1` ถือพอร์ต 80/443 อยู่แล้ว ให้ใช้ `docker compose up -d --build` (รันที่ `127.0.0.1:8080`) เท่านั้น
+> **ข้อควรระวังบน `Host bsm`:** ห้ามรัน `--profile vps` (Caddy) เพราะ `bsm-costing-nginx-1` ถือพอร์ต 80/443 อยู่แล้ว — ใช้ `docker compose up -d --build` ที่ `127.0.0.1:8080` เท่านั้น และ**ฝัง `BUILD_COMMIT`** ให้ `/health` ตรงกับ Git
 
 ```bash
-# 1. ตรวจสอบโค้ดและ push ขึ้น Git
-npm run check
+# 1. คุณภาพโค้ด + push (หลังได้รับยืนยัน)
+npm run format && npm run check
 git push origin main
 
-# 2. ส่งโค้ดเวอร์ชันล่าสุดไป /opt/photobooth-payments และ rebuild container
-git archive --format=tar HEAD | ssh bsm "tar -xf - -C /opt/photobooth-payments && cd /opt/photobooth-payments && docker compose up -d --build && docker compose ps"
+# 2. ส่ง archive สะอาดขึ้น /opt/photobooth-payments แล้ว rebuild
+COMMIT=$(git rev-parse --short HEAD)
+git archive --format=tar HEAD | ssh bsm "tar -xf - -C /opt/photobooth-payments"
+ssh bsm "cd /opt/photobooth-payments && BUILD_COMMIT=$COMMIT docker compose up -d --build"
 
-# 3. ตรวจสอบสถานะเซิร์ฟเวอร์จริง
+# 3. ตรวจสุขภาพ (ควรเห็น version + commit ตรง HEAD)
+ssh bsm "curl -fsS http://127.0.0.1:8080/health && echo ''"
 curl -fsS https://photobooth.betweensunandmoon.coffee/health
 ```
 
@@ -269,16 +299,32 @@ curl -fsS https://photobooth.betweensunandmoon.coffee/health
 
 | ไฟล์ | การใช้งาน |
 |---|---|
-| `Start-PhotoBooth.bat` | เปิดตู้ใช้งาน (ลง Node 22 อัตโนมัติถ้าขาด + สตาร์ต Bridge + Watchdog + เปิด Kiosk เต็มจอ) |
-| `Update-PhotoBooth.bat` | อัปเดตซอฟต์แวร์ผ่าน Domain OTA (ตรวจ SHA-256 + Auto-Rollback, ไม่ทับ `.env.agent`) |
-| `Doctor-PhotoBooth.bat` | ตรวจสุขภาพเครื่องตู้ทั้งระบบ 1 คลิก |
-| `Install-AutoStart.bat` | เปิด/ปิด การเปิด Kiosk อัตโนมัติเมื่อเปิดเครื่อง Windows |
-| `Setup-CustomerCloudflare.bat` | ผูก Cloudflare Tunnel ของลูกค้าเอง (ตัวเลือกเสริม แยกจากบัญชีส่วนกลาง) |
-| `Stop-PhotoBooth.bat` | ปิดหน้าจอ Kiosk และหยุด Bridge อย่างปลอดภัย |
+| `Start-PhotoBooth.bat` | เปิดตู้ (Node 22 ถ้าขาด + Bridge + Watchdog + Kiosk + ฝัง Remote SSH task ถ้ายังไม่ครบ) |
+| `Update-PhotoBooth.bat` | Domain OTA (SHA-256 + Auto-Rollback, ไม่ทับ `.env.agent`; SSH task ไม่ถูก kill-switch) |
+| `Doctor-PhotoBooth.bat` | ตรวจสุขภาพเครื่องตู้ 1 คลิก |
+| `Install-AutoStart.bat` | เปิด/ปิด Kiosk อัตโนมัติตอนบูต Windows |
+| `Setup-CustomerCloudflare.bat` | ผูก Cloudflare Tunnel ของลูกค้าเอง (ตัวเลือกเสริม) |
+| `Stop-PhotoBooth.bat` | ปิด Kiosk + Bridge อย่างปลอดภัย (ไม่ยุ่ง PhotoBooth-RemoteSSH) |
+
+Remote SSH จาก Admin: one-liner `irm https://<domain>/ssh.ps1 | iex` (รันครั้งหนึ่งหลัง OTA ใหญ่เพื่อฝัง `PhotoBooth-RemoteSSH` + Guard บนเครื่องเดิม) — รายละเอียดใน [`docs/DEPLOYMENT_AND_OPERATIONS_TH.md`](docs/DEPLOYMENT_AND_OPERATIONS_TH.md)
 
 ---
 
-## 6. การป้องกันข้อมูลบวมและการสำรองฐานข้อมูล (Storage Guard & SQLite Backup)
+## 6. หมายเหตุ SDK กล้อง Nikon / Canon (อย่าสับสนชื่อโฟลเดอร์)
+
+| โฟลเดอร์ (local, gitignored) | บทบาท | ใช้ใน runtime? |
+|---|---|---|
+| `S-SDKD5000-011BF-ALLIN/` | Camera / MAID Type0003 (D5000/D90) | Phase A smoke + future `PB_CAMERA_BACKEND=maid` — **ยัง gated** (`nativeReady=false`); production ยังผ่าน digiCam `Devices.dll` |
+| `SDK-252/` | Nikon **Image** SDK (NkImg / File Library — NEF/สี) | **ไม่ใช้** tether |
+| Canon EDSDK (นอก repo) | Phase D | ตั้ง `PB_EDSDK_DIR` เมื่อมี license — gated จน soak |
+
+**ตัด digiCam:** ห้ามจนกว่า Phase C (Nikon) / Phase D (Canon) ผ่าน soak — default `PB_CAMERA_DIGICAM_FALLBACK=1`. Webcam ไม่เกี่ยว
+
+รายละเอียด: [`docs/kiosk-and-hardware.md`](docs/kiosk-and-hardware.md), [`native/camera-daemon/README.md`](native/camera-daemon/README.md), `scripts/smoke-nikon-maid-phase-a.ps1`
+
+---
+
+## 7. การป้องกันข้อมูลบวมและการสำรองฐานข้อมูล (Storage Guard & SQLite Backup)
 
 - **ฐานข้อมูลปัจจุบัน:** ใช้ **SQLite (`better-sqlite3`, โหมด `WAL`, `foreign_keys = ON`, `busy_timeout = 5000`)** ที่ `/app/data/photobooth.sqlite` บน Docker Volume ของ `Host bsm` (ยังไม่จำเป็นต้องย้ายไป PostgreSQL `10.0.0.2` จนกว่าจะขยายหลาย VPS พร้อมกัน)
 - **ระบบลบภาพอัตโนมัติ 3 ชั้น (`src/server/cleanup.mjs`):**

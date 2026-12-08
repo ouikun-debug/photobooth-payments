@@ -12,12 +12,12 @@ namespace PbCameraDaemon
     internal sealed class LoopbackHttpServer
     {
         private readonly string _prefix;
-        private readonly CameraWorker _worker;
+        private readonly ICameraSession _worker;
         private HttpListener _listener;
         private Thread _acceptThread;
         private volatile bool _running;
 
-        public LoopbackHttpServer(string prefix, CameraWorker worker)
+        public LoopbackHttpServer(string prefix, ICameraSession worker)
         {
             if (string.IsNullOrWhiteSpace(prefix)) throw new ArgumentException("prefix");
             if (worker == null) throw new ArgumentNullException("worker");

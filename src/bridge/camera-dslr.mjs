@@ -6,6 +6,7 @@ import path from 'node:path';
 import { exec, execFile, spawn as nodeSpawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHeadlessDslrAdapter, probeHeadlessDaemon } from './camera-dslr-headless.mjs';
+import { mustKeepDigicamFallback, resolveNativeCameraPolicy } from './camera-native-policy.mjs';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -1196,12 +1197,14 @@ export function normalizeDslrProvider(raw) {
 /**
  * Prefer pb-camera-daemon (:5514) when DSLR_PROVIDER=auto|headless; fall back to digiCamControl (:5513).
  * Auto mode re-probes (not sticky): headless death → digicam; digicam + daemon up later → headless.
+ * Native maid/edsdk health without runtime flags / nativeReady is treated as down (strict Phase A–D gates).
  */
 export function createPreferredDslrAdapter({
   dslrProvider = process.env.DSLR_PROVIDER || 'auto',
   dslrHeadlessUrl = process.env.DSLR_HEADLESS_URL || 'http://127.0.0.1:5514',
   dslrApiUrl = process.env.DSLR_API_URL || 'http://127.0.0.1:5513',
   fetchImpl,
+  nativePolicy = resolveNativeCameraPolicy(),
   /** Cache TTL while on digicam before re-checking whether headless came online (ms). */
   providerProbeCacheMsDigicam = 5_000,
   /** Cache TTL while on headless before re-checking health (ms). Dead daemon fails over immediately. */
@@ -1209,6 +1212,7 @@ export function createPreferredDslrAdapter({
   ...rest
 } = {}) {
   const preference = normalizeDslrProvider(dslrProvider);
+  const keepDigicam = mustKeepDigicamFallback(nativePolicy);
   const digicam = createDslrAdapter({ dslrApiUrl, ...rest });
   let headless = null;
   try {
@@ -1285,7 +1289,11 @@ export function createPreferredDslrAdapter({
 
       if (!force && selected && now - selectedAt < cacheMs) {
         if (selected === 'headless' && headless) {
-          const quick = await probeHeadlessDaemon(dslrHeadlessUrl, { timeoutMs: 400, fetchImpl });
+          const quick = await probeHeadlessDaemon(dslrHeadlessUrl, {
+            timeoutMs: 400,
+            fetchImpl,
+            policy: nativePolicy,
+          });
           if (quick.ok) {
             selectedAt = Date.now();
             return selected;
@@ -1300,8 +1308,19 @@ export function createPreferredDslrAdapter({
         await applySelection('digicamcontrol');
         return selected;
       }
-      const probe = await probeHeadlessDaemon(dslrHeadlessUrl, { timeoutMs: 800, fetchImpl });
-      await applySelection(probe.ok ? 'headless' : 'digicamcontrol');
+      const probe = await probeHeadlessDaemon(dslrHeadlessUrl, {
+        timeoutMs: 800,
+        fetchImpl,
+        policy: nativePolicy,
+      });
+      if (probe.ok) {
+        await applySelection('headless');
+      } else if (keepDigicam) {
+        await applySelection('digicamcontrol');
+      } else {
+        // Hard-cut mode: no digiCam net — stay on headless even if down (readiness will fail).
+        await applySelection('headless');
+      }
       return selected;
     })();
     try {

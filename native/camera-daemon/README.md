@@ -1,8 +1,20 @@
 # `pb-camera-daemon` (headless DSLR)
 
-Loopback HTTP daemon (`http://127.0.0.1:5514`) that drives Nikon/Canon USB cameras **without** opening `CameraControl.exe` WPF windows.
+Loopback HTTP daemon (`http://127.0.0.1:5514`) that drives USB DSLRs **without** opening `CameraControl.exe` WPF windows.
 
-## Runtime dependency
+## Backends (Phases A–D)
+
+| `PB_CAMERA_BACKEND` | Status | Notes |
+|---|---|---|
+| **`digicam_devices` (default)** | Production | Loads digiCam `CameraControl.Devices.dll` via reflection (Nikon MAID + Canon EDSDK inside DCC). **x86** build. |
+| **`maid`** | Gated scaffold (Phase B) | Loads `Type0003.md3` if `PB_MAID_DIR` set; **`nativeReady=false`** until Phase A smoke + LV/capture port. Bridge **ignores** until `PB_CAMERA_MAID_RUNTIME=1`. |
+| **`edsdk`** | Gated scaffold (Phase D) | Looks for EDSDK under `PB_EDSDK_DIR`; **`nativeReady=false`** until licensed SDK + soak. Bridge ignores until `PB_CAMERA_EDSDK_RUNTIME=1`. |
+
+**Strict cutover:** keep `PB_CAMERA_DIGICAM_FALLBACK=1` (default). Do **not** set `PB_CAMERA_ALLOW_HARD_CUT=1` with fallback `0` until the matching brand has field soak (Phase C Nikon / Phase D Canon). Webcam (`cameraMode=webrtc`) never uses this daemon.
+
+`auto` as backend name maps to **`digicam_devices`** (no silent native switch).
+
+## Runtime dependency (default backend)
 
 Uses the booth’s installed digiCamControl tree:
 
@@ -15,7 +27,7 @@ Set `DCC_DIR` to override the default `C:\Program Files (x86)\digiCamControl`.
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/health` | JSON readiness / camera list / LV stats |
+| `GET` | `/health` | JSON readiness / `backend` / `nativeReady` / camera list / LV stats |
 | `POST` | `/liveview/start` | Start Live View (RAM JPEG pump) |
 | `POST` | `/liveview/stop` | Stop Live View |
 | `GET` | `/liveview.jpg` | Latest JPEG (`X-Frame-Seq`) or `204` |
@@ -26,15 +38,33 @@ Idle Live View auto-stops after ~10s with no HTTP readers.
 ## Build (Windows booth or CI)
 
 ```powershell
+# Default production (digiCam Devices.dll) — x86
 powershell -NoProfile -ExecutionPolicy Bypass -File .\native\camera-daemon\build.ps1
+
+# x64 only when experimenting with gated MAID Type0003.md3 (do not mix with x86 DCC)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\native\camera-daemon\build.ps1 -Platform x64
 ```
 
 Produces `native/camera-daemon/bin/pb-camera-daemon.exe` (gitignored `*.exe`). The Windows OTA pack ships **sources + `build.ps1`**; bootstrap compiles on first use when an exe is missing.
 
+## Phase A smoke (Nikon D5000)
+
+On the booth PC (not macOS):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-nikon-maid-phase-a.ps1
+```
+
+Then run Nikon’s `Type0003_CtrlSample_Win` for enum / Live View / capture. Only after PASS: implement real MAID LV in-daemon and soak before `PB_CAMERA_MAID_RUNTIME=1`.
+
 ## Nikon `S-SDKD5000-011BF-ALLIN/`
 
-Reference / field validation only (MAID Type0003 docs + x64 samples). **Do not** redistribute or bind those binaries in this daemon — bitness and license differ from the digiCamControl x86 host path.
+Reference / field validation only (MAID Type0003 docs + x64 samples). **Do not** redistribute in OTA without license review. Point `PB_MAID_DIR` at `Module\Win\Binary Files\x64` locally.
 
 ## Nikon Image SDK `SDK-252/` (NkImg)
 
-Not used. That tree is Nikon’s **Image** SDK (NEF/color processing), not USB Live View/capture. Runtime tether stays on digiCamControl `Devices.dll`. Keep local copies gitignored — do not pack into OTA.
+Not used. That tree is Nikon’s **Image** SDK (NEF/color processing), not USB Live View/capture.
+
+## Canon EDSDK (Phase D)
+
+Obtain Canon EDSDK under license; set `PB_EDSDK_DIR`. Scaffold reports `backend=edsdk` + `nativeReady=false` until LV/capture is implemented and soaked. Until then Canon booths keep digiCam.

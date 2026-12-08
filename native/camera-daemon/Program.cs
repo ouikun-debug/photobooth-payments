@@ -8,8 +8,8 @@ namespace PbCameraDaemon
 {
     /// <summary>
     /// Headless loopback DSLR daemon for PhotoBooth.
-    /// Loads digiCamControl's CameraControl.Devices.dll (Nikon MAID + Canon EDSDK) via reflection —
-    /// no WPF windows, no CameraControl.exe GUI.
+    /// Default backend: digiCamControl CameraControl.Devices.dll (Nikon MAID + Canon EDSDK via DCC).
+    /// Optional backends: maid | edsdk (gated until field soak — Bridge must keep digiCam fallback).
     /// </summary>
     internal static class Program
     {
@@ -19,60 +19,101 @@ namespace PbCameraDaemon
         [STAThread]
         private static int Main(string[] args)
         {
-            string dccDir = ResolveDigiCamDir(args);
-            string listenUrl = ResolveListenUrl(args);
+            CameraBackendKind backend;
+            try
+            {
+                backend = CameraBackendConfig.Resolve(args);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("pb-camera-daemon: " + ex.Message);
+                return 1;
+            }
+
+            string listenUrl;
+            try
+            {
+                listenUrl = ResolveListenUrl(args);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("pb-camera-daemon: " + ex.Message);
+                return 1;
+            }
+
             int idleStopMs = ResolveIdleStopMs(args);
+            ICameraSession worker;
 
-            if (string.IsNullOrWhiteSpace(dccDir) || !Directory.Exists(dccDir))
+            if (backend == CameraBackendKind.Maid)
             {
-                Console.Error.WriteLine("pb-camera-daemon: digiCamControl folder not found. Set DCC_DIR or install digiCamControl.");
-                return 2;
+                string maidDir = CameraBackendConfig.ResolveMaidModuleDir(args);
+                worker = new NativeGatedSession(CameraBackendKind.Maid, maidDir);
+                Console.WriteLine(
+                    "pb-camera-daemon backend=maid (GATED — nativeReady=false until Phase A smoke + MAID LV port). digiCam fallback required.");
             }
+            else if (backend == CameraBackendKind.Edsdk)
+            {
+                string edsdkDir = CameraBackendConfig.ResolveEdsdkDir(args);
+                worker = new NativeGatedSession(CameraBackendKind.Edsdk, edsdkDir);
+                Console.WriteLine(
+                    "pb-camera-daemon backend=edsdk (GATED — nativeReady=false until Phase D soak). digiCam fallback required for Canon.");
+            }
+            else
+            {
+                string dccDir = ResolveDigiCamDir(args);
+                if (string.IsNullOrWhiteSpace(dccDir) || !Directory.Exists(dccDir))
+                {
+                    Console.Error.WriteLine(
+                        "pb-camera-daemon: digiCamControl folder not found. Set DCC_DIR or install digiCamControl.");
+                    return 2;
+                }
 
-            string devicesDll = Path.Combine(dccDir, "CameraControl.Devices.dll");
-            if (!File.Exists(devicesDll))
-            {
-                Console.Error.WriteLine("pb-camera-daemon: missing CameraControl.Devices.dll in " + dccDir);
-                return 3;
-            }
+                string devicesDll = Path.Combine(dccDir, "CameraControl.Devices.dll");
+                if (!File.Exists(devicesDll))
+                {
+                    Console.Error.WriteLine("pb-camera-daemon: missing CameraControl.Devices.dll in " + dccDir);
+                    return 3;
+                }
 
-            try
-            {
-                SetDllDirectory(dccDir);
-            }
-            catch
-            {
-                // Best-effort; native EDSDK/Nikon modules still resolve via PATH/CurrentDirectory.
-            }
-
-            try
-            {
-                Directory.SetCurrentDirectory(dccDir);
-            }
-            catch
-            {
-                // ignore
-            }
-
-            AppDomain.CurrentDomain.AssemblyResolve += (sender, resolveArgs) =>
-            {
                 try
                 {
-                    var name = new AssemblyName(resolveArgs.Name).Name + ".dll";
-                    string candidate = Path.Combine(dccDir, name);
-                    if (File.Exists(candidate))
-                    {
-                        return Assembly.LoadFrom(candidate);
-                    }
+                    SetDllDirectory(dccDir);
+                }
+                catch
+                {
+                    // Best-effort
+                }
+
+                try
+                {
+                    Directory.SetCurrentDirectory(dccDir);
                 }
                 catch
                 {
                     // ignore
                 }
-                return null;
-            };
 
-            var worker = new CameraWorker(dccDir, idleStopMs);
+                AppDomain.CurrentDomain.AssemblyResolve += (sender, resolveArgs) =>
+                {
+                    try
+                    {
+                        var name = new AssemblyName(resolveArgs.Name).Name + ".dll";
+                        string candidate = Path.Combine(dccDir, name);
+                        if (File.Exists(candidate))
+                        {
+                            return Assembly.LoadFrom(candidate);
+                        }
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
+                    return null;
+                };
+
+                worker = new CameraWorker(dccDir, idleStopMs, "digicam_devices");
+            }
+
             try
             {
                 worker.Start();
@@ -80,6 +121,7 @@ namespace PbCameraDaemon
             catch (Exception ex)
             {
                 Console.Error.WriteLine("pb-camera-daemon: camera worker failed to start: " + ex.Message);
+                try { worker.Dispose(); } catch { }
                 return 4;
             }
 
@@ -95,7 +137,11 @@ namespace PbCameraDaemon
                 return 5;
             }
 
-            Console.WriteLine("pb-camera-daemon listening on " + listenUrl + " (DCC_DIR=" + dccDir + ")");
+            Console.WriteLine(
+                "pb-camera-daemon listening on "
+                    + listenUrl
+                    + " backend="
+                    + CameraBackendConfig.ToWireName(backend));
 
             var exit = new ManualResetEvent(false);
             Console.CancelKeyPress += (s, e) =>
@@ -124,7 +170,7 @@ namespace PbCameraDaemon
 
         private static string ResolveDigiCamDir(string[] args)
         {
-            string fromArg = GetArg(args, "--dcc-dir");
+            string fromArg = CameraBackendConfig.GetArg(args, "--dcc-dir");
             if (!string.IsNullOrWhiteSpace(fromArg)) return fromArg.Trim();
 
             string fromEnv = Environment.GetEnvironmentVariable("DCC_DIR");
@@ -143,7 +189,7 @@ namespace PbCameraDaemon
 
         private static string ResolveListenUrl(string[] args)
         {
-            string fromArg = GetArg(args, "--listen");
+            string fromArg = CameraBackendConfig.GetArg(args, "--listen");
             if (!string.IsNullOrWhiteSpace(fromArg)) return NormalizeListen(fromArg);
 
             string fromEnv = Environment.GetEnvironmentVariable("PB_CAMERA_DAEMON_URL");
@@ -154,7 +200,7 @@ namespace PbCameraDaemon
 
         private static int ResolveIdleStopMs(string[] args)
         {
-            string fromArg = GetArg(args, "--idle-stop-ms");
+            string fromArg = CameraBackendConfig.GetArg(args, "--idle-stop-ms");
             int parsed;
             if (!string.IsNullOrWhiteSpace(fromArg) && int.TryParse(fromArg, out parsed) && parsed >= 1000)
             {
@@ -179,23 +225,6 @@ namespace PbCameraDaemon
                 return s;
             }
             throw new ArgumentException("Listen URL must be loopback http://127.0.0.1:PORT/");
-        }
-
-        private static string GetArg(string[] args, string name)
-        {
-            if (args == null) return null;
-            for (int i = 0; i < args.Length; i++)
-            {
-                if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
-                {
-                    return args[i + 1];
-                }
-                if (args[i] != null && args[i].StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
-                {
-                    return args[i].Substring(name.Length + 1);
-                }
-            }
-            return null;
         }
     }
 }

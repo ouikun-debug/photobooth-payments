@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { isHeadlessDaemonUsable, resolveNativeCameraPolicy } from './camera-native-policy.mjs';
 
 const ALLOWED_CAPTURE_MODES = new Set(['Capture', 'CaptureNoAf']);
 
@@ -28,9 +29,11 @@ function frameFingerprint(buf) {
 
 /**
  * Probe pb-camera-daemon /health on loopback.
+ * Gated native backends (maid/edsdk with nativeReady=false) are NOT usable — Bridge must keep digiCam.
  * @returns {Promise<{ ok: boolean, body?: object }>}
  */
-export async function probeHeadlessDaemon(baseUrl, { timeoutMs = 800, fetchImpl } = {}) {
+export async function probeHeadlessDaemon(baseUrl, { timeoutMs = 800, fetchImpl, policy } = {}) {
+  const effectivePolicy = policy || resolveNativeCameraPolicy();
   let safe;
   try {
     safe = assertLoopbackUrl(baseUrl);
@@ -44,7 +47,7 @@ export async function probeHeadlessDaemon(baseUrl, { timeoutMs = 800, fetchImpl 
       const res = await fetchImpl(`${safe}/health`, { signal: AbortSignal.timeout(timeoutMs) });
       if (!res.ok) return { ok: false };
       const body = await res.json().catch(() => null);
-      return { ok: Boolean(body?.ok !== false && body?.daemon === 'pb-camera-daemon'), body };
+      return { ok: isHeadlessDaemonUsable(body, effectivePolicy), body };
     } catch {
       return { ok: false };
     }
@@ -59,7 +62,7 @@ export async function probeHeadlessDaemon(baseUrl, { timeoutMs = 800, fetchImpl 
     } catch {
       body = null;
     }
-    return { ok: Boolean(body && body.ok !== false && body.daemon === 'pb-camera-daemon'), body };
+    return { ok: isHeadlessDaemonUsable(body, effectivePolicy), body };
   } catch {
     return { ok: false };
   }

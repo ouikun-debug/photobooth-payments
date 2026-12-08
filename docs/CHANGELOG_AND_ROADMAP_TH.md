@@ -16,17 +16,35 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.39` (`5fddfdf`)** | Beam QR + capture loading spinner + ignore `SDK-252/` — health `version=1.2.39` |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.40` releasing** | Native camera A→D scaffold (gated); อัปเดต commit หลัง OTA/deploy |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
-| **Automated Test Suite** | 🟢 **`v1.2.39`** | Beam HMAC/order/webhook/Admin + capture processing overlay (101 tests) |
+| **Automated Test Suite** | 🟢 **`v1.2.40`** | + camera-native-policy gates (106 tests) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.39` (`e741aa8d-…`)** | stable sha256 `f6cec6f7…`; รวม Kiosk capture loading / flash fix |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.40` publishing** | native camera policy + daemon backends gated; digiCam fallback ยังเปิด |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` + capture loading in 1.2.39** | Chrome/stepper + `.lf-*-v2`; spinner หลังชัตเตอร์/ก่อนรีวิว |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-09 — `v1.2.40` Native camera A→D scaffold (releasing OTA)
+**บทบาท:** Senior Dev + Software Manager — วางโครงสร้างถึง Phase D โดยไม่ตัดตาข่าย digiCam
+- **Daemon:** `PB_CAMERA_BACKEND=digicam_devices|maid|edsdk` — default ยัง Devices.dll; maid/edsdk = `NativeGatedSession` (`nativeReady=false`, LoadLibrary SDK ถ้ามี)
+- **Bridge:** [`camera-native-policy.mjs`](../src/bridge/camera-native-policy.mjs) — probe ปฏิเสธ maid/edsdk จนกว่า `PB_CAMERA_MAID_RUNTIME` / `PB_CAMERA_EDSDK_RUNTIME` + `nativeReady`; `PB_CAMERA_DIGICAM_FALLBACK` default 1
+- **Phase A:** [`scripts/smoke-nikon-maid-phase-a.ps1`](../scripts/smoke-nikon-maid-phase-a.ps1) เช็กลิสต์ Windows+D5000
+- **Webcam / Payment / UI:** ไม่แตะ; Canon ยังพึ่ง digiCam จน Phase D soak
+- **Tests:** `tests/camera-native-policy.test.mjs` (106 tests)
+- **Docs:** README, `native/camera-daemon/README.md`, `docs/kiosk-and-hardware.md`, ไฟล์นี้
+- **Database Migration:** ไม่มี
+- **Deploy / OTA:** Windows Booth OTA `v1.2.40` — ยังห้าม hard-cut digiCam จนกว่า soak
+
+### 2026-12-09 — อัปเดต `README.md` ให้ตรงสถานะ `v1.2.39`
+**หัวข้อ:** README หลักสะท้อน production ปัจจุบัน
+- **เพิ่ม:** สถานะเวอร์ชัน/schema, ลิงก์ changelog + analytics + camera-daemon, Beam webhook ใน architecture diagram, `pb-camera-daemon` / digiCam failover, การ์ดช่องทาง PromptPay ใน Admin, deploy ด้วย `BUILD_COMMIT`, Remote SSH one-liner
+- **แก้:** Flow PromptPay ไม่ผูก Stripe อย่างเดียว; ขนาด OTA ~7–8 MB; ตารางซัพพอร์ต Beam
+- **Database Migration:** ไม่มี
+- **Deploy:** ไม่ต้อง (docs only)
 
 ### 2026-12-09 — `v1.2.39` Beam PromptPay + capture loading + ignore SDK-252 (Live)
 **หัวข้อ:** รวม Beam QR (Admin API keys), แก้จอขาวหลังชัตเตอร์ + spinner, gitignore Nikon Image SDK
@@ -697,6 +715,11 @@
 - [x] **Capture loading UX (flash forwards + saving/finishing spinner + review strip spinner)**: ไม่ให้จอขาวค้างระหว่าง `grabSingleFrame` (local, รอ OTA)
 - [x] **Beam Checkout QR PromptPay + Admin API key form (global stripe|beam)**: Charges `QR_PROMPT_PAY` + `/webhooks/beam` + migration v10 — Live `v1.2.39` (`5fddfdf`) + OTA `e741aa8d-…`
 - [x] **Headless `pb-camera-daemon` (Devices.dll) + digiCam `:5513` auto fallback**: zero WPF windows for Nikon/Canon; `S-SDKD5000` reference-only (`v1.2.38` local)
+- [x] **Native camera A→D scaffold (gated)**: `PB_CAMERA_BACKEND` + policy gates + Phase A smoke script; digiCam fallback default ON — LV port / hard-cut ยังไม่เปิด
+- [ ] **Phase A field smoke**: รัน `smoke-nikon-maid-phase-a.ps1` + Type0003 sample LV/capture บน Windows+D5000 จริง
+- [ ] **Phase B MAID LV/capture in daemon**: หลัง A PASS — ยังคง digiCam fallback
+- [ ] **Phase C Nikon digiCam cut**: หลัง soak + `PB_CAMERA_MAID_RUNTIME=1` + hard-cut flags เฉพาะตู้ Nikon
+- [ ] **Phase D Canon EDSDK + cut**: licensed EDSDK + soak แล้วค่อยตัด digiCam ฝั่ง Canon
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ
 - [x] **OTA Unstick + Always-On SSH (`v1.2.35`)**: TEMP updater, ota-lock, no mid-OTA RemoteSSH restart, 30s command poll, 10m stale lock recovery — live + OTA published
 - [x] **Dashboard separate Update + SSH one-liners (`v1.2.36` local)**: `/update.ps1` + `/ssh.ps1` + Admin copy boxes

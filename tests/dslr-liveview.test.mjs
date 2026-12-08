@@ -764,6 +764,8 @@ function startMockHeadlessDaemon() {
       const body = JSON.stringify({
         ok: true,
         daemon: 'pb-camera-daemon',
+        backend: 'digicam_devices',
+        nativeReady: true,
         cameraConnected: true,
         cameras,
         liveViewActive,

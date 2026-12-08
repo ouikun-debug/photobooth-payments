@@ -10,11 +10,13 @@ namespace PbCameraDaemon
     /// <summary>
     /// STA-owned digiCamControl Devices session: Live View JPEG in RAM + mutexed still capture.
     /// All CameraControl.Devices.dll calls go through reflection so this project compiles without a DLL reference.
+    /// Default production backend until MAID/EDSDK field soak (Phase C/D).
     /// </summary>
-    internal sealed class CameraWorker : IDisposable
+    internal sealed class CameraWorker : ICameraSession
     {
         private readonly string _dccDir;
         private readonly int _idleStopMs;
+        private readonly string _backendName;
         private readonly object _gate = new object();
         private readonly object _frameGate = new object();
         private readonly ManualResetEventSlim _ready = new ManualResetEventSlim(false);
@@ -38,10 +40,11 @@ namespace PbCameraDaemon
         private double _fpsEstimate;
         private string _lastError = "";
 
-        public CameraWorker(string dccDir, int idleStopMs)
+        public CameraWorker(string dccDir, int idleStopMs, string backendName = "digicam_devices")
         {
             _dccDir = dccDir;
             _idleStopMs = Math.Max(1000, idleStopMs);
+            _backendName = string.IsNullOrWhiteSpace(backendName) ? "digicam_devices" : backendName.Trim();
         }
 
         public void Start()
@@ -96,6 +99,8 @@ namespace PbCameraDaemon
                 {
                     { "ok", true },
                     { "daemon", "pb-camera-daemon" },
+                    { "backend", _backendName },
+                    { "nativeReady", true },
                     { "cameraConnected", connected },
                     { "cameras", cameras },
                     { "liveViewActive", _liveViewRunning },
@@ -105,6 +110,8 @@ namespace PbCameraDaemon
                     { "lastFrameAt", _lastFrameUtc == DateTime.MinValue ? null : _lastFrameUtc.ToString("o") },
                     { "lastError", _lastError ?? "" },
                     { "dccDir", _dccDir },
+                    { "cutoverGate", "digicam_fallback_required_until_field_soak" },
+                    { "phase", "production_digicam_devices" },
                 };
             }
         }
