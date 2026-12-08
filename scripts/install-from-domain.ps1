@@ -278,14 +278,65 @@ try {
   Remove-Item Env:\PB_BOOTH_TOKEN -ErrorAction SilentlyContinue
   Remove-Item Env:\PB_INSTALL_CODE -ErrorAction SilentlyContinue
 
-  # 6. Auto-setup: Auto-Start shortcut + install cloudflared + enable sshd + register & start 24/7 PhotoBooth-RemoteSSH
+  # 6. Auto-setup: Auto-Start shortcut + install cloudflared + OpenSSH Server (sshd) + Firewall 22 + 24/7 PhotoBooth-RemoteSSH
   $BootstrapPath = Join-Path $InstallDir "scripts\windows-bootstrap.ps1"
+  $IsAdmin = $false
+  try {
+    $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch {}
+
   try {
     Set-Location $InstallDir
     $env:PB_AUTO_INSTALL = "1"
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BootstrapPath -Action InstallAutoStart -AutoInstall
+    if ($IsAdmin) {
+      Write-Host "  [INFO] Running as Administrator - installing Node.js, cloudflared, OpenSSH Server (sshd), Firewall port 22, and 24/7 Remote SSH..." -ForegroundColor Cyan
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BootstrapPath -Action InstallAutoStart -AutoInstall
+    } else {
+      Write-Host "  [INFO] Requesting Administrator permission (UAC) to install OpenSSH Server (sshd), Firewall port 22, cloudflared, and 24/7 Remote SSH..." -ForegroundColor Cyan
+      $ElevatedOk = $false
+      try {
+        $AdminProc = Start-Process -FilePath "powershell.exe" `
+          -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$BootstrapPath`"", "-Action", "InstallAutoStart", "-AutoInstall" `
+          -WorkingDirectory $InstallDir `
+          -Verb RunAs `
+          -Wait `
+          -PassThru
+        if ($AdminProc -and $AdminProc.ExitCode -eq 0) {
+          $ElevatedOk = $true
+          Write-Host "  [OK]   Elevated setup completed (OpenSSH Server + cloudflared + 24/7 Remote SSH + Auto-Start)" -ForegroundColor Green
+        } else {
+          $code = if ($AdminProc) { $AdminProc.ExitCode } else { -1 }
+          Write-Host "  [WARN] Elevated setup exited with code $code - running fallback user-level setup..." -ForegroundColor Yellow
+        }
+      } catch {
+        Write-Host "  [WARN] UAC elevation was declined or unavailable ($($_.Exception.Message)) - sshd requires Admin; running user-level setup..." -ForegroundColor Yellow
+      }
+      if (-not $ElevatedOk) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BootstrapPath -Action InstallAutoStart -AutoInstall
+      }
+    }
   } catch {
     Write-Host "  [WARN] Auto-Start / RemoteSSH setup had a warning: $($_.Exception.Message)" -ForegroundColor Yellow
+  }
+
+  # Print concise Remote SSH / sshd verification summary before launching Kiosk
+  $SshdCheck = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  if ($SshdCheck -and $SshdCheck.Status -eq "Running") {
+    Write-Host "  [OK]   OpenSSH Server (sshd): Running (Port 22 ready)" -ForegroundColor Green
+  } elseif ($SshdCheck) {
+    Write-Host "  [WARN] OpenSSH Server (sshd): Installed but status is $($SshdCheck.Status)" -ForegroundColor Yellow
+  } else {
+    Write-Host "  [WARN] OpenSSH Server (sshd): Not installed (re-run installer and approve UAC / Run as Administrator)" -ForegroundColor Yellow
+  }
+  $SshStatePath = Join-Path $InstallDir "data\bridge\remote-ssh-state.json"
+  if (Test-Path $SshStatePath) {
+    try {
+      $SshSt = Get-Content $SshStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($SshSt.running -and $SshSt.hostname) {
+        $SshLabel = if ($SshSt.sshUser) { "$($SshSt.sshUser)@$($SshSt.hostname)" } else { $SshSt.hostname }
+        Write-Host "  [OK]   Remote SSH 24/7 Tunnel: $SshLabel" -ForegroundColor Green
+      }
+    } catch {}
   }
 
   Write-Host ""

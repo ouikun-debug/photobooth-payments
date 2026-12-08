@@ -16,16 +16,33 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.16` Live / `v1.2.17` พร้อม Deploy & Publish** | ตรวจจับและแสดง **Windows SSH User ID (`remoteSshUser`)** อัตโนมัติจากทั้ง 24/7 Watchdog (`remote-ssh-tunnel.ps1`) และ Booth Bridge พร้อมฝัง `<user>@<host>` ลงปุ่มคัดลอกคำสั่ง SSH บน Admin Dashboard (รองรับชื่อผู้ใช้ที่มีช่องว่างด้วย `-l "..."` และกรอง shell metacharacters / `SYSTEM`) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.18` Live** | ติดตั้งครบจบในคำสั่งเดียว `irm .../install.ps1 \| iex`: ขอสิทธิ์ UAC อัตโนมัติเมื่อรัน PowerShell ปกติ + ติดตั้ง **OpenSSH Server (`sshd`)** ครบ 3 ชั้น (Windows Capability → Microsoft Win32-OpenSSH ZIP + `install-sshd.ps1` → winget) + เปิด Firewall พอร์ต 22 + ตั้ง `PhotoBooth-RemoteSSH` (`SYSTEM` `ONSTART`) + รีสตาร์ต Watchdog เก่าที่ค้าง |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
 | **Automated Test Suite** | 🟢 **52 / 52 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (52 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.16` Live / `v1.2.17` พร้อม Publish (`stable`)** | โค้ดพร้อมในเครื่องและผ่านการทดสอบ 100% รอการยืนยันจากผู้ใช้ก่อน Commit / Push / Deploy VPS / Publish OTA `v1.2.17` |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.18` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อมให้เครื่องตู้รับอัปเดตและติดตั้งผ่าน `irm .../install.ps1 \| iex` |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.18` ติดตั้ง OpenSSH Server (`sshd`) + Firewall 22 + 24/7 Remote SSH ครบจบอัตโนมัติใน 1 บรรทัด (`install.ps1`) แม้เปิด PowerShell ปกติ
+**หัวข้อ:** แก้ปัญหาเมื่อรัน `irm https://photobooth.betweensunandmoon.coffee/install.ps1 | iex` ในหน้าต่าง PowerShell ปกติแล้วไม่ได้ติดตั้ง OpenSSH Server (`sshd`) และ `PhotoBooth-RemoteSSH` ไม่สตาร์ต
+- **สาเหตุที่พบจริง (จากการตรวจ Nginx & DB ของเครื่อง `columboo`)**:
+  1. เมื่อผู้ใช้เปิด PowerShell ปกติ (ไม่ได้ Run as Administrator) สคริปต์ `install-from-domain.ps1` เรียก `InstallAutoStart` โดยไม่ขอสิทธิ์ UAC ทำให้ `$isAdmin = $false` → ข้ามการติดตั้ง `sshd` และ Firewall พอร์ต 22 ไปทั้งหมด
+  2. เมื่อ `Register-ScheduledTask` ล้มเหลวในโหมด non-Admin แล้วตกมา `schtasks.exe /Create` ภายใต้ `$ErrorActionPreference = "Stop"`, stderr จาก `schtasks.exe` โยน `NativeCommandError` ออกมาก่อนถึงขั้นตอนสตาร์ต `remote-ssh-tunnel.ps1`
+  3. บนเครื่อง Windows 10/11 ที่ Windows Update/WSUS บล็อก `Add-WindowsCapability` เดิม fallback แค่ `winget` ซึ่งบางเครื่องไม่มีหรือไม่ลงทะเบียน service `sshd`
+- **`scripts/install-from-domain.ps1` (Pure ASCII, No BOM)**:
+  - เพิ่มการตรวจสิทธิ์ Administrator และ **ขอสิทธิ์ UAC อัตโนมัติครั้งเดียว** (`Start-Process powershell.exe -Verb RunAs -Wait -PassThru ... -Action InstallAutoStart -AutoInstall`) เมื่อรันจาก PowerShell ปกติ เพื่อให้ติดตั้ง Node.js 22 + `cloudflared` + OpenSSH Server (`sshd`) + Firewall พอร์ต 22 + `PhotoBooth-RemoteSSH` (`NT AUTHORITY\SYSTEM`, `ONSTART`) + All-Users Auto-Start ครบในรอบเดียว (หากผู้ใช้กดปฏิเสธ UAC จะ fallback ไปติดตั้งโหมด User โดยไม่ล่ม)
+  - พิมพ์สรุปสถานะ `OpenSSH Server (sshd)` และ `Remote SSH 24/7 Tunnel` (`<user>@<hostname>`) ทันทีหลังติดตั้งเสร็จ
+- **`scripts/windows-bootstrap.ps1` (UTF-8 BOM)**:
+  - เพิ่ม `Ensure-OpenSshServerInstalled` แบบ 3 ชั้น: (1) `Get-WindowsCapability`/`Add-WindowsCapability` `OpenSSH.Server*` → (2) ดาวน์โหลด **Microsoft Win32-OpenSSH (`OpenSSH-Win64.zip`)** โดยตรงจาก GitHub (ไม่ติด API rate limit และทำงานได้แม้ Windows Update/WSUS/winget ใช้ไม่ได้) แตกไฟล์ไป `C:\Program Files\OpenSSH\` แล้วรัน `install-sshd.ps1` + เพิ่ม Machine `PATH` → (3) `winget install Microsoft.OpenSSH.Beta` พร้อมรัน `install-sshd.ps1` จากนั้นตั้ง `sshd` + `ssh-agent` เป็น `Automatic`, สั่ง `Start-Service sshd`, เปิด Firewall TCP พอร์ต 22 (`Profile Any`) และตรวจพอร์ตด้วย `Test-LocalSshPort22`
+  - ครอบ `schtasks.exe` และ `winget` ด้วย `$ErrorActionPreference = "Continue"` ป้องกัน stderr ตัดจอก่อนสตาร์ต Watchdog
+  - ตรวจสุขภาพ `remote-ssh-state.json` และรีสตาร์ต Watchdog เดิมที่ค้าง/ไม่เชื่อมต่อโดยอัตโนมัติ (โดยไม่ตัด SSH เดิมที่เชื่อมต่อดีอยู่แล้ว) พร้อมรอพิมพ์สถานะ `<user>@<hostname>` สูงสุด 12 วินาที
+  - ตรวจขนาดไฟล์ `cloudflared.exe` (> 1 MB) ใน `Copy-CloudflaredToLocalBin` ป้องกันคัดลอก App Execution Alias 0-byte, สร้าง Auto-Start Shortcut ใน `CommonStartup` เมื่อเป็น Admin และเพิ่มการตรวจ `sshd`/Port 22/`cloudflared`/Watchdog ใน `Invoke-Doctor`
+- **Automated Tests (`tests/pricing-and-bridge.test.mjs`)**:
+  - เพิ่มการทดสอบ UAC auto-elevation + non-Admin fallback, 3-stage `Ensure-OpenSshServerInstalled`, `Win32-OpenSSH` ZIP + `install-sshd.ps1`, Firewall port 22, `schtasks.exe` Continue guard, stale watchdog restart, `CommonStartup`, และ pure ASCII / UTF-8 BOM invariants (รวม **52 / 52 ผ่านทั้งหมด**)
 
 ### 2026-12-08 — `v1.2.17` แสดง Windows SSH User ID (`remoteSshUser`) อัตโนมัติบน Admin Dashboard และฝังลงคำสั่ง SSH พร้อมก๊อปวาง
 **หัวข้อ:** แก้ปัญหาไม่ทราบ Windows User ID ตอนรีโมท SSH เข้าเครื่องตู้ผ่าน Cloudflare Tunnel

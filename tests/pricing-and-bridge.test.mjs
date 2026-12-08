@@ -1392,4 +1392,31 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   );
   assert.match(bootstrapSrc, /function Copy-CloudflaredToLocalBin/);
   assert.match(bootstrapSrc, /Start-Process -FilePath \$psExe[\s\S]*?watchdogScript/);
+
+  // 5. v1.2.18 full auto-install invariants:
+  //    - install-from-domain.ps1 auto-elevates via UAC (-Verb RunAs -Wait -PassThru) when non-Admin so sshd + Firewall 22 + SYSTEM RemoteSSH install in one shot (with graceful non-Admin fallback)
+  assert.match(installSrc, /WindowsBuiltInRole\]::Administrator/);
+  assert.match(
+    installSrc,
+    /Start-Process -FilePath "powershell\.exe"[\s\S]*?-Action", "InstallAutoStart", "-AutoInstall"[\s\S]*?-Verb RunAs[\s\S]*?-Wait[\s\S]*?-PassThru/,
+  );
+  assert.match(installSrc, /if \(-not \$ElevatedOk\)/);
+  assert.match(installSrc, /Get-Service -Name "sshd"/);
+  assert.match(installSrc, /remote-ssh-state\.json/);
+
+  //    - windows-bootstrap.ps1 has 3-stage Ensure-OpenSshServerInstalled (Windows Capability -> official PowerShell/Win32-OpenSSH ZIP + install-sshd.ps1 -> winget),
+  //      verifies TCP port 22, guards schtasks.exe with ErrorActionPreference = "Continue", restarts stale watchdogs, validates copied cloudflared size > 1MB, and uses CommonStartup when Admin
+  assert.match(bootstrapSrc, /function Test-LocalSshPort22/);
+  assert.match(bootstrapSrc, /function Ensure-OpenSshServerInstalled/);
+  assert.match(
+    bootstrapSrc,
+    /https:\/\/github\.com\/PowerShell\/Win32-OpenSSH\/releases\/latest\/download\//,
+  );
+  assert.match(bootstrapSrc, /install-sshd\.ps1/);
+  assert.match(bootstrapSrc, /New-NetFirewallRule -Name "OpenSSH-Server-In-TCP"[\s\S]*?-LocalPort 22/);
+  assert.match(bootstrapSrc, /Invoke-InstallRemoteSsh[\s\S]*?Ensure-OpenSshServerInstalled/);
+  assert.match(bootstrapSrc, /\$ErrorActionPreference = "Continue"[\s\S]*?& schtasks\.exe \/Create/);
+  assert.match(bootstrapSrc, /if \(\$watchdogPids\.Count -gt 0 -and -not \$stateHealthy\)/);
+  assert.match(bootstrapSrc, /\$fi\.Length -gt 1000000/);
+  assert.match(bootstrapSrc, /GetFolderPath\("CommonStartup"\)/);
 });

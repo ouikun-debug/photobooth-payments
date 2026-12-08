@@ -612,7 +612,7 @@ function Find-CloudflaredExe {
 
 function Copy-CloudflaredToLocalBin([string]$SourcePath) {
   if (-not $SourcePath -or -not (Test-Path $SourcePath)) { return $SourcePath }
-  # If cloudflared lives under C:\Users\<user> (e.g. WinGet Links), mirror a copy into <RepoRoot>\bin\cloudflared.exe
+  # If cloudflared lives under C:\Users\<user> (e.g. WinGet Links), mirror a real binary copy into <RepoRoot>\bin\cloudflared.exe
   # so NT AUTHORITY\SYSTEM (PhotoBooth-RemoteSSH) can always execute it reliably.
   $localCf = Join-Path $RepoRoot "bin\cloudflared.exe"
   if ($SourcePath -ieq $localCf) { return $SourcePath }
@@ -622,7 +622,12 @@ function Copy-CloudflaredToLocalBin([string]$SourcePath) {
       if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
       Copy-Item -Path $SourcePath -Destination $localCf -Force
       Unblock-File -Path $localCf -ErrorAction SilentlyContinue
-      return $localCf
+      $fi = Get-Item $localCf -ErrorAction SilentlyContinue
+      if ($fi -and $fi.Length -gt 1000000) {
+        return $localCf
+      }
+      # Discard invalid 0-byte App Execution Alias stub
+      Remove-Item $localCf -Force -ErrorAction SilentlyContinue
     } catch {}
   }
   return $SourcePath
@@ -632,8 +637,10 @@ function Ensure-CloudflaredInstalled {
   $existing = Find-CloudflaredExe
   if ($existing) {
     $resolved = Copy-CloudflaredToLocalBin $existing
-    Write-Ok "พบ cloudflared: $resolved"
-    return $resolved
+    if ($resolved -and (Test-Path $resolved)) {
+      Write-Ok "พบ cloudflared: $resolved"
+      return $resolved
+    }
   }
 
   Write-Info "ยังไม่พบ cloudflared — กำลังติดตั้งอัตโนมัติสำหรับ Cloudflare Tunnel & Remote SSH 24/7..."
@@ -641,7 +648,9 @@ function Ensure-CloudflaredInstalled {
   # Method 1: winget (when available)
   $winget = Get-Command winget -ErrorAction SilentlyContinue
   if ($winget) {
+    $prevEap = $ErrorActionPreference
     try {
+      $ErrorActionPreference = "Continue"
       & winget install --id Cloudflare.cloudflared -e --accept-source-agreements --accept-package-agreements
       Refresh-ProcessPath
       $found = Find-CloudflaredExe
@@ -650,7 +659,9 @@ function Ensure-CloudflaredInstalled {
         Write-Ok "ติดตั้ง cloudflared ผ่าน winget สำเร็จ: $resolved"
         return $resolved
       }
-    } catch {}
+    } catch {} finally {
+      $ErrorActionPreference = $prevEap
+    }
   }
 
   # Method 2: Official MSI when running as Administrator
@@ -693,6 +704,188 @@ function Ensure-CloudflaredInstalled {
   }
 }
 
+function Test-LocalSshPort22 {
+  try {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    $iar = $tcp.BeginConnect("127.0.0.1", 22, $null, $null)
+    $ok = $iar.AsyncWaitHandle.WaitOne(1500, $false)
+    if ($ok -and $tcp.Connected) {
+      $tcp.EndConnect($iar)
+      $tcp.Close()
+      return $true
+    }
+    $tcp.Close()
+  } catch {}
+  return $false
+}
+
+function Ensure-OpenSshServerInstalled {
+  $isAdmin = Test-IsAdministrator
+  $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+
+  if (-not $sshdSvc) {
+    if (-not $isAdmin) {
+      Write-Warn "ยังไม่พบ Windows OpenSSH Server (sshd) และไม่ได้รันด้วยสิทธิ์ Administrator — ไม่สามารถติดตั้ง sshd อัตโนมัติได้"
+      return $false
+    }
+
+    Write-Info "ยังไม่พบ Windows OpenSSH Server (sshd) — กำลังติดตั้งอัตโนมัติ..."
+
+    # Method 1: Built-in Windows Capability (DISM / FoD)
+    try {
+      $cap = Get-WindowsCapability -Online -Name "OpenSSH.Server*" -ErrorAction Stop | Select-Object -First 1
+      $capName = if ($cap -and $cap.Name) { $cap.Name } else { "OpenSSH.Server~~~~0.0.1.0" }
+      Write-Info "กำลังลองติดตั้ง OpenSSH Server ผ่าน Windows Capability ($capName)..."
+      Add-WindowsCapability -Online -Name $capName -ErrorAction Stop | Out-Null
+      $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+      if ($sshdSvc) {
+        Write-Ok "ติดตั้ง OpenSSH Server ผ่าน Windows Capability สำเร็จ"
+      }
+    } catch {
+      Write-Warn "ติดตั้งผ่าน Windows Capability ไม่สำเร็จ ($($_.Exception.Message)) — จะสลับไปติดตั้งจาก Microsoft Win32-OpenSSH โดยตรง..."
+    }
+
+    # Method 2: Official Microsoft PowerShell/Win32-OpenSSH ZIP (works even when Windows Update/WSUS/winget is blocked!)
+    if (-not $sshdSvc) {
+      $tmpZip = Join-Path $env:TEMP ("OpenSSH-Win-" + [Guid]::NewGuid().ToString("N") + ".zip")
+      $tmpDir = Join-Path $env:TEMP ("OpenSSH-Extract-" + [Guid]::NewGuid().ToString("N"))
+      try {
+        $win = Get-WindowsInfo
+        $zipName = if ($win.Arch -eq "arm64") { "OpenSSH-ARM64.zip" } else { "OpenSSH-Win64.zip" }
+        $zipUrl = "https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/$zipName"
+        Write-Info "กำลังดาวน์โหลด Microsoft Win32-OpenSSH ($zipUrl)..."
+        try {
+          Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip -UseBasicParsing -TimeoutSec 180
+        } catch {
+          if ($zipName -ne "OpenSSH-Win64.zip") {
+            $zipUrl = "https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip"
+            Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip -UseBasicParsing -TimeoutSec 180
+          } else {
+            throw
+          }
+        }
+        Unblock-File -Path $tmpZip -ErrorAction SilentlyContinue
+        Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+
+        $srcOpenSsh = $tmpDir
+        if (-not (Test-Path (Join-Path $srcOpenSsh "sshd.exe"))) {
+          $nested = Get-ChildItem $tmpDir -Directory | Select-Object -First 1
+          if ($nested -and (Test-Path (Join-Path $nested.FullName "sshd.exe"))) {
+            $srcOpenSsh = $nested.FullName
+          } else {
+            throw "ไม่พบ sshd.exe ในแพ็กเกจ Win32-OpenSSH"
+          }
+        }
+
+        $destOpenSsh = Join-Path $env:ProgramFiles "OpenSSH"
+        if (-not (Test-Path $destOpenSsh)) {
+          New-Item -ItemType Directory -Path $destOpenSsh -Force | Out-Null
+        }
+        Copy-Item -Path (Join-Path $srcOpenSsh "*") -Destination $destOpenSsh -Recurse -Force
+        Get-ChildItem $destOpenSsh -File -Include *.ps1,*.exe -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+
+        $installScript = Join-Path $destOpenSsh "install-sshd.ps1"
+        if (-not (Test-Path $installScript)) {
+          throw "ไม่พบ install-sshd.ps1 ที่ $destOpenSsh"
+        }
+
+        $prevEap = $ErrorActionPreference
+        try {
+          $ErrorActionPreference = "Continue"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript | Out-Null
+        } finally {
+          $ErrorActionPreference = $prevEap
+        }
+
+        # Add C:\Program Files\OpenSSH to Machine PATH so ssh/sshd work globally
+        try {
+          $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+          if ($machinePath -and ($machinePath -split ";" | Where-Object { $_.Trim().TrimEnd("\") -ieq $destOpenSsh }).Count -eq 0) {
+            [Environment]::SetEnvironmentVariable("Path", "$machinePath;$destOpenSsh", "Machine")
+          }
+          Refresh-ProcessPath
+        } catch {}
+
+        $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+        if ($sshdSvc) {
+          Write-Ok "ติดตั้ง Microsoft Win32-OpenSSH สำเร็จที่ $destOpenSsh"
+        }
+      } catch {
+        Write-Warn "ติดตั้ง Win32-OpenSSH จาก GitHub ไม่สำเร็จ: $($_.Exception.Message)"
+      } finally {
+        Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
+        Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+
+    # Method 3: winget Microsoft.OpenSSH.Beta fallback
+    if (-not $sshdSvc) {
+      $winget = Get-Command winget -ErrorAction SilentlyContinue
+      if ($winget) {
+        Write-Info "กำลังลองติดตั้ง OpenSSH Server ผ่าน winget (Microsoft.OpenSSH.Beta)..."
+        $prevEap = $ErrorActionPreference
+        try {
+          $ErrorActionPreference = "Continue"
+          & winget install --id Microsoft.OpenSSH.Beta -e --accept-source-agreements --accept-package-agreements
+          $wingetInstallScript = Join-Path $env:ProgramFiles "OpenSSH\install-sshd.ps1"
+          if (-not (Get-Service -Name "sshd" -ErrorAction SilentlyContinue) -and (Test-Path $wingetInstallScript)) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $wingetInstallScript | Out-Null
+          }
+          $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+        } catch {
+          Write-Warn "ติดตั้ง OpenSSH Server ผ่าน winget ไม่สำเร็จ: $($_.Exception.Message)"
+        } finally {
+          $ErrorActionPreference = $prevEap
+        }
+      }
+    }
+  }
+
+  if (-not $sshdSvc) {
+    Write-Warn "ยังไม่พบ Windows OpenSSH Server (sshd) — แนะนำรัน PowerShell ด้วยสิทธิ์ Administrator และตรวจสอบอินเทอร์เน็ต"
+    return $false
+  }
+
+  # Configure sshd (+ ssh-agent) to auto-start, start immediately, and allow TCP port 22 in Windows Firewall
+  try {
+    if ($isAdmin) {
+      Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
+      $agentSvc = Get-Service -Name "ssh-agent" -ErrorAction SilentlyContinue
+      if ($agentSvc) {
+        Set-Service -Name "ssh-agent" -StartupType Automatic -ErrorAction SilentlyContinue
+        if ($agentSvc.Status -ne "Running") {
+          Start-Service -Name "ssh-agent" -ErrorAction SilentlyContinue
+        }
+      }
+      $fw = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
+      if (-not $fw) {
+        New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any -ErrorAction SilentlyContinue | Out-Null
+      } else {
+        Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Out-Null
+      }
+    }
+    if ($sshdSvc.Status -ne "Running") {
+      Start-Service -Name "sshd" -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 800
+    }
+  } catch {
+    Write-Warn "ตั้งค่า/สตาร์ตบริการ sshd มีคำเตือน: $($_.Exception.Message)"
+  }
+
+  $finalSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  $portOpen = Test-LocalSshPort22
+  if ($finalSvc -and $finalSvc.Status -eq "Running" -and $portOpen) {
+    Write-Ok "OpenSSH Server (sshd): พร้อมทำงานอัตโนมัติ (Running + Port 22 เปิดรับการเชื่อมต่อแล้ว)"
+    return $true
+  } elseif ($finalSvc -and $finalSvc.Status -eq "Running") {
+    Write-Ok "OpenSSH Server (sshd): พร้อมทำงานอัตโนมัติ (สถานะ: Running)"
+    return $true
+  }
+  $st = if ($finalSvc) { $finalSvc.Status } else { "NotInstalled" }
+  Write-Warn "OpenSSH Server (sshd) ยังไม่พร้อม (สถานะ: $st, Port 22: $portOpen)"
+  return $false
+}
+
 function Invoke-InstallRemoteSsh {
   param([switch]$Quiet)
   if (-not $Quiet) {
@@ -708,46 +901,9 @@ function Invoke-InstallRemoteSsh {
   # 1. Ensure cloudflared is installed (winget -> MSI -> portable bin\cloudflared.exe)
   Ensure-CloudflaredInstalled | Out-Null
 
-  # 2. Ensure OpenSSH Server (sshd) is installed and running automatically
+  # 2. Ensure OpenSSH Server (sshd) is installed, running automatically, and allowed on TCP port 22
   $isAdmin = Test-IsAdministrator
-  $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-  if (-not $sshdSvc -and $isAdmin) {
-    try {
-      Write-Info "ยังไม่พบ Windows OpenSSH Server (sshd) — กำลังติดตั้งอัตโนมัติ..."
-      $cap = Get-WindowsCapability -Online -Name "OpenSSH.Server*" -ErrorAction SilentlyContinue | Select-Object -First 1
-      $capName = if ($cap -and $cap.Name) { $cap.Name } else { "OpenSSH.Server~~~~0.0.1.0" }
-      Add-WindowsCapability -Online -Name $capName -ErrorAction Stop | Out-Null
-      $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-    } catch {
-      Write-Warn "ติดตั้ง OpenSSH Server ผ่าน Windows Capability ไม่สำเร็จ — กำลังลองติดตั้งผ่าน winget..."
-      try {
-        $winget = Get-Command winget -ErrorAction SilentlyContinue
-        if ($winget) {
-          & winget install --id Microsoft.OpenSSH.Beta -e --accept-source-agreements --accept-package-agreements
-          $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
-        }
-      } catch {
-        Write-Warn "ติดตั้ง OpenSSH Server อัตโนมัติไม่สำเร็จ: $($_.Exception.Message)"
-      }
-    }
-  }
-  if ($sshdSvc) {
-    try {
-      Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
-      if ($sshdSvc.Status -ne "Running") {
-        Start-Service -Name "sshd" -ErrorAction SilentlyContinue
-      }
-      if ($isAdmin) {
-        $fw = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
-        if (-not $fw) {
-          New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -ErrorAction SilentlyContinue | Out-Null
-        }
-      }
-      Write-Ok "OpenSSH Server (sshd): พร้อมทำงานอัตโนมัติ (สถานะ: $((Get-Service -Name 'sshd' -ErrorAction SilentlyContinue).Status))"
-    } catch {}
-  } else {
-    Write-Warn "ยังไม่พบ Windows OpenSSH Server (sshd) — แนะนำรัน PowerShell ด้วยสิทธิ์ Administrator เพื่อให้ติดตั้ง sshd อัตโนมัติ"
-  }
+  Ensure-OpenSshServerInstalled | Out-Null
 
   $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
   if (-not (Test-Path $psExe)) { $psExe = "powershell.exe" }
@@ -783,34 +939,75 @@ function Invoke-InstallRemoteSsh {
     Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Write-Ok "ลงทะเบียนงาน $taskName เรียบร้อยแล้ว (SSH จะทำงาน 24/7 แยกจาก Kiosk & Bridge)"
   } catch {
-    # Fallback to schtasks.exe for older/stripped Windows builds
+    # Fallback to schtasks.exe for older/stripped Windows builds — MUST use Continue so stderr never aborts launching the watchdog
     $trCmd = "`"$psExe`" $taskArgs"
-    if ($isAdmin) {
-      & schtasks.exe /Create /TN $taskName /SC ONSTART /RU SYSTEM /RL HIGHEST /TR $trCmd /F | Out-Null
-    } else {
-      & schtasks.exe /Create /TN $taskName /SC ONLOGON /TR $trCmd /F | Out-Null
-    }
-    if ($LASTEXITCODE -ne 0) {
-      Write-Warn "ลงทะเบียน Scheduled Task '$taskName' ไม่สำเร็จ (exit $LASTEXITCODE): $($_.Exception.Message)"
-    } else {
-      & schtasks.exe /Run /TN $taskName 2>$null | Out-Null
-      Write-Ok "ลงทะเบียนงาน $taskName (schtasks) เรียบร้อยแล้ว"
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      if ($isAdmin) {
+        & schtasks.exe /Create /TN $taskName /SC ONSTART /RU SYSTEM /RL HIGHEST /TR $trCmd /F 2>$null | Out-Null
+      } else {
+        & schtasks.exe /Create /TN $taskName /SC ONLOGON /TR $trCmd /F 2>$null | Out-Null
+      }
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warn "ลงทะเบียน Scheduled Task '$taskName' ไม่สำเร็จ (exit $LASTEXITCODE) — จะสตาร์ต Watchdog ในพื้นหลังต่อให้ทันที"
+      } else {
+        & schtasks.exe /Run /TN $taskName 2>$null | Out-Null
+        Write-Ok "ลงทะเบียนงาน $taskName (schtasks) เรียบร้อยแล้ว"
+      }
+    } catch {
+      Write-Warn "schtasks fallback มีคำเตือน: $($_.Exception.Message)"
+    } finally {
+      $ErrorActionPreference = $prevEap
     }
   }
 
-  # Verify watchdog actually started; if Scheduled Task did not spawn it immediately, start directly in background
+  # Verify watchdog actually started AND is healthy; restart stale/broken watchdog without dropping an already-healthy live SSH session
+  $stateFile = Join-Path $RepoRoot "data\bridge\remote-ssh-state.json"
   Start-Sleep -Seconds 2
-  $watchdogRunning = $false
+  $watchdogPids = @()
   try {
     $psProcs = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue
     foreach ($p in $psProcs) {
       if ($p.CommandLine -and $p.CommandLine -like "*remote-ssh-tunnel.ps1*") {
-        $watchdogRunning = $true
-        break
+        $watchdogPids += [int]$p.ProcessId
       }
     }
   } catch {}
-  if (-not $watchdogRunning) {
+
+  $stateHealthy = $false
+  if (Test-Path $stateFile) {
+    try {
+      $stNow = Get-Content $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($stNow.running -and $stNow.hostname -and $stNow.updatedAt) {
+        $ageSec = ((Get-Date).ToUniversalTime() - ([DateTime]::Parse($stNow.updatedAt).ToUniversalTime())).TotalSeconds
+        if ($ageSec -lt 300) {
+          $stateHealthy = $true
+        }
+      }
+    } catch {}
+  }
+
+  if ($watchdogPids.Count -gt 0 -and -not $stateHealthy) {
+    # A stale/older watchdog is running without a healthy live tunnel — restart it cleanly with the new script
+    Write-Info "พบ Watchdog เดิมที่ยังไม่เชื่อมต่อ — กำลังรีสตาร์ตด้วยเวอร์ชันล่าสุด..."
+    foreach ($wpid in $watchdogPids) {
+      Stop-Process -Id $wpid -Force -ErrorAction SilentlyContinue
+    }
+    $watchdogPids = @()
+    Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    try {
+      $psProcs2 = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue
+      foreach ($p in $psProcs2) {
+        if ($p.CommandLine -and $p.CommandLine -like "*remote-ssh-tunnel.ps1*") {
+          $watchdogPids += [int]$p.ProcessId
+        }
+      }
+    } catch {}
+  }
+
+  if ($watchdogPids.Count -eq 0) {
     Write-Info "กำลังสตาร์ต PhotoBooth-RemoteSSH Watchdog โดยตรงในพื้นหลัง..."
     try {
       Start-Process -FilePath $psExe -ArgumentList "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", "`"$watchdogScript`"" -WorkingDirectory $RepoRoot -WindowStyle Hidden | Out-Null
@@ -819,19 +1016,24 @@ function Invoke-InstallRemoteSsh {
     }
   }
 
-  # Wait briefly for initial tunnel URL and print clear diagnostic status
-  $stateFile = Join-Path $RepoRoot "data\bridge\remote-ssh-state.json"
-  for ($w = 0; $w -lt 8; $w++) {
+  # Wait up to 12s for initial tunnel URL and print clear diagnostic status
+  $tunnelPrinted = $false
+  for ($w = 0; $w -lt 12; $w++) {
     Start-Sleep -Seconds 1
     if (Test-Path $stateFile) {
       try {
         $st = Get-Content $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($st.running -and $st.hostname) {
-          Write-Ok "Remote SSH 24/7 ออนไลน์แล้ว: $($st.hostname) (sshd: $($st.sshdStatus))"
+          $sshLabel = if ($st.sshUser) { "$($st.sshUser)@$($st.hostname)" } else { $st.hostname }
+          Write-Ok "Remote SSH 24/7 ออนไลน์แล้ว: $sshLabel (sshd: $($st.sshdStatus))"
+          $tunnelPrinted = $true
           break
         }
       } catch {}
     }
+  }
+  if (-not $tunnelPrinted) {
+    Write-Info "PhotoBooth-RemoteSSH Watchdog กำลังเชื่อมต่อในพื้นหลัง (เช็ก log ได้ที่ logs\remote-ssh-tunnel.log)"
   }
 }
 
@@ -841,15 +1043,22 @@ function Invoke-InstallAutoStart {
   if ($AutoInstall) {
     Ensure-Node22 | Out-Null
   }
-  $startupDir = [Environment]::GetFolderPath("Startup")
+  $isAdmin = Test-IsAdministrator
+  $commonStartupDir = [Environment]::GetFolderPath("CommonStartup")
+  $userStartupDir = [Environment]::GetFolderPath("Startup")
+  $startupDir = if ($isAdmin -and $commonStartupDir) { $commonStartupDir } else { $userStartupDir }
   $shortcutPath = Join-Path $startupDir "PhotoBooth-Kiosk.lnk"
+  $userShortcutPath = Join-Path $userStartupDir "PhotoBooth-Kiosk.lnk"
+  $commonShortcutPath = if ($commonStartupDir) { Join-Path $commonStartupDir "PhotoBooth-Kiosk.lnk" } else { $null }
   $targetBat = Join-Path $RepoRoot "Start-PhotoBooth.bat"
 
-  if (-not $ForceEnable -and -not $AutoInstall -and (Test-Path $shortcutPath)) {
+  $hasExistingAutoStart = (Test-Path $shortcutPath) -or (Test-Path $userShortcutPath) -or ($commonShortcutPath -and (Test-Path $commonShortcutPath))
+  if (-not $ForceEnable -and -not $AutoInstall -and $hasExistingAutoStart) {
     Write-Info "พบการตั้งค่า Auto-Start อยู่แล้วที่: $shortcutPath"
     $ans = (Read-Host "  ต้องการยกเลิก Auto-Start ไหม? [y/N]").Trim().ToLower()
     if ($ans -eq "y") {
-      Remove-Item $shortcutPath -Force
+      if (Test-Path $userShortcutPath) { Remove-Item $userShortcutPath -Force -ErrorAction SilentlyContinue }
+      if ($commonShortcutPath -and (Test-Path $commonShortcutPath)) { Remove-Item $commonShortcutPath -Force -ErrorAction SilentlyContinue }
       Write-Ok "ยกเลิก Auto-Start เรียบร้อยแล้ว"
     } else {
       Write-Ok "คงค่า Auto-Start ไว้ตามเดิม"
@@ -865,6 +1074,10 @@ function Invoke-InstallAutoStart {
   $sc.WindowStyle = 7 # Minimized
   $sc.Description = "Photo Booth Studio Kiosk Auto-Start"
   $sc.Save()
+  # Avoid duplicate launch at login when migrating from per-user Startup to All-Users CommonStartup
+  if ($isAdmin -and $commonShortcutPath -and ($shortcutPath -ieq $commonShortcutPath) -and ($userShortcutPath -ine $commonShortcutPath) -and (Test-Path $userShortcutPath)) {
+    Remove-Item $userShortcutPath -Force -ErrorAction SilentlyContinue
+  }
   Write-Ok "สร้าง Auto-Start เรียบร้อยแล้วที่: $shortcutPath"
 
   # Automatically install cloudflared + sshd + register 24/7 independent Remote SSH Tunnel Watchdog
@@ -996,10 +1209,44 @@ function Invoke-Doctor {
   }
   Write-Info "เคล็ดลับ Real-Time DSLR: เสียบสาย USB ตรงพอร์ตหลังเมนบอร์ด, ปิด USB Selective Suspend ใน Power Options, ตั้งกล้อง JPG + AF-S + Single Shot + PTP"
 
-  # 9. Auto-start check
+  # 9. Auto-start & 24/7 Remote SSH check
   $startupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "PhotoBooth-Kiosk.lnk"
-  if (Test-Path $startupLnk) { Write-Ok "Auto-Start: เปิดใช้งานอยู่" }
-  else { Write-Info "Auto-Start: ยังไม่ได้เปิด (ดับเบิลคลิก Install-AutoStart.bat เพื่อเปิด)" }
+  $commonStartupDir = [Environment]::GetFolderPath("CommonStartup")
+  $commonStartupLnk = if ($commonStartupDir) { Join-Path $commonStartupDir "PhotoBooth-Kiosk.lnk" } else { $null }
+  if (($commonStartupLnk -and (Test-Path $commonStartupLnk)) -or (Test-Path $startupLnk)) {
+    Write-Ok "Auto-Start: เปิดใช้งานอยู่"
+  } else {
+    Write-Info "Auto-Start: ยังไม่ได้เปิด (ดับเบิลคลิก Install-AutoStart.bat เพื่อเปิด)"
+  }
+
+  $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  $sshPortOpen = Test-LocalSshPort22
+  if ($sshdSvc -and $sshdSvc.Status -eq "Running" -and $sshPortOpen) {
+    Write-Ok "OpenSSH Server (sshd): Running (Port 22 เปิดพร้อมรับการเชื่อมต่อ)"
+  } elseif ($sshdSvc) {
+    Write-Warn "OpenSSH Server (sshd): สถานะ $($sshdSvc.Status) (Port 22: $sshPortOpen)"
+  } else {
+    Write-Warn "OpenSSH Server (sshd): ยังไม่ได้ติดตั้ง (รัน Install-AutoStart.bat หรือ install.ps1 แบบ Administrator)"
+  }
+
+  $cfExe = Find-CloudflaredExe
+  if ($cfExe) { Write-Ok "cloudflared: $cfExe" }
+  else { Write-Warn "cloudflared: ยังไม่ได้ติดตั้ง" }
+
+  $sshStatePath = Join-Path $RepoRoot "data\bridge\remote-ssh-state.json"
+  if (Test-Path $sshStatePath) {
+    try {
+      $sshSt = Get-Content $sshStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($sshSt.running -and $sshSt.hostname) {
+        $lbl = if ($sshSt.sshUser) { "$($sshSt.sshUser)@$($sshSt.hostname)" } else { $sshSt.hostname }
+        Write-Ok "Remote SSH 24/7 Watchdog: ออนไลน์ ($lbl)"
+      } else {
+        Write-Warn "Remote SSH 24/7 Watchdog: ยังไม่เชื่อมต่อ (error: $($sshSt.error))"
+      }
+    } catch {}
+  } else {
+    Write-Info "Remote SSH 24/7 Watchdog: ยังไม่พบไฟล์สถานะ remote-ssh-state.json"
+  }
 }
 
 function Backup-CurrentRuntime($backupDir) {
