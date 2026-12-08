@@ -1,11 +1,13 @@
 :root {
   /* Lobfon Admin skin 1a (Figma page 1:6) — brand tokens; tab IA unchanged */
+  color-scheme: light;
   --lf-primary: #102a9a;
   --lf-yellow: #ffd500;
   --lf-cream: #fff6e5;
   --lf-navy: #101a3a;
   --bg: #fff6e5;
   --surface: #ffffff;
+  --surface-muted: #f3efe4;
   --border: #c9d0e3;
   --text: #101a3a;
   --muted: #5b647c;
@@ -13,16 +15,70 @@
   --accent-hover: #0c1f74;
   --danger: #ef4438;
   --danger-bg: #fef2f2;
+  --danger-border: #fecaca;
   --warn: #e8a100;
   --warn-bg: #fffbeb;
+  --warn-border: #fde68a;
   --ok: #248257;
   --ok-bg: #ecfdf5;
+  --ok-border: #a7f3d0;
+  --input-bg: #ffffff;
+  --input-border: #cbd5e1;
+  --btn-secondary-bg: #ffffff;
+  --btn-secondary-hover: color-mix(in srgb, var(--lf-cream) 70%, #ffffff);
+  --btn-primary-hover: #ffe566;
+  --tab-hover-bg: color-mix(in srgb, var(--lf-yellow) 22%, #ffffff);
+  --tab-active-bg: color-mix(in srgb, var(--lf-yellow) 35%, #ffffff);
+  --table-head-bg: #fafbfc;
+  --table-row-border: #eef2f6;
+  --chip-bg: #f1f5f9;
+  --chip-text: #334155;
+  --overlay: rgba(15, 23, 42, 0.55);
+  --shadow-accent: rgba(16, 42, 154, 0.16);
   font-family:
     'Noto Sans Thai',
     'Prompt',
     system-ui,
     -apple-system,
     sans-serif;
+}
+
+html[data-theme='dark'] {
+  color-scheme: dark;
+  --lf-primary: #7b93ff;
+  --lf-yellow: #ffd500;
+  --lf-cream: #1a2038;
+  --lf-navy: #0b1020;
+  --bg: #0b1020;
+  --surface: #151b31;
+  --surface-muted: #1c243f;
+  --border: #2c3658;
+  --text: #eef1f8;
+  --muted: #9aa3bd;
+  --accent: #7b93ff;
+  --accent-hover: #9bb0ff;
+  --danger: #ff6b61;
+  --danger-bg: #3a1717;
+  --danger-border: #7f2d2d;
+  --warn: #f0b429;
+  --warn-bg: #3a2e12;
+  --warn-border: #7a5d1a;
+  --ok: #3ecf8e;
+  --ok-bg: #123528;
+  --ok-border: #1f6b4a;
+  --input-bg: #0f1529;
+  --input-border: #3a466c;
+  --btn-secondary-bg: #1c243f;
+  --btn-secondary-hover: #273256;
+  --btn-primary-hover: #ffe566;
+  --tab-hover-bg: color-mix(in srgb, var(--lf-yellow) 14%, #151b31);
+  --tab-active-bg: color-mix(in srgb, var(--lf-yellow) 22%, #151b31);
+  --table-head-bg: #12182c;
+  --table-row-border: #243053;
+  --chip-bg: #222b48;
+  --chip-text: #d5dced;
+  --overlay: rgba(3, 6, 16, 0.72);
+  --shadow-accent: rgba(0, 0, 0, 0.35);
 }
 
 * {
@@ -81,13 +137,13 @@ button.tab {
   border-radius: 0;
 }
 button.tab:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--lf-yellow) 22%, #ffffff);
+  background: var(--tab-hover-bg);
   color: var(--text);
 }
 button.tab.active,
 button.tab.active:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--lf-yellow) 35%, #ffffff);
-  color: var(--lf-navy);
+  background: var(--tab-active-bg);
+  color: var(--text);
   border-bottom-color: var(--lf-primary);
 }
 
@@ -197,10 +253,10 @@ input,
 select,
 textarea {
   font: inherit;
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--input-border);
   border-radius: 8px;
   padding: 8px 10px;
-  background: #fff;
+  background: var(--input-bg);
   color: var(--text);
   min-width: 0;
 }
@@ -235,11 +291,11 @@ a.button {
   justify-content: center;
   gap: 6px;
   text-decoration: none;
-  box-shadow: 2px 2px 0 rgba(16, 42, 154, 0.16);
+  box-shadow: 2px 2px 0 var(--shadow-accent);
 }
 button:hover:not(:disabled),
 a.button:hover {
-  background: #ffe566;
+  background: var(--btn-primary-hover);
 }
 button:disabled {
   opacity: 0.55;
@@ -247,14 +303,14 @@ button:disabled {
 }
 button.secondary,
 a.button.secondary {
-  background: #fff;
+  background: var(--btn-secondary-bg);
   color: var(--lf-primary);
   border-color: var(--lf-primary);
   box-shadow: none;
 }
 button.secondary:hover:not(:disabled),
 a.button.secondary:hover {
-  background: color-mix(in srgb, var(--lf-cream) 70%, #ffffff);
+  background: var(--btn-secondary-hover);
 }
 button.danger,
 a.button.danger {
@@ -305,17 +361,17 @@ a.button.sm {
 .banner.error {
   background: var(--danger-bg);
   color: var(--danger);
-  border-color: #fecaca;
+  border-color: var(--danger-border);
 }
 .banner.ok {
   background: var(--ok-bg);
   color: var(--ok);
-  border-color: #a7f3d0;
+  border-color: var(--ok-border);
 }
 .banner.warn {
   background: var(--warn-bg);
   color: var(--warn);
-  border-color: #fde68a;
+  border-color: var(--warn-border);
 }
 
 .table-wrap {
@@ -330,14 +386,14 @@ th,
 td {
   text-align: left;
   padding: 9px 10px;
-  border-bottom: 1px solid #eef2f6;
+  border-bottom: 1px solid var(--table-row-border);
   white-space: nowrap;
 }
 th {
   font-size: 12px;
   color: var(--muted);
   font-weight: 600;
-  background: #fafbfc;
+  background: var(--table-head-bg);
 }
 td.num,
 th.num {
@@ -345,7 +401,7 @@ th.num {
   font-variant-numeric: tabular-nums;
 }
 code {
-  background: #f1f5f9;
+  background: var(--chip-bg);
   padding: 2px 6px;
   border-radius: 5px;
   font-size: 12px;
@@ -358,8 +414,8 @@ code {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
-  background: #f1f5f9;
-  color: #334155;
+  background: var(--chip-bg);
+  color: var(--chip-text);
 }
 .badge.ok,
 .badge.paid,
@@ -397,7 +453,7 @@ code {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.55);
+  background: var(--overlay);
   display: grid;
   place-items: center;
   padding: 16px;
@@ -1499,8 +1555,8 @@ code {
 }
 .preset-card.active {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.18);
-  background: #f0fdfa;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
 }
 .preset-card small {
   font-size: 11px;
@@ -1545,4 +1601,40 @@ code {
     overflow: visible;
     padding: 0;
   }
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.theme-toggle {
+  border: 1px solid color-mix(in srgb, #f8fafc 28%, transparent);
+  background: color-mix(in srgb, #f8fafc 10%, transparent);
+  color: #f8fafc;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: none;
+}
+.theme-toggle:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--lf-yellow) 22%, transparent);
+  color: #fff8e7;
+}
+.auth-theme-row {
+  display: flex;
+  justify-content: flex-end;
+  margin: -4px 0 4px;
+}
+.auth-theme-row .theme-toggle {
+  border-color: var(--border);
+  background: var(--btn-secondary-bg);
+  color: var(--text);
+}
+.auth-theme-row .theme-toggle:hover:not(:disabled) {
+  background: var(--btn-secondary-hover);
+  color: var(--text);
 }

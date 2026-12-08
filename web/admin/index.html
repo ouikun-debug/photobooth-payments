@@ -22,11 +22,41 @@
       rel="stylesheet"
     />
     <title>Photo Booth Studio — Admin Dashboard</title>
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem('pb-admin-theme') || 'system';
+          var dark =
+            pref === 'dark' ||
+            (pref !== 'light' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+          document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', dark ? '#0b1020' : '#102a9a');
+        } catch (e) {}
+      })();
+    </script>
     <style>
+      :root {
+        --boot-bg: #fff6e5;
+        --boot-text: #101a3a;
+        --boot-card: #ffffff;
+        --boot-border: #dfe5ec;
+        --boot-bar: #e2e8f0;
+      }
+      html[data-theme='dark'] {
+        --boot-bg: #0b1020;
+        --boot-text: #eef1f8;
+        --boot-card: #151b31;
+        --boot-border: #2c3658;
+        --boot-bar: #1c243f;
+      }
       body {
         margin: 0;
-        background: #fff6e5;
-        color: #101a3a;
+        background: var(--boot-bg);
+        color: var(--boot-text);
         font-family:
           'Noto Sans Thai',
           'Prompt',
@@ -50,7 +80,7 @@
       .boot-shell-bar {
         height: 44px;
         border-radius: 10px;
-        background: #e2e8f0;
+        background: var(--boot-bar);
         margin-bottom: 14px;
       }
       .boot-shell-grid {
@@ -61,8 +91,8 @@
       .boot-shell-card {
         height: 98px;
         border-radius: 12px;
-        background: #ffffff;
-        border: 1px solid #dfe5ec;
+        background: var(--boot-card);
+        border: 1px solid var(--boot-border);
       }
     </style>
   </head>

@@ -180,6 +180,56 @@ test('UI modular boundaries exist (Frames utils/wizard, Booths panel, Kiosk scre
   assert.match(cssSrc, /\.lf-result-v2/);
 });
 
+test('Admin dashboard theme preference cycles light/dark/system and resolves correctly', async () => {
+  const {
+    ADMIN_THEME_STORAGE_KEY,
+    applyDocumentTheme,
+    cycleThemePreference,
+    normalizeThemePreference,
+    readThemePreference,
+    resolveTheme,
+    themePreferenceLabel,
+    writeThemePreference,
+  } = await import('../web/admin/src/theme.ts');
+
+  assert.equal(normalizeThemePreference('DARK'), 'dark');
+  assert.equal(normalizeThemePreference('nope'), 'system');
+  assert.equal(resolveTheme('light', true), 'light');
+  assert.equal(resolveTheme('dark', false), 'dark');
+  assert.equal(resolveTheme('system', true), 'dark');
+  assert.equal(resolveTheme('system', false), 'light');
+  assert.equal(cycleThemePreference('light'), 'dark');
+  assert.equal(cycleThemePreference('dark'), 'system');
+  assert.equal(cycleThemePreference('system'), 'light');
+  assert.equal(themePreferenceLabel('dark'), 'มืด');
+
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => {
+      mem.set(k, String(v));
+    },
+  };
+  writeThemePreference('dark', storage);
+  assert.equal(mem.get(ADMIN_THEME_STORAGE_KEY), 'dark');
+  assert.equal(readThemePreference(storage), 'dark');
+
+  const adminCss = fs.readFileSync(path.join(repoRoot, 'web/admin/src/styles.css'), 'utf8');
+  assert.match(adminCss, /html\[data-theme='dark'\]/);
+  assert.match(adminCss, /\.theme-toggle/);
+
+  const adminApp = fs.readFileSync(path.join(repoRoot, 'web/admin/src/App.tsx'), 'utf8');
+  assert.match(adminApp, /ThemeToggleButton/);
+  assert.match(adminApp, /cycleThemePreference/);
+
+  const indexHtml = fs.readFileSync(path.join(repoRoot, 'web/admin/index.html'), 'utf8');
+  assert.match(indexHtml, /pb-admin-theme/);
+  assert.match(indexHtml, /dataset\.theme/);
+
+  // Node test env has no DOM; applyDocumentTheme is covered via preference resolve helpers above.
+  assert.equal(typeof applyDocumentTheme, 'function');
+});
+
 test('lobfon journey maps Figma screens to 4 chips', async () => {
   const { lobfonJourneyIndex, LOBFON_JOURNEY, LOBFON_PAGE } =
     await import('../web/kiosk/src/lobfon/journey.ts');

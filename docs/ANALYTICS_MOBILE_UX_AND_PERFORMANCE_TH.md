@@ -46,6 +46,11 @@ API คืนข้อมูลครบทุกมิติและยัง�
 
 ## 3. iPhone / Desktop Hybrid Admin UX
 
+### ธีมสว่าง / มืด (`v1.2.38+`)
+- ผู้ใช้สลับได้ 3 โหมด: **สว่าง → มืด → ตามระบบ** (ปุ่มบน topbar, หน้า login, และเมนู “เพิ่มเติม” บนมือถือ)
+- จำค่าใน `localStorage` คีย์ `pb-admin-theme`; โหลดธีมก่อน paint ใน `web/admin/index.html` เพื่อลด FOUC
+- โหมดมืดใช้โทเคน `html[data-theme='dark']` ใน `web/admin/src/styles.css` (คงเหลือง/น้ำเงินแบรนด์ LobFon)
+
 ออกแบบให้ใช้งานบนมือถือ iPhone (390×844) ได้คล่องมือระดับแอป Native โดยยังคงความครบเครื่องบน Desktop:
 
 | หน้าจอ / ส่วนประกอบ | Desktop (`> 960px`) | Mobile / iPhone (`<= 960px`) |

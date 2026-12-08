@@ -11,7 +11,10 @@ import {
   LogOut,
   Menu,
   Monitor,
+  Moon,
+  MonitorSmartphone,
   Shield,
+  Sun,
   Ticket,
   UserPlus,
   Users,
@@ -20,6 +23,14 @@ import {
 import { adminApi } from './api';
 import { OverviewTab } from './components/OverviewTab';
 import type { AuthRole, OwnerProfile, SessionInfo } from '../../shared/types';
+import {
+  applyDocumentTheme,
+  cycleThemePreference,
+  readThemePreference,
+  themePreferenceLabel,
+  type ThemePreference,
+  writeThemePreference,
+} from './theme';
 
 const loadBoothsTab = () =>
   import('./components/BoothsBrandingTab').then((m) => ({ default: m.BoothsBrandingTab }));
@@ -71,6 +82,7 @@ export default function App() {
   const [authMode, setAuthMode] = useState<AuthMode>('owner-login');
   const [loginError, setLoginError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() => readThemePreference());
   const [tab, setTab] = useState<TabKey>(() => {
     if (typeof window !== 'undefined') {
       const p = new URLSearchParams(window.location.search).get('tab');
@@ -80,6 +92,39 @@ export default function App() {
   });
   const [openIncidentCount, setOpenIncidentCount] = useState(0);
   const [moreDrawerOpen, setMoreDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    applyDocumentTheme(themePreference);
+    writeThemePreference(themePreference);
+  }, [themePreference]);
+
+  useEffect(() => {
+    if (themePreference !== 'system' || typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => applyDocumentTheme('system');
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, [themePreference]);
+
+  function handleCycleTheme() {
+    setThemePreference((prev) => cycleThemePreference(prev));
+  }
+
+  function ThemeToggleButton({ className = '' }: { className?: string }) {
+    const Icon = themePreference === 'dark' ? Moon : themePreference === 'light' ? Sun : MonitorSmartphone;
+    return (
+      <button
+        type="button"
+        className={`theme-toggle ${className}`.trim()}
+        onClick={handleCycleTheme}
+        aria-label={`สลับธีมหน้าจอ (ตอนนี้: ${themePreferenceLabel(themePreference)})`}
+        title="สลับ โหมดสว่าง / มืด / ตามระบบ"
+      >
+        <Icon size={14} />
+        {themePreferenceLabel(themePreference)}
+      </button>
+    );
+  }
 
   // Super Admin login state
   const [token, setToken] = useState('');
@@ -205,6 +250,9 @@ export default function App() {
           <div>
             <h1 className="topbar-title">Photo Booth Studio</h1>
           </div>
+          <div className="topbar-actions">
+            <ThemeToggleButton />
+          </div>
         </header>
         <main className="container">
           <div className="stack">
@@ -224,6 +272,9 @@ export default function App() {
   if (!session) {
     return (
       <div className="auth-box stack" style={{ maxWidth: 520 }}>
+        <div className="auth-theme-row">
+          <ThemeToggleButton />
+        </div>
         <div>
           <h2 style={{ margin: '0 0 6px' }}>Photo Booth Studio Portal</h2>
           <p className="muted" style={{ margin: 0 }}>
@@ -436,9 +487,12 @@ export default function App() {
               : `บัญชีเจ้าของตู้ (${session.owner?.email}) — ดูยอดขายและจัดการเฉพาะเครื่องบูธของคุณ (รับเงินผ่าน PromptPay ส่วนกลาง)`}
           </p>
         </div>
-        <button type="button" className="secondary sm topbar-logout-desktop" onClick={handleLogout}>
-          <LogOut size={14} /> ออกจากระบบ
-        </button>
+        <div className="topbar-actions">
+          <ThemeToggleButton />
+          <button type="button" className="secondary sm topbar-logout-desktop" onClick={handleLogout}>
+            <LogOut size={14} /> ออกจากระบบ
+          </button>
+        </div>
       </header>
 
       <nav className="tabs">
@@ -674,6 +728,25 @@ export default function App() {
                     </button>
                   </>
                 )}
+                <button
+                  type="button"
+                  className="more-drawer-item"
+                  onClick={() => {
+                    handleCycleTheme();
+                  }}
+                >
+                  <span className="row">
+                    {themePreference === 'dark' ? (
+                      <Moon size={18} />
+                    ) : themePreference === 'light' ? (
+                      <Sun size={18} />
+                    ) : (
+                      <MonitorSmartphone size={18} />
+                    )}
+                    ธีมหน้าจอ: {themePreferenceLabel(themePreference)}
+                  </span>
+                  <ChevronRight size={16} />
+                </button>
                 <button
                   type="button"
                   className="more-drawer-item danger-item"

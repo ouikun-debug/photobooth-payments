@@ -28,11 +28,20 @@
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
 
+### 2026-12-09 — Admin Dashboard dark mode
+**บทบาท:** Senior Dev + UX/UI — เพิ่มโหมดมืดให้หน้า Admin ใช้จริงได้โดยไม่ทำลายแบรนด์ LobFon
+- **Theme:** `light` / `dark` / `system` (จำใน `localStorage` `pb-admin-theme`), ปุ่มสลับบน topbar + หน้า login + เมนูมือถือ
+- **CSS:** `html[data-theme='dark']` โทเคนพื้นผิว/อินพุต/แท็บ/แบนเนอร์; FOUC-safe ใน `web/admin/index.html`
+- **Tests/Docs:** `tests/ui-architecture.test.mjs`; `docs/ANALYTICS_MOBILE_UX_AND_PERFORMANCE_TH.md`; ไฟล์นี้
+- **Database Migration:** ไม่มี
+- **Deploy:** Central only (ไม่ต้อง Windows OTA)
+
 ### 2026-12-08 — `v1.2.38` Live on production + OTA published (`042ff97` / `d7279507-…`)
 **หัวข้อ:** Deploy Central `v1.2.38` และเผยแพร่ Windows Booth OTA stable
 - **Health**: `version=1.2.38`, `commit=042ff97`
 - **OTA**: `id=d7279507-29de-4020-813a-bb5c3ca50f79`, channel `stable`, sha256 `0d8b6c40…`
 - **หลังอัปตู้**: รัน `irm …/ssh.ps1 | iex` (Admin) ครั้งหนึ่งเพื่อฝัง `PhotoBooth-RemoteSSH` + `PhotoBooth-RemoteSSH-Guard` บนเครื่องเดิม
+
 
 ### 2026-12-08 — Cursor rule: Triple Role Delivery (always-on)
 **หัวข้อ:** บังคับเอเจนต์ทำงานครบ 3 บทบาททุกงาน — ดู `.cursor/rules/triple-role-delivery.mdc`
