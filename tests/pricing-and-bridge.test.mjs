@@ -1420,6 +1420,14 @@ test('v1.2.15 one-line installer & Kiosk launcher invariants: immediate .env.age
   assert.match(bootstrapSrc, /\$fi\.Length -gt 1000000/);
   assert.match(bootstrapSrc, /GetFolderPath\("CommonStartup"\)/);
   assert.match(bootstrapSrc, /function Test-IsAdministrator/);
+  assert.match(bootstrapSrc, /function Install-Win32OpenSshStableMsi[\s\S]*?OpenSSH-Win64-v9\.5\.0\.0\.msi/);
+  assert.match(bootstrapSrc, /function Repair-OpenSshServerAndStart[\s\S]*?sshd_config/);
+  assert.match(bootstrapSrc, /function Install-SupportSshPublicKeys[\s\S]*?administrators_authorized_keys/);
+  assert.match(bootstrapSrc, /\*S-1-5-32-544:F[\s\S]*?\*S-1-5-18:F/);
+  assert.match(bootstrapSrc, /function Ensure-WindowsOpenSsh/);
+  assert.match(remoteSshSrc, /function Sync-SupportSshPublicKeys[\s\S]*?administrators_authorized_keys/);
+  assert.match(remoteSshSrc, /windowsUsername\s*=\s*\$SshUser/);
+  assert.match(remoteSshSrc, /Set-Service -Name "sshd" -StartupType Automatic/);
 
   // 6. Static undefined-function auditor across ALL scripts/*.ps1:
   //    Ensures no custom Verb-Noun PowerShell function is ever called without being defined

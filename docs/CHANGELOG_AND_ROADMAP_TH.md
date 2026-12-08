@@ -16,16 +16,32 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.19` Live** | แก้บัคสำคัญที่ทำให้ `Invoke-InstallRemoteSsh` และ `Invoke-InstallAutoStart` พังบน Windows: นิยามฟังก์ชัน `Test-IsAdministrator` ใน `scripts/windows-bootstrap.ps1` พร้อมเพิ่ม Static Undefined-Function Auditor Test ตรวจทุกไฟล์ `scripts/*.ps1` |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.20` Live** | แก้ `sshd: Error` ถาวรด้วย Microsoft Signed `OpenSSH-Win64-v9.5.0.0.msi` + `Repair-OpenSshServerAndStart` (สร้าง `sshd_config`/host keys/ล็อก ACL) + รองรับ **`SUPPORT_SSH_PUBLIC_KEYS`** (Public Key เท่านั้น) จากเซิร์ฟเวอร์กลางและ `.env.agent` ลง `administrators_authorized_keys` + แสดงคำสั่ง `cloudflared access ssh` พร้อมอ้างอิงชื่อผู้ใช้มีช่องว่าง (`-l "LHOB PHON"`) บน Admin Dashboard |
 | **SQLite Schema Version** | **`PRAGMA user_version = 7`** | WAL mode, Foreign Keys ON, Migration v7 (เพิ่ม `booths.ota_progress`, `booths.ota_message` สำหรับแถบ % ความคืบหน้าและสาเหตุ OTA แบบเรียลไทม์) |
-| **Automated Test Suite** | 🟢 **52 / 52 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (52 suites), Vite build (Admin + Kiosk) |
+| **Automated Test Suite** | 🟢 **53 / 53 ผ่านทั้งหมด** | `npm run check` ผ่านครบ 5 ด่าน: ESLint (0 warnings), Prettier, `tsc --noEmit`, `node:test` (53 suites), Vite build (Admin + Kiosk) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.19` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อมให้เครื่องตู้รับอัปเดตและติดตั้งครบทุกบริการผ่าน `irm .../install.ps1 \| iex` |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.20` (`stable`) Published** | เผยแพร่ขึ้น Central OTA Hub แล้ว พร้อมกระจาย `SUPPORT_SSH_PUBLIC_KEYS` และซ่อม `sshd` อัตโนมัติทั้งเครื่องใหม่และเครื่องเดิม |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-08 — `v1.2.20` ซ่อม `sshd: Error` อัตโนมัติ (Stable Signed MSI + Config/Host-Key/ACL Repair) + กระจาย Support SSH Public Keys (`SUPPORT_SSH_PUBLIC_KEYS`) + แสดงคำสั่ง `cloudflared access ssh` พร้อมก๊อปวาง
+**หัวข้อ:** ปิดปัญหา `sshd: Error` (`HTTP 502`) ถาวรและรองรับรีโมท SSH จากเครื่อง Mac ได้ทันทีโดยไม่ต้องกรอกรหัสผ่านสำหรับทุกตู้ที่ติดตั้งใหม่และตู้เดิม
+- **Central Server (`src/server/defaults.mjs`, `src/server/index.mjs`, `src/server/app.mjs`, `src/server/routes/booth.mjs`, `.env.example`, `.env.agent.example`)**:
+  - เพิ่ม `sanitizeSshPublicKeys` ตรวจเฉพาะ OpenSSH **Public Keys** (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-*`, `sk-*`) ปฏิเสธ Private Key และ shell metacharacters 100%
+  - รองรับ `SUPPORT_SSH_PUBLIC_KEYS` จาก env เซิร์ฟเวอร์กลาง + `remoteSupport.sshPublicKeys` (global/booth config) และส่งผ่านทั้ง `GET /api/booths/:boothId/config` และ `POST /api/booths/:boothId/remote-access` (ไม่แตะ `last_seen_at`)
+  - แก้ `updateRemoteAccessStatus` ให้ล้าง `error` ทันทีเมื่อ `sshd` กลับมา `Running`
+- **Windows Bootstrap & 24/7 SSH Watchdog (`scripts/windows-bootstrap.ps1`, `scripts/remote-ssh-tunnel.ps1`, `src/bridge/cf-tunnel.mjs`)**:
+  - เพิ่ม `Install-Win32OpenSshStableMsi` ใช้ตัวติดตั้ง Microsoft Signed **`OpenSSH-Win64-v9.5.0.0.msi`** รุ่นเสถียรเป็น fallback หลัก (และ self-heal ทับอัตโนมัติหาก `sshd` รุ่น Preview สตาร์ตไม่ขึ้น)
+  - เพิ่ม `Repair-OpenSshServerAndStart`: สร้าง `C:\ProgramData\ssh\sshd_config` + host keys (`rsa`/`ecdsa`/`ed25519`) + ล็อกสิทธิ์ ACL ด้วย `FixHostFilePermissions.ps1` และ `icacls` SID แบบอิสระจากภาษา (`*S-1-5-18:F`, `*S-1-5-32-544:F`) + ตรวจ `sshd.exe -t` + เปิด Firewall พอร์ต 22 + ยืนยัน `127.0.0.1:22`
+  - เพิ่ม `Install-SupportSshPublicKeys` / `Sync-SupportSshPublicKeys`: เขียน Public Key แบบ UTF-8 ไม่มี BOM ลง `C:\ProgramData\ssh\administrators_authorized_keys` (พร้อม `icacls /inheritance:r`) และ `%USERPROFILE%\.ssh\authorized_keys` แบบ idempotent
+  - อัปเดต `remote-ssh-tunnel.ps1`: ส่งสาเหตุ error จริงของ `sshd` ขึ้น Dashboard, auto-download `cloudflared.exe` หากหาย, บันทึก `windowsUsername` คู่กับ `sshUser`
+- **Admin Dashboard (`web/admin/src/components/CfTunnelBadge.tsx`)**:
+  - ปรับคำสั่งคัดลอกเป็น `ssh -o ProxyCommand="cloudflared access ssh --hostname <host>" -l "<user>" <host>` (กรณีชื่อผู้ใช้มีช่องว่างเช่น `"LHOB PHON"`) พร้อมแสดงกล่องคำสั่งให้เห็นชัดเจนและไม่ล้นจอมือถือ
+- **Automated Tests (`tests/cf-tunnel.test.mjs`, `tests/pricing-and-bridge.test.mjs`)**:
+  - เพิ่มเทสต์ `sanitizeSshPublicKeys`, `/config` + `/remote-access` key sync + error clearing, `windowsUsername` fallback, Admin SSH command quoting, และ Static Undefined-Function Auditor ครบทุกสคริปต์ (รวม **53 / 53 ผ่านทั้งหมด**)
 
 ### 2026-12-08 — `v1.2.19` แก้ต้นตอจริงที่ทำให้ติดตั้ง SSH ไม่ผ่าน (`The term 'Test-IsAdministrator' is not recognized`) + เพิ่ม Static Function Auditor Test
 **หัวข้อ:** พบต้นตอที่แท้จริงจากภาพหน้าจอการรันบนเครื่อง `columboo`: `scripts/windows-bootstrap.ps1` เรียกใช้ `Test-IsAdministrator` ใน `Ensure-CloudflaredInstalled`, `Ensure-OpenSshServerInstalled`, `Invoke-InstallRemoteSsh`, และ `Invoke-InstallAutoStart` แต่ยังไม่ได้ประกาศ `function Test-IsAdministrator`

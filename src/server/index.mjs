@@ -85,6 +85,7 @@ const app = createApp({
     maxMediaGb,
     backupIntervalHours,
     defaultPromptPayEmail: process.env.PROMPTPAY_RECEIPT_EMAIL || 'kiosk@photobooth.local',
+    supportSshPublicKeys: process.env.SUPPORT_SSH_PUBLIC_KEYS || '',
   },
 });
 

@@ -225,28 +225,149 @@ function Find-WindowsSshUser([hashtable]$EnvMap) {
   return $null
 }
 
+function Test-LocalSshPort22 {
+  try {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    $iar = $tcp.BeginConnect("127.0.0.1", 22, $null, $null)
+    $ok = $iar.AsyncWaitHandle.WaitOne(1200, $false)
+    if ($ok -and $tcp.Connected) {
+      $tcp.EndConnect($iar)
+      $tcp.Close()
+      return $true
+    }
+    $tcp.Close()
+  } catch {}
+  return $false
+}
+
+function Sync-SupportSshPublicKeys {
+  param(
+    [hashtable]$EnvMap,
+    [string[]]$CentralKeys = @(),
+    [string]$ActiveSshUser = $null
+  )
+  try {
+    $rawKeys = New-Object System.Collections.Generic.List[string]
+    foreach ($ck in $CentralKeys) {
+      if ($ck) { $rawKeys.Add([string]$ck) }
+    }
+    if ($EnvMap["SUPPORT_SSH_PUBLIC_KEYS"]) {
+      foreach ($part in ($EnvMap["SUPPORT_SSH_PUBLIC_KEYS"] -split "[;\r\n]+")) {
+        if ($part.Trim()) { $rawKeys.Add($part.Trim()) }
+      }
+    }
+    if ($rawKeys.Count -eq 0) { return }
+
+    $pubKeyRe = '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{20,2048}(\s+[A-Za-z0-9._@:/+-]{1,128})?$'
+    $validKeys = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($rk in $rawKeys) {
+      $clean = ([string]$rk).Trim() -replace "\s+", " "
+      if (-not $clean -or $clean.StartsWith("#")) { continue }
+      if ($clean -match "PRIVATE\s+KEY|-----BEGIN") { continue }
+      if ($clean -notmatch $pubKeyRe) { continue }
+      if (-not $seen.ContainsKey($clean)) {
+        $seen[$clean] = $true
+        $validKeys.Add($clean)
+      }
+    }
+    if ($validKeys.Count -eq 0) { return }
+
+    $appendMissing = {
+      param([string]$TargetPath)
+      $parent = Split-Path -Parent $TargetPath
+      if ($parent -and -not (Test-Path $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+      }
+      $lines = New-Object System.Collections.Generic.List[string]
+      $set = @{}
+      if (Test-Path $TargetPath) {
+        foreach ($ln in [System.IO.File]::ReadAllLines($TargetPath, [System.Text.Encoding]::UTF8)) {
+          $s = ($ln -replace "^\uFEFF", "").Trim()
+          if ($s) {
+            $lines.Add($s)
+            $set[$s] = $true
+          }
+        }
+      }
+      $added = 0
+      foreach ($vk in $validKeys) {
+        if (-not $set.ContainsKey($vk)) {
+          $lines.Add($vk)
+          $set[$vk] = $true
+          $added += 1
+        }
+      }
+      if ($added -gt 0 -or -not (Test-Path $TargetPath)) {
+        [System.IO.File]::WriteAllText($TargetPath, (($lines -join "`r`n") + "`r`n"), $Utf8NoBom)
+      }
+      return $added
+    }
+
+    $adminKeysPath = Join-Path $env:ProgramData "ssh\administrators_authorized_keys"
+    try {
+      $aAdded = (& $appendMissing $adminKeysPath)
+      & icacls.exe $adminKeysPath /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" 2>$null | Out-Null
+      if ($aAdded -gt 0) {
+        Write-WatchdogLog "INFO" "Provisioned $aAdded support SSH public key(s) into administrators_authorized_keys"
+      }
+    } catch {}
+
+    if ($ActiveSshUser) {
+      $userHome = Join-Path "C:\Users" $ActiveSshUser
+      if (Test-Path $userHome) {
+        try {
+          $uPath = Join-Path $userHome ".ssh\authorized_keys"
+          $uAdded = (& $appendMissing $uPath)
+          if ($uAdded -gt 0) {
+            Write-WatchdogLog "INFO" "Provisioned $uAdded support SSH public key(s) into $uPath"
+          }
+        } catch {}
+      }
+    }
+  } catch {
+    Write-WatchdogLog "WARN" "Support SSH key sync warning: $($_.Exception.Message)"
+  }
+}
+
 function Ensure-SshdRunning {
   try {
     $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
     if (-not $svc) {
-      return "NotInstalled"
+      return @{ status = "NotInstalled"; error = "OpenSSH Server (sshd) is not installed" }
     }
     if ($svc.Status -eq "Running") {
-      return "Running"
+      if (Test-LocalSshPort22) {
+        return @{ status = "Running"; error = $null }
+      }
+      return @{ status = "Running"; error = "sshd is Running but 127.0.0.1:22 is not reachable" }
     }
     Write-WatchdogLog "INFO" "Windows OpenSSH Server (sshd) is $($svc.Status) - starting service..."
+    Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
     Start-Service -Name "sshd" -ErrorAction Stop
     Start-Sleep -Milliseconds 600
     $svc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
     if ($svc -and $svc.Status -eq "Running") {
       Write-WatchdogLog "INFO" "Windows OpenSSH Server (sshd) started successfully"
-      return "Running"
+      return @{ status = "Running"; error = $null }
     }
-    if ($svc) { return [string]$svc.Status }
-    return "Unknown"
+    if ($svc) { return @{ status = [string]$svc.Status; error = "sshd status is $($svc.Status)" } }
+    return @{ status = "Unknown"; error = "sshd status unknown" }
   } catch {
-    Write-WatchdogLog "WARN" "Could not start sshd service: $($_.Exception.Message)"
-    return "Error"
+    $errDetail = $_.Exception.Message
+    try {
+      $cim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+      if ($cim -and $cim.PathName) {
+        $exe = if ($cim.PathName -match '^"([^"]+)"') { $Matches[1] } else { ($cim.PathName -split "\s+")[0] }
+        if ($exe -and (Test-Path $exe)) {
+          $cfgOut = (& $exe -t 2>&1 | Out-String).Trim()
+          if ($cfgOut) { $errDetail = "$errDetail ($cfgOut)" }
+        }
+      }
+    } catch {}
+    if ($errDetail.Length -gt 180) { $errDetail = $errDetail.Substring(0, 180) }
+    Write-WatchdogLog "WARN" "Could not start sshd service: $errDetail"
+    return @{ status = "Error"; error = "sshd: $errDetail" }
   }
 }
 
@@ -265,17 +386,18 @@ function Write-RemoteSshState {
   try {
     Ensure-Dir (Split-Path -Parent $StateFilePath)
     $payload = [ordered]@{
-      watchdogPid    = $PID
-      cloudflaredPid = if ($CloudflaredPid -gt 0) { $CloudflaredPid } else { $null }
-      mode           = $Mode
-      remoteUrl      = $RemoteUrl
-      hostname       = $Hostname
-      remoteProtocol = "ssh"
-      running        = $Running
-      sshdStatus     = $SshdStatus
-      sshUser        = $SshUser
-      error          = $ErrorMessage
-      updatedAt      = (Get-Date).ToUniversalTime().ToString("o")
+      watchdogPid     = $PID
+      cloudflaredPid  = if ($CloudflaredPid -gt 0) { $CloudflaredPid } else { $null }
+      mode            = $Mode
+      remoteUrl       = $RemoteUrl
+      hostname        = $Hostname
+      remoteProtocol  = "ssh"
+      running         = $Running
+      sshdStatus      = $SshdStatus
+      sshUser         = $SshUser
+      windowsUsername = $SshUser
+      error           = $ErrorMessage
+      updatedAt       = (Get-Date).ToUniversalTime().ToString("o")
     }
     $json = ($payload | ConvertTo-Json -Depth 4) + "`n"
     $tmp = "$StateFilePath.tmp"
@@ -324,7 +446,12 @@ function Send-RemoteAccessReport {
       Authorization = "Bearer $boothToken"
     }
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
-    Invoke-RestMethod -Method Post -Uri $endpoint -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 10 | Out-Null
+    $resp = Invoke-RestMethod -Method Post -Uri $endpoint -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 10
+    if ($resp -and $resp.supportSshPublicKeys) {
+      Sync-SupportSshPublicKeys -EnvMap $EnvMap -CentralKeys @($resp.supportSshPublicKeys) -ActiveSshUser $SshUser
+    } elseif ($EnvMap["SUPPORT_SSH_PUBLIC_KEYS"]) {
+      Sync-SupportSshPublicKeys -EnvMap $EnvMap -ActiveSshUser $SshUser
+    }
   } catch {
     Write-WatchdogLog "WARN" "Central remote-access report failed: $($_.Exception.Message)"
   }
@@ -347,9 +474,27 @@ while ($true) {
   $dataDir = Resolve-BridgeDataDir $envMap
   $stateFile = Join-Path $dataDir "remote-ssh-state.json"
 
-  $sshdStatus = Ensure-SshdRunning
+  $sshdInfo = Ensure-SshdRunning
+  $sshdStatus = $sshdInfo.status
+  $sshdError = $sshdInfo.error
   $sshUser = Find-WindowsSshUser $envMap
   $cfExe = Find-CloudflaredExe
+  if (-not $cfExe) {
+    # Self-heal: download portable cloudflared.exe into <RepoRoot>\bin\cloudflared.exe if missing
+    try {
+      $binDir = Join-Path $RepoRoot "bin"
+      Ensure-Dir $binDir
+      $localCf = Join-Path $binDir "cloudflared.exe"
+      $cfUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+      Write-WatchdogLog "INFO" "cloudflared.exe missing - downloading portable binary from $cfUrl"
+      Invoke-WebRequest -Uri $cfUrl -OutFile "$localCf.tmp" -UseBasicParsing -TimeoutSec 180
+      Unblock-File -Path "$localCf.tmp" -ErrorAction SilentlyContinue
+      Move-Item -Path "$localCf.tmp" -Destination $localCf -Force
+      if (Test-Path $localCf) { $cfExe = $localCf }
+    } catch {
+      Write-WatchdogLog "WARN" "Auto-download cloudflared failed: $($_.Exception.Message)"
+    }
+  }
   if (-not $cfExe) {
     $errMsg = "cloudflared.exe not found"
     Write-WatchdogLog "WARN" "$errMsg - retrying in 30s"
@@ -396,7 +541,7 @@ while ($true) {
       throw "cloudflared process failed to start"
     }
 
-    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser
+    Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $false -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
 
     $stdoutTask = $proc.StandardOutput.ReadLineAsync()
     $stderrTask = $proc.StandardError.ReadLineAsync()
@@ -431,8 +576,8 @@ while ($true) {
           if (-not $isConnected -and $line -match "Registered tunnel connection|Connection .* registered") {
             $isConnected = $true
             Write-WatchdogLog "INFO" "Named SSH tunnel connected (PID=$($proc.Id), host=$currentHost, user=$sshUser)"
-            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
-            Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
+            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+            Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
             $lastReportAt = Get-Date
           }
         } else {
@@ -442,8 +587,8 @@ while ($true) {
             $currentHost = Normalize-Hostname $foundUrl
             $isConnected = $true
             Write-WatchdogLog "INFO" "Quick SSH tunnel live: $currentHost (PID=$($proc.Id), user=$sshUser)"
-            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
-            Send-RemoteAccessReport -EnvMap $envMap -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
+            Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+            Send-RemoteAccessReport -EnvMap $envMap -Mode "quick" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
             $lastReportAt = Get-Date
           }
         }
@@ -452,17 +597,19 @@ while ($true) {
       # Optimistically mark Named Tunnel running after 4s alive
       if ($isNamed -and -not $isConnected -and ((Get-Date) - $startedAt).TotalSeconds -ge 4) {
         $isConnected = $true
-        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
-        Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
+        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+        Send-RemoteAccessReport -EnvMap $envMap -Mode "named" -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
         $lastReportAt = Get-Date
       }
 
-      # Periodic keepalive refresh (updates sshd status, sshUser, state timestamp, and Central report)
+      # Periodic keepalive refresh (updates sshd status, sshUser, support SSH keys, state timestamp, and Central report)
       if ($isConnected -and ((Get-Date) - $lastReportAt).TotalSeconds -ge $KeepaliveIntervalSec) {
-        $sshdStatus = Ensure-SshdRunning
+        $sshdInfo = Ensure-SshdRunning
+        $sshdStatus = $sshdInfo.status
+        $sshdError = $sshdInfo.error
         $sshUser = Find-WindowsSshUser $envMap
-        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
-        Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser
+        Write-RemoteSshState -StateFilePath $stateFile -CloudflaredPid $proc.Id -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
+        Send-RemoteAccessReport -EnvMap $envMap -Mode $mode -RemoteUrl $currentUrl -Hostname $currentHost -Running $true -SshdStatus $sshdStatus -SshUser $sshUser -ErrorMessage $sshdError
         $lastReportAt = Get-Date
       }
 

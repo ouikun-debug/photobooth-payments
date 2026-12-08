@@ -124,7 +124,7 @@ export function readStandaloneRemoteSshState(
       hostname: alive ? hostname : null,
       remoteProtocol: 'ssh',
       sshdStatus: typeof parsed.sshdStatus === 'string' ? parsed.sshdStatus.trim().slice(0, 32) : null,
-      sshUser: sanitizeSshUser(parsed.sshUser),
+      sshUser: sanitizeSshUser(parsed.sshUser ?? parsed.windowsUsername),
       error:
         typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error.trim().slice(0, 200) : null,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt.slice(0, 40) : null,

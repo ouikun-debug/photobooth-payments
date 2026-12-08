@@ -729,13 +729,309 @@ function Test-LocalSshPort22 {
   return $false
 }
 
+function Install-Win32OpenSshStableMsi {
+  $msiFile = Join-Path $env:TEMP ("OpenSSH-Win64-v9.5.0.0-" + [Guid]::NewGuid().ToString("N") + ".msi")
+  try {
+    $msiUrl = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.5.0.0p1-Beta/OpenSSH-Win64-v9.5.0.0.msi"
+    Write-Info "กำลังดาวน์โหลด Microsoft Signed Win32-OpenSSH MSI (v9.5.0.0 Stable)..."
+    Invoke-WebRequest -Uri $msiUrl -OutFile $msiFile -UseBasicParsing -TimeoutSec 180
+    Unblock-File -Path $msiFile -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiFile`"", "ADDLOCAL=Server", "/qn", "/norestart" -Wait -PassThru
+    if ($p -and ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)) {
+      Refresh-ProcessPath
+      return (Get-Service -Name "sshd" -ErrorAction SilentlyContinue)
+    }
+    Write-Warn "Win32-OpenSSH MSI exit code: $(if ($p) { $p.ExitCode } else { 'unknown' })"
+  } catch {
+    Write-Warn "ติดตั้ง Win32-OpenSSH MSI ไม่สำเร็จ: $($_.Exception.Message)"
+  } finally {
+    Remove-Item $msiFile -Force -ErrorAction SilentlyContinue
+  }
+  return $null
+}
+
+function Repair-OpenSshServerAndStart {
+  $isAdmin = Test-IsAdministrator
+  $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  if (-not $sshdSvc) { return $false }
+
+  # Resolve sshd.exe binary directory from the registered Windows Service
+  $sshdBinDir = $null
+  $sshdExe = $null
+  try {
+    $cimSvc = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+    if ($cimSvc -and $cimSvc.PathName) {
+      $rawPath = $cimSvc.PathName.Trim()
+      if ($rawPath -match '^"([^"]+)"') { $sshdExe = $Matches[1] }
+      else { $sshdExe = ($rawPath -split "\s+")[0] }
+      if ($sshdExe -and (Test-Path $sshdExe)) {
+        $sshdBinDir = Split-Path -Parent $sshdExe
+      }
+    }
+  } catch {}
+  if (-not $sshdBinDir) {
+    foreach ($dir in @((Join-Path $env:ProgramFiles "OpenSSH"), (Join-Path $env:SystemRoot "System32\OpenSSH"))) {
+      if (Test-Path (Join-Path $dir "sshd.exe")) {
+        $sshdBinDir = $dir
+        $sshdExe = Join-Path $dir "sshd.exe"
+        break
+      }
+    }
+  }
+
+  $sshProgData = Join-Path $env:ProgramData "ssh"
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+  if ($isAdmin) {
+    try {
+      if (-not (Test-Path $sshProgData)) {
+        New-Item -ItemType Directory -Path $sshProgData -Force | Out-Null
+      }
+
+      # Ensure C:\ProgramData\ssh\sshd_config exists and is non-empty
+      $sshdCfg = Join-Path $sshProgData "sshd_config"
+      $needsCfg = (-not (Test-Path $sshdCfg)) -or ((Get-Item $sshdCfg -ErrorAction SilentlyContinue).Length -lt 20)
+      if ($needsCfg) {
+        $defaultCfg = if ($sshdBinDir) { Join-Path $sshdBinDir "sshd_config_default" } else { $null }
+        if ($defaultCfg -and (Test-Path $defaultCfg)) {
+          Copy-Item -Path $defaultCfg -Destination $sshdCfg -Force
+        } else {
+          $minimalCfg = @"
+Port 22
+PubkeyAuthentication yes
+PasswordAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+Subsystem sftp sftp-server.exe
+
+Match Group administrators
+       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
+"@
+          [System.IO.File]::WriteAllText($sshdCfg, ($minimalCfg -replace "`r?`n", "`r`n"), $utf8NoBom)
+        }
+      }
+
+      # Generate missing SSH host keys into C:\ProgramData\ssh
+      $keygenExe = if ($sshdBinDir -and (Test-Path (Join-Path $sshdBinDir "ssh-keygen.exe"))) {
+        Join-Path $sshdBinDir "ssh-keygen.exe"
+      } else {
+        $kg = Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue
+        if ($kg) { $kg.Source } else { $null }
+      }
+      if ($keygenExe) {
+        $prevEap = $ErrorActionPreference
+        try {
+          $ErrorActionPreference = "Continue"
+          foreach ($kt in @("rsa", "ecdsa", "ed25519")) {
+            $keyPath = Join-Path $sshProgData "ssh_host_${kt}_key"
+            if (-not (Test-Path $keyPath)) {
+              & $keygenExe -t $kt -f $keyPath -N '""' 2>$null | Out-Null
+            }
+          }
+        } finally {
+          $ErrorActionPreference = $prevEap
+        }
+      }
+
+      # Fix NTFS permissions on C:\ProgramData\ssh and host private keys (locale-independent SIDs: SYSTEM + Administrators)
+      $fixPermScript = if ($sshdBinDir) { Join-Path $sshdBinDir "FixHostFilePermissions.ps1" } else { $null }
+      $prevEap = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = "Continue"
+        if ($fixPermScript -and (Test-Path $fixPermScript)) {
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fixPermScript -Confirm:$false 2>$null | Out-Null
+        }
+        & icacls.exe $sshProgData /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>$null | Out-Null
+        foreach ($privKey in (Get-ChildItem $sshProgData -File -Filter "ssh_host_*_key" -ErrorAction SilentlyContinue)) {
+          & icacls.exe $privKey.FullName /inheritance:r /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" 2>$null | Out-Null
+        }
+      } finally {
+        $ErrorActionPreference = $prevEap
+      }
+
+      # Ensure startup types & Firewall rule TCP port 22
+      Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
+      $agentSvc = Get-Service -Name "ssh-agent" -ErrorAction SilentlyContinue
+      if ($agentSvc) {
+        Set-Service -Name "ssh-agent" -StartupType Automatic -ErrorAction SilentlyContinue
+        if ($agentSvc.Status -ne "Running") {
+          Start-Service -Name "ssh-agent" -ErrorAction SilentlyContinue
+        }
+      }
+      $fw = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
+      if (-not $fw) {
+        New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any -ErrorAction SilentlyContinue | Out-Null
+      } else {
+        Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Out-Null
+      }
+
+      # Run sshd.exe -t syntax/ACL validation before starting
+      if ($sshdExe -and (Test-Path $sshdExe)) {
+        $prevEap2 = $ErrorActionPreference
+        try {
+          $ErrorActionPreference = "Continue"
+          $cfgTestOut = (& $sshdExe -t 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -and $cfgTestOut) {
+            Write-Warn "sshd -t ตรวจพบปัญหา config/ACL: $cfgTestOut"
+          }
+        } finally {
+          $ErrorActionPreference = $prevEap2
+        }
+      }
+    } catch {
+      Write-Warn "ซ่อมแซมการตั้งค่า sshd มีคำเตือน: $($_.Exception.Message)"
+    }
+  }
+
+  try {
+    $svcNow = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+    if ($svcNow -and $svcNow.Status -ne "Running") {
+      Start-Service -Name "sshd" -ErrorAction Stop
+      Start-Sleep -Milliseconds 900
+    }
+  } catch {
+    Write-Warn "Start-Service sshd ไม่สำเร็จ: $($_.Exception.Message)"
+  }
+
+  $finalSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
+  return [bool]($finalSvc -and $finalSvc.Status -eq "Running" -and (Test-LocalSshPort22))
+}
+
+function Install-SupportSshPublicKeys {
+  param([string[]]$ExtraKeys = @())
+  $rawKeys = New-Object System.Collections.Generic.List[string]
+  foreach ($ek in $ExtraKeys) {
+    if ($ek) { $rawKeys.Add([string]$ek) }
+  }
+
+  $envMap = Parse-EnvFile $EnvFile
+  if ($envMap["SUPPORT_SSH_PUBLIC_KEYS"]) {
+    foreach ($part in ($envMap["SUPPORT_SSH_PUBLIC_KEYS"] -split "[;\r\n]+")) {
+      if ($part.Trim()) { $rawKeys.Add($part.Trim()) }
+    }
+  }
+
+  # Fetch centrally configured SUPPORT_SSH_PUBLIC_KEYS (PUBLIC keys ONLY) from Central Server
+  $centralUrl = if ($envMap["CENTRAL_API_URL"]) { $envMap["CENTRAL_API_URL"].Trim().TrimEnd("/") } else { "" }
+  $boothId    = if ($envMap["BOOTH_ID"]) { $envMap["BOOTH_ID"].Trim() } else { "" }
+  $boothToken = if ($envMap["BOOTH_TOKEN"]) { $envMap["BOOTH_TOKEN"].Trim() } else { "" }
+  if ($centralUrl -and $boothId -and $boothToken -and $boothToken -ne "provisioned-once-from-dashboard") {
+    try {
+      $cfgUrl = "$centralUrl/api/booths/$([uri]::EscapeDataString($boothId))/config"
+      $cfgRes = Invoke-RestMethod -Uri $cfgUrl -Headers @{ Authorization = "Bearer $boothToken" } -TimeoutSec 10
+      if ($cfgRes -and $cfgRes.supportSshPublicKeys) {
+        foreach ($ck in $cfgRes.supportSshPublicKeys) {
+          if ($ck) { $rawKeys.Add([string]$ck) }
+        }
+      }
+    } catch {}
+  }
+
+  # Strict validation: accept ONLY valid OpenSSH PUBLIC keys (never private keys or shell metacharacters)
+  $pubKeyRe = '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{20,2048}(\s+[A-Za-z0-9._@:/+-]{1,128})?$'
+  $validKeys = New-Object System.Collections.Generic.List[string]
+  $seen = @{}
+  foreach ($rk in $rawKeys) {
+    $clean = ([string]$rk).Trim() -replace "\s+", " "
+    if (-not $clean -or $clean.StartsWith("#")) { continue }
+    if ($clean -match "PRIVATE\s+KEY|-----BEGIN") { continue }
+    if ($clean -notmatch $pubKeyRe) { continue }
+    if (-not $seen.ContainsKey($clean)) {
+      $seen[$clean] = $true
+      $validKeys.Add($clean)
+    }
+  }
+  if ($validKeys.Count -eq 0) { return 0 }
+
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $isAdmin = Test-IsAdministrator
+
+  # Helper: idempotently append missing public keys without BOM (OpenSSH rejects UTF-8 BOM!)
+  $syncAuthKeysFile = {
+    param([string]$TargetPath)
+    $parent = Split-Path -Parent $TargetPath
+    if ($parent -and -not (Test-Path $parent)) {
+      New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $existingLines = New-Object System.Collections.Generic.List[string]
+    $existingSet = @{}
+    if (Test-Path $TargetPath) {
+      foreach ($ln in [System.IO.File]::ReadAllLines($TargetPath, [System.Text.Encoding]::UTF8)) {
+        $stripped = ($ln -replace "^\uFEFF", "").Trim()
+        if ($stripped) {
+          $existingLines.Add($stripped)
+          $existingSet[$stripped] = $true
+        }
+      }
+    }
+    $added = 0
+    foreach ($vk in $validKeys) {
+      if (-not $existingSet.ContainsKey($vk)) {
+        $existingLines.Add($vk)
+        $existingSet[$vk] = $true
+        $added += 1
+      }
+    }
+    if ($added -gt 0 -or -not (Test-Path $TargetPath)) {
+      $content = ($existingLines -join "`r`n") + "`r`n"
+      [System.IO.File]::WriteAllText($TargetPath, $content, $utf8NoBom)
+    }
+    return $added
+  }
+
+  $totalAdded = 0
+
+  # 1. C:\ProgramData\ssh\administrators_authorized_keys (required by Windows OpenSSH for Administrator accounts)
+  if ($isAdmin) {
+    try {
+      $adminKeysPath = Join-Path $env:ProgramData "ssh\administrators_authorized_keys"
+      $totalAdded += (& $syncAuthKeysFile $adminKeysPath)
+      $prevEap = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = "Continue"
+        # Locale-independent SIDs: *S-1-5-32-544 = Administrators, *S-1-5-18 = SYSTEM
+        & icacls.exe $adminKeysPath /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" 2>$null | Out-Null
+      } finally {
+        $ErrorActionPreference = $prevEap
+      }
+    } catch {
+      Write-Warn "ติดตั้ง administrators_authorized_keys มีคำเตือน: $($_.Exception.Message)"
+    }
+  }
+
+  # 2. User-level %USERPROFILE%\.ssh\authorized_keys (also resolve active desktop user when elevated/SYSTEM)
+  $userHomes = New-Object System.Collections.Generic.List[string]
+  if ($env:USERPROFILE -and (Test-Path $env:USERPROFILE) -and ($env:USERPROFILE -notmatch "\\systemprofile$")) {
+    $userHomes.Add($env:USERPROFILE)
+  }
+  try {
+    $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+    if ($cs -and $cs.UserName) {
+      $activeUser = ($cs.UserName -replace "^.*\\", "").Trim()
+      $activeHome = Join-Path "C:\Users" $activeUser
+      if ($activeUser -and (Test-Path $activeHome) -and -not ($userHomes -contains $activeHome)) {
+        $userHomes.Add($activeHome)
+      }
+    }
+  } catch {}
+
+  foreach ($homeDir in $userHomes) {
+    try {
+      $userAuthPath = Join-Path $homeDir ".ssh\authorized_keys"
+      $totalAdded += (& $syncAuthKeysFile $userAuthPath)
+    } catch {}
+  }
+
+  Write-Ok "ตั้งค่า Support SSH Public Keys เรียบร้อยแล้ว ($($validKeys.Count) คีย์, เพิ่มใหม่ $totalAdded รายการ)"
+  return $validKeys.Count
+}
+
 function Ensure-OpenSshServerInstalled {
   $isAdmin = Test-IsAdministrator
   $sshdSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
 
   if (-not $sshdSvc) {
     if (-not $isAdmin) {
-      Write-Warn "ยังไม่พบ Windows OpenSSH Server (sshd) และไม่ได้รันด้วยสิทธิ์ Administrator — ไม่สามารถติดตั้ง sshd อัตโนมัติได้"
+      Write-Warn "ยังไม่พบ Windows OpenSSH Server (sshd) และไม่ได้รันด้วยสิทธิ์ Administrator — กรุณารันใหม่ด้วยสิทธิ์ Administrator"
       return $false
     }
 
@@ -752,15 +1048,23 @@ function Ensure-OpenSshServerInstalled {
         Write-Ok "ติดตั้ง OpenSSH Server ผ่าน Windows Capability สำเร็จ"
       }
     } catch {
-      Write-Warn "ติดตั้งผ่าน Windows Capability ไม่สำเร็จ ($($_.Exception.Message)) — จะสลับไปติดตั้งจาก Microsoft Win32-OpenSSH โดยตรง..."
+      Write-Warn "ติดตั้งผ่าน Windows Capability ไม่สำเร็จ ($($_.Exception.Message)) — จะสลับไปติดตั้ง Microsoft Signed Win32-OpenSSH MSI..."
     }
 
-    # Method 2: Official Microsoft PowerShell/Win32-OpenSSH ZIP (works even when Windows Update/WSUS/winget is blocked!)
+    # Method 2: Official Microsoft Signed Win32-OpenSSH MSI (v9.5.0.0 stable, works offline from Windows Update/WSUS/winget!)
+    $win = Get-WindowsInfo
+    if (-not $sshdSvc -and $win.Arch -ne "arm64") {
+      $sshdSvc = Install-Win32OpenSshStableMsi
+      if ($sshdSvc) {
+        Write-Ok "ติดตั้ง Microsoft Signed Win32-OpenSSH MSI (v9.5.0.0) สำเร็จ"
+      }
+    }
+
+    # Method 3: Official Microsoft PowerShell/Win32-OpenSSH ZIP fallback (including ARM64)
     if (-not $sshdSvc) {
       $tmpZip = Join-Path $env:TEMP ("OpenSSH-Win-" + [Guid]::NewGuid().ToString("N") + ".zip")
       $tmpDir = Join-Path $env:TEMP ("OpenSSH-Extract-" + [Guid]::NewGuid().ToString("N"))
       try {
-        $win = Get-WindowsInfo
         $zipName = if ($win.Arch -eq "arm64") { "OpenSSH-ARM64.zip" } else { "OpenSSH-Win64.zip" }
         $zipUrl = "https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/$zipName"
         Write-Info "กำลังดาวน์โหลด Microsoft Win32-OpenSSH ($zipUrl)..."
@@ -807,7 +1111,6 @@ function Ensure-OpenSshServerInstalled {
           $ErrorActionPreference = $prevEap
         }
 
-        # Add C:\Program Files\OpenSSH to Machine PATH so ssh/sshd work globally
         try {
           $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
           if ($machinePath -and ($machinePath -split ";" | Where-Object { $_.Trim().TrimEnd("\") -ieq $destOpenSsh }).Count -eq 0) {
@@ -828,7 +1131,7 @@ function Ensure-OpenSshServerInstalled {
       }
     }
 
-    # Method 3: winget Microsoft.OpenSSH.Beta fallback
+    # Method 4: winget Microsoft.OpenSSH.Beta fallback
     if (-not $sshdSvc) {
       $winget = Get-Command winget -ErrorAction SilentlyContinue
       if ($winget) {
@@ -856,30 +1159,26 @@ function Ensure-OpenSshServerInstalled {
     return $false
   }
 
-  # Configure sshd (+ ssh-agent) to auto-start, start immediately, and allow TCP port 22 in Windows Firewall
+  # Repair config/host-keys/ACLs, configure Firewall port 22, start sshd, and verify TCP 127.0.0.1:22
+  $startedOk = Repair-OpenSshServerAndStart
+
+  # Self-heal: if an existing/preview sshd installation refused to start on x64, replace cleanly with stable signed v9.5.0.0 MSI and retry
+  if (-not $startedOk -and $isAdmin) {
+    $winNow = Get-WindowsInfo
+    if ($winNow.Arch -ne "arm64") {
+      Write-Warn "sshd เดิมสตาร์ตไม่ขึ้น — กำลังซ่อมแซมอัตโนมัติด้วย Microsoft Signed Win32-OpenSSH MSI (v9.5.0.0)..."
+      $repairedSvc = Install-Win32OpenSshStableMsi
+      if ($repairedSvc) {
+        $startedOk = Repair-OpenSshServerAndStart
+      }
+    }
+  }
+
+  # Provision Support SSH Public Keys (PUBLIC keys ONLY) into administrators_authorized_keys + user .ssh/authorized_keys
   try {
-    if ($isAdmin) {
-      Set-Service -Name "sshd" -StartupType Automatic -ErrorAction SilentlyContinue
-      $agentSvc = Get-Service -Name "ssh-agent" -ErrorAction SilentlyContinue
-      if ($agentSvc) {
-        Set-Service -Name "ssh-agent" -StartupType Automatic -ErrorAction SilentlyContinue
-        if ($agentSvc.Status -ne "Running") {
-          Start-Service -Name "ssh-agent" -ErrorAction SilentlyContinue
-        }
-      }
-      $fw = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
-      if (-not $fw) {
-        New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any -ErrorAction SilentlyContinue | Out-Null
-      } else {
-        Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Out-Null
-      }
-    }
-    if ($sshdSvc.Status -ne "Running") {
-      Start-Service -Name "sshd" -ErrorAction SilentlyContinue
-      Start-Sleep -Milliseconds 800
-    }
+    Install-SupportSshPublicKeys | Out-Null
   } catch {
-    Write-Warn "ตั้งค่า/สตาร์ตบริการ sshd มีคำเตือน: $($_.Exception.Message)"
+    Write-Warn "ตั้งค่า Support SSH Public Keys มีคำเตือน: $($_.Exception.Message)"
   }
 
   $finalSvc = Get-Service -Name "sshd" -ErrorAction SilentlyContinue
@@ -894,6 +1193,10 @@ function Ensure-OpenSshServerInstalled {
   $st = if ($finalSvc) { $finalSvc.Status } else { "NotInstalled" }
   Write-Warn "OpenSSH Server (sshd) ยังไม่พร้อม (สถานะ: $st, Port 22: $portOpen)"
   return $false
+}
+
+function Ensure-WindowsOpenSsh {
+  return (Ensure-OpenSshServerInstalled)
 }
 
 function Invoke-InstallRemoteSsh {

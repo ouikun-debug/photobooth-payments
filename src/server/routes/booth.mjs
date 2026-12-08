@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import QRCode from 'qrcode';
-import { mergeBoothConfig } from '../defaults.mjs';
+import { mergeBoothConfig, sanitizeSshPublicKeys } from '../defaults.mjs';
 import { getGlobalBoothConfig, nowIso, resolveBoothMaintenance } from '../db.mjs';
 import { calculateOrderPricing, validateTicketUsability, validateVoucherUsability } from '../pricing.mjs';
 import { sha256 } from '../auth.mjs';
@@ -97,8 +97,20 @@ export function createBoothRouter({
   alertEngine = null,
   publicBaseUrl,
   defaultPromptPayEmail = 'kiosk@photobooth.local',
+  supportSshPublicKeys = '',
 }) {
   const router = express.Router({ mergeParams: true });
+  const envSupportSshKeys = sanitizeSshPublicKeys(supportSshPublicKeys);
+
+  function resolveSupportSshPublicKeysForBooth(boothRow) {
+    const globalCfg = getGlobalBoothConfig(db);
+    const boothOverride = parseJsonSafe(boothRow?.config_json, {});
+    return sanitizeSshPublicKeys([
+      ...envSupportSshKeys,
+      globalCfg?.remoteSupport?.sshPublicKeys,
+      boothOverride?.remoteSupport?.sshPublicKeys,
+    ]);
+  }
 
   // --- Independent 24/7 Remote SSH Tunnel Watchdog Report ---
   // Mounted BEFORE requireBooth so it authenticates via BOOTH_ID + BOOTH_TOKEN WITHOUT
@@ -125,7 +137,7 @@ export function createBoothRouter({
       remoteSshUser: report.sshUser || sanitizeCfSshUser(prevCf.remoteSshUser),
       remoteUpdatedAt: report.updatedAt,
       serviceStatus: typeof prevCf.serviceStatus === 'string' ? prevCf.serviceStatus : null,
-      error: report.error || (typeof prevCf.error === 'string' ? prevCf.error : null),
+      error: report.error ?? null,
       updatedAt: typeof prevCf.updatedAt === 'string' ? prevCf.updatedAt : report.updatedAt,
     };
 
@@ -173,6 +185,7 @@ export function createBoothRouter({
       ok: true,
       serverTime: nowIso(),
       cloudflareTunnel: merged,
+      supportSshPublicKeys: resolveSupportSshPublicKeysForBooth(req.booth),
     });
   });
 
@@ -504,6 +517,12 @@ export function createBoothRouter({
         slots: parseJsonSafe(f.slots_json, []),
       }));
 
+    const supportKeys = resolveSupportSshPublicKeysForBooth(req.booth);
+    config.remoteSupport = {
+      ...(config.remoteSupport && typeof config.remoteSupport === 'object' ? config.remoteSupport : {}),
+      sshPublicKeys: supportKeys,
+    };
+
     const payload = {
       boothId: req.booth.id,
       boothName: req.booth.name,
@@ -511,6 +530,7 @@ export function createBoothRouter({
       categories,
       frames,
       emailConfigured: mailer.isConfigured,
+      supportSshPublicKeys: supportKeys,
     };
     const version = sha256(JSON.stringify(payload)).slice(0, 16);
     return res.json({ ...payload, version });

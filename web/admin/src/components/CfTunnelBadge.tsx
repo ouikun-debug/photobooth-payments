@@ -28,9 +28,10 @@ export function buildCfRemoteCommand(cf: CloudflareTunnelStatus): { label: strin
       ? `-l "${safeUser}" ${host}`
       : `${safeUser}@${host}`
     : host;
+  const proxySubcmd = cf.remoteProtocol === 'tcp' ? 'tcp' : 'ssh';
   return {
     label: cf.remoteProtocol === 'tcp' ? 'คำสั่ง TCP' : 'คำสั่ง SSH',
-    command: `ssh -o ProxyCommand="cloudflared access tcp --hostname ${host}" ${target}`,
+    command: `ssh -o ProxyCommand="cloudflared access ${proxySubcmd} --hostname ${host}" ${target}`,
   };
 }
 
@@ -194,27 +195,42 @@ export function CfTunnelBadge({
       )}
 
       {remoteCmd && (
-        <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-          <code style={{ fontSize: 11, color: '#334155', wordBreak: 'break-all' }}>
-            {cf.remoteSshUser ? `${cf.remoteSshUser}@` : ''}
-            {extractHostname(cf.remoteUrl)} ({(cf.remoteProtocol || 'ssh').toUpperCase()}
-            {cf.remoteSshdStatus ? ` · sshd: ${cf.remoteSshdStatus}` : ''})
-          </code>
-          {cf.remoteSshUser && (
-            <span className="badge" style={{ fontSize: 11, background: '#e2e8f0', color: '#0f172a' }}>
-              User: {cf.remoteSshUser}
-            </span>
-          )}
-          <button
-            type="button"
-            className="sm secondary"
-            style={{ fontSize: 11, padding: '3px 8px', minHeight: 'auto' }}
-            title={remoteCmd.command}
-            onClick={() => void copyText('remote', remoteCmd.command)}
+        <div style={{ display: 'grid', gap: 5 }}>
+          <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <code style={{ fontSize: 11, color: '#334155', wordBreak: 'break-all' }}>
+              {cf.remoteSshUser ? `${cf.remoteSshUser}@` : ''}
+              {extractHostname(cf.remoteUrl)} ({(cf.remoteProtocol || 'ssh').toUpperCase()}
+              {cf.remoteSshdStatus ? ` · sshd: ${cf.remoteSshdStatus}` : ''})
+            </code>
+            {cf.remoteSshUser && (
+              <span className="badge" style={{ fontSize: 11, background: '#e2e8f0', color: '#0f172a' }}>
+                User: {cf.remoteSshUser}
+              </span>
+            )}
+            <button
+              type="button"
+              className="sm secondary"
+              style={{ fontSize: 11, padding: '3px 8px', minHeight: 'auto' }}
+              title={remoteCmd.command}
+              onClick={() => void copyText('remote', remoteCmd.command)}
+            >
+              {copiedKey === 'remote' ? <Check size={11} /> : <Terminal size={11} />}{' '}
+              {copiedKey === 'remote' ? 'คัดลอกคำสั่งแล้ว' : `คัดลอก${remoteCmd.label}`}
+            </button>
+          </div>
+          <code
+            style={{
+              fontSize: 11,
+              color: '#0f172a',
+              background: '#e2e8f0',
+              padding: '4px 7px',
+              borderRadius: 6,
+              wordBreak: 'break-all',
+              display: 'block',
+            }}
           >
-            {copiedKey === 'remote' ? <Check size={11} /> : <Terminal size={11} />}{' '}
-            {copiedKey === 'remote' ? 'คัดลอกคำสั่งแล้ว' : `คัดลอก${remoteCmd.label}`}
-          </button>
+            {remoteCmd.command}
+          </code>
         </div>
       )}
 

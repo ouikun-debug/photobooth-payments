@@ -72,7 +72,50 @@ export const DEFAULT_BOOTH_CONFIG = {
     retentionHours: 48,
     noticeText: 'พื้นที่นี้มีการบันทึกภาพเพื่อความปลอดภัยของระบบ',
   },
+  remoteSupport: {
+    sshPublicKeys: [],
+  },
 };
+
+const SAFE_SSH_PUBLIC_KEY_RE =
+  /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{20,2048}(?:\s+[A-Za-z0-9._@:/+-]{1,128})?$/;
+
+export function sanitizeSshPublicKeys(input) {
+  const rawItems = [];
+  const collect = (val, isArrayItem = false) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      for (const item of val) collect(item, true);
+      return;
+    }
+    if (typeof val === 'string') {
+      // Split newline-separated lists everywhere; allow ';' delimiter only on single env string (never split an individual array entry containing ';')
+      const chunks = isArrayItem ? val.split(/[\r\n]+/) : val.split(/[\r\n;]+/);
+      for (const chunk of chunks) {
+        rawItems.push(chunk);
+      }
+    }
+  };
+  collect(input, false);
+
+  const out = [];
+  const seenKeyMaterial = new Set();
+  for (const raw of rawItems) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    // Hard reject any private key markers or shell metacharacters
+    if (/PRIVATE\s+KEY|-----BEGIN|[`;$|&<>'"\\]/i.test(trimmed)) continue;
+    const normalized = trimmed.replace(/\s+/g, ' ');
+    if (!SAFE_SSH_PUBLIC_KEY_RE.test(normalized)) continue;
+    const [keyType, keyBody] = normalized.split(' ');
+    const fingerprintKey = `${keyType} ${keyBody}`;
+    if (seenKeyMaterial.has(fingerprintKey)) continue;
+    seenKeyMaterial.add(fingerprintKey);
+    out.push(normalized);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
 
 export const FRAME_PRESETS = {
   '4x6-dnp-2x6-3cut': {

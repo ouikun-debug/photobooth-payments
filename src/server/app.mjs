@@ -173,6 +173,7 @@ export function createApp({
       alertEngine: resolvedAlertEngine,
       publicBaseUrl,
       defaultPromptPayEmail: config.defaultPromptPayEmail,
+      supportSshPublicKeys: config.supportSshPublicKeys,
     }),
   );
 
