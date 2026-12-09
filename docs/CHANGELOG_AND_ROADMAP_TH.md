@@ -36,7 +36,12 @@
 - **หมายเหตุ:** DLL จริงยังต้อง harvest บน Windows+VS แล้ว commit ภายหลัง — รอบนี้ส่งสคริปต์/README ใน OTA
 - **Tests:** CSP asserts + CRT harvest contracts (118)
 - **Database Migration:** ไม่มี
-- **Central deploy + Windows OTA:** `v1.2.47` (publish หลัง commit)
+- **Central:** Live `v1.2.47` / `1dd9095`
+- **Windows OTA:** `id=93e3e587-1c17-446c-b1df-540184d3adde`, channel `stable`, commit `1dd9095`, sha256 `2883ada23f7ea44efde505afc68d7ff5e8809eaac61029d0af08248edc6a80f4`
+
+### 2026-12-09 — docs: mark `v1.2.47` Central + Windows OTA published
+- **Central:** `v1.2.47` / commit `1dd9095` (`/health` ok)
+- **OTA Live:** `id=93e3e587-1c17-446c-b1df-540184d3adde`, channel `stable`, sha256 `2883ada23f7ea44efde505afc68d7ff5e8809eaac61029d0af08248edc6a80f4`
 
 ### 2026-12-09 — `v1.2.46` Local Setup camera exposure + field-soak PS5.1 fixes
 **บทบาท:** UX/UI + Senior Dev — ช่างปรับแสงจากตู้ + แก้ soak kit จากรันบนบูธจริง โดยไม่ hard-cut digiCam
