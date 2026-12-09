@@ -16,12 +16,12 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.48` publishing** | Diagnostics SSOT headless vs digiCam |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.48` (`925ff9b`)** / Booth OTA **`v1.2.48`** | Diagnostics SSOT headless vs digiCam |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
 | **Automated Test Suite** | 🟢 **`v1.2.48`** | 118 tests (Diagnostics SSOT) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.48` publishing** | Diagnostics SSOT dslrProvider |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.48` (`62978f46-…`)** | stable sha256 `75a19f7b…`; Diagnostics SSOT |
 | **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
@@ -37,7 +37,12 @@
 - **UI:** Local Setup + Admin Alerts แสดงเส้นทาง DSLR; ข้อความ test-dslr แยก headless/digiCam
 - **Tests:** headless-primary scorecard + inventory persist (118)
 - **Database Migration:** ไม่มี
-- **Central deploy + Windows OTA:** `v1.2.48` (publish หลัง commit)
+- **Central:** Live `v1.2.48` / `925ff9b`
+- **Windows OTA:** `id=62978f46-b15a-4012-8c2f-a8f0cc1fa39a`, channel `stable`, commit `925ff9b`, sha256 `75a19f7b7c6b09c654b5294ec0b4d51209e9b0f70af0dd915e9a32527446b710`
+
+### 2026-12-09 — docs: mark `v1.2.48` Central + Windows OTA published
+- **Central:** `v1.2.48` / commit `925ff9b` (`/health` ok)
+- **OTA Live:** `id=62978f46-b15a-4012-8c2f-a8f0cc1fa39a`, channel `stable`, sha256 `75a19f7b7c6b09c654b5294ec0b4d51209e9b0f70af0dd915e9a32527446b710`
 
 ### 2026-12-09 — `v1.2.47` Admin CSP fix + app-local MSVC CRT harvest
 **บทบาท:** Senior Dev + Software Manager — ปิด CSP console บน Admin + เส้นทาง all-in-one CRT สำหรับ MAID
