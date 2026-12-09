@@ -223,8 +223,11 @@ test('Admin dashboard theme preference cycles light/dark/system and resolves cor
   assert.match(adminApp, /cycleThemePreference/);
 
   const indexHtml = fs.readFileSync(path.join(repoRoot, 'web/admin/index.html'), 'utf8');
-  assert.match(indexHtml, /pb-admin-theme/);
-  assert.match(indexHtml, /dataset\.theme/);
+  assert.match(indexHtml, /src=["']\/theme-boot\.js["']/);
+  assert.doesNotMatch(indexHtml, /<script>\s*\(function/);
+  const themeBoot = fs.readFileSync(path.join(repoRoot, 'web/admin/public/theme-boot.js'), 'utf8');
+  assert.match(themeBoot, /pb-admin-theme/);
+  assert.match(themeBoot, /dataset\.theme/);
 
   // Node test env has no DOM; applyDocumentTheme is covered via preference resolve helpers above.
   assert.equal(typeof applyDocumentTheme, 'function');

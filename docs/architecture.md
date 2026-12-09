@@ -99,5 +99,5 @@ All monetary amounts are stored as integer THB **satang** (`100 THB = 10000`). A
 
 - **Admin Auth**: `POST /api/admin/login` verifies `ADMIN_TOKEN` via `timingSafeEqual(sha256(input), sha256(ADMIN_TOKEN))` and issues an `HttpOnly; Secure; SameSite=Strict` session cookie (with optional Bearer support for automated scripts).
 - **Booth Auth**: `Authorization: Bearer <BOOTH_TOKEN>` checked against `booths.token_hash` (SHA-256) with `enabled = 1`. Tokens are shown once at creation or rotation and never stored in plaintext.
-- **HTTP Hardening**: `CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on `/api/*`, rate limiting per `CF-Connecting-IP` / IP, and strict JSON error handling.
+- **HTTP Hardening**: `CSP` (Admin allows Google Fonts + Cloudflare Insights beacon; theme boot is same-origin `/theme-boot.js` — no `script-src 'unsafe-inline'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on `/api/*`, rate limiting per `CF-Connecting-IP` / IP, and strict JSON error handling.
 - **Local Bridge Isolation**: Listens only on `127.0.0.1:8181`, validates `Host` header against DNS rebinding, enforces loopback-only DSLR URLs, and never exposes `BOOTH_TOKEN` to the browser.

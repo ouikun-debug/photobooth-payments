@@ -1908,6 +1908,12 @@ test('admin SPA static delivery: Brotli/Gzip compression, immutable asset cachin
   assert.equal(rootBr.headers['x-frame-options'], 'DENY');
   assert.equal(rootBr.headers['x-content-type-options'], 'nosniff');
   assert.match(String(rootBr.headers.vary || ''), /Accept-Encoding/i);
+  const csp = String(rootBr.headers['content-security-policy'] || '');
+  assert.match(csp, /style-src[^;]*https:\/\/fonts\.googleapis\.com/);
+  assert.match(csp, /font-src[^;]*https:\/\/fonts\.gstatic\.com/);
+  assert.match(csp, /script-src[^;]*https:\/\/static\.cloudflareinsights\.com/);
+  assert.match(csp, /connect-src[^;]*https:\/\/cloudflareinsights\.com/);
+  assert.doesNotMatch(csp, /script-src[^;]*'unsafe-inline'/);
   const decompressedHtml = zlib.brotliDecompressSync(rootBr.body).toString('utf8');
   assert.equal(decompressedHtml, sampleHtml);
 

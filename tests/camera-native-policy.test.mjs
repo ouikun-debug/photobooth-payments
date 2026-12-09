@@ -192,4 +192,24 @@ test('Phase A VC++ redistributable check accepts vcruntime140.dll fallback', () 
   const phaseA = fs.readFileSync(path.join(repoRoot, 'scripts/smoke-nikon-maid-phase-a.ps1'), 'utf8');
   assert.match(phaseA, /vcruntime140\.dll/);
   assert.match(phaseA, /WOW6432Node/);
+  assert.match(phaseA, /runtime-x64/);
+  assert.match(phaseA, /app-local/);
+});
+
+test('MSVC app-local CRT harvest + maid-core build copy into bin', () => {
+  const harvest = fs.readFileSync(path.join(repoRoot, 'scripts/harvest-msvc-runtime-x64.ps1'), 'utf8');
+  const build = fs.readFileSync(path.join(repoRoot, 'native/maid-core/build.ps1'), 'utf8');
+  const pack = fs.readFileSync(path.join(repoRoot, 'scripts/pack-windows-booth.mjs'), 'utf8');
+  const runtimeReadme = fs.readFileSync(
+    path.join(repoRoot, 'native/maid-core/runtime-x64/README.md'),
+    'utf8',
+  );
+
+  assert.match(harvest, /vcruntime140\.dll/);
+  assert.match(harvest, /msvcp140\.dll/);
+  assert.match(harvest, /Microsoft\.VC143\.CRT/);
+  assert.match(build, /runtime-x64/);
+  assert.match(build, /harvest-msvc-runtime-x64\.ps1/);
+  assert.match(pack, /harvest-msvc-runtime-x64\.ps1/);
+  assert.match(runtimeReadme, /vcruntime140\.dll/);
 });

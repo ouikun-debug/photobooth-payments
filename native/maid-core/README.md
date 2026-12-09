@@ -11,15 +11,20 @@ Thin C ABI used by `pb-camera-daemon` when `PB_CAMERA_BACKEND=maid`.
 ## Build on the Windows booth (x64)
 
 1. Place licensed SDK at repo `S-SDKD5000-011BF-ALLIN/` (or set `PB_MAID_SDK`).
-2. Install VS Build Tools (C++ x64) + VC++ 2017+ redistributable.
+2. Install VS Build Tools (C++ x64). **CRT:** prefer app-local `runtime-x64/` (see below) so the booth does not need a separate VC++ Redistributable install.
 3. Close digiCamControl / `pb-camera-daemon` (exclusive USB).
 4. Camera USB = **PTP**.
 5. Run:
 
 ```powershell
+# Once on any Windows+VS machine (then commit DLLs for OTA all-in-one):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\harvest-msvc-runtime-x64.ps1
+
 powershell -NoProfile -ExecutionPolicy Bypass -File .\native\maid-core\build.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\native\camera-daemon\build.ps1 -Platform x64
 ```
+
+`build.ps1` copies `runtime-x64\*.dll` next to `PbMaidCore.dll` (and auto-harvests from VS Redist if the folder is empty).
 
 6. Point env (`.env.agent`):
 

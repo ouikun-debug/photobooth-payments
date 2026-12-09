@@ -89,6 +89,23 @@ if ($p.ExitCode -ne 0 -or -not (Test-Path $outDll)) {
   throw "PbMaidCore.dll build failed (exit=$($p.ExitCode)). See cl output above."
 }
 
+# App-local MSVC CRT beside PbMaidCore (all-in-one; no separate VC++ installer on booth)
+$runtimeDir = Join-Path $ScriptDir 'runtime-x64'
+$harvest = Join-Path $RepoRoot 'scripts\harvest-msvc-runtime-x64.ps1'
+$vcr = Join-Path $runtimeDir 'vcruntime140.dll'
+if (-not (Test-Path $vcr) -and (Test-Path $harvest)) {
+  Write-Host "runtime-x64 empty — harvesting MSVC CRT from VS Redist..." -ForegroundColor Yellow
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $harvest -RepoRoot $RepoRoot -OutDir $runtimeDir
+}
+if (Test-Path $vcr) {
+  Get-ChildItem -Path $runtimeDir -Filter '*.dll' -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item -Force -Path $_.FullName -Destination (Join-Path $OutDir $_.Name)
+  }
+  Write-Host "Copied app-local MSVC CRT into $OutDir" -ForegroundColor Green
+} else {
+  Write-Host "WARN: no app-local CRT in runtime-x64 — install VC++ x64 redistributable or run harvest-msvc-runtime-x64.ps1" -ForegroundColor Yellow
+}
+
 Write-Host "Built: $outDll"
 Write-Host "Copied Type0003.md3 (+ PTP siblings if present) into $OutDir"
 Write-Host "Next: stop digiCam, set PB_CAMERA_BACKEND=maid PB_MAID_DIR=$OutDir, rebuild pb-camera-daemon -Platform x64"

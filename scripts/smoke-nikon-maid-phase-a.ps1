@@ -6,7 +6,7 @@
 
 .NOTES
   Run elevated only if needed for USB. Camera must be PTP mode (not Mass Storage).
-  VC++ 2017 x64 redistributable required per Nikon Module ReadMe.
+  MSVC CRT: prefer app-local native/maid-core/runtime-x64 (harvested) OR system VC++ redistributable.
 #>
 [CmdletBinding()]
 param(
@@ -45,7 +45,18 @@ foreach ($p in @(
   if ($vc) { break }
 }
 $vcDll = Test-Path (Join-Path $env:SystemRoot 'System32\vcruntime140.dll')
-Assert-Step "VC++ 2015-2022 x64 runtime" (($null -ne $vc) -or $vcDll) "Install 'Visual C++ Redistributable x64' (2015-2022) from Microsoft — Nikon Type0003 needs it."
+$appLocalDirs = @(
+  (Join-Path $RepoRoot 'native\maid-core\runtime-x64'),
+  (Join-Path $RepoRoot 'native\maid-core\bin')
+)
+$appLocal = $false
+foreach ($d in $appLocalDirs) {
+  if ((Test-Path (Join-Path $d 'vcruntime140.dll')) -and (Test-Path (Join-Path $d 'msvcp140.dll'))) {
+    $appLocal = $true
+    break
+  }
+}
+Assert-Step "MSVC x64 CRT (system or app-local runtime-x64)" (($null -ne $vc) -or $vcDll -or $appLocal) "Run scripts\harvest-msvc-runtime-x64.ps1 on a VS PC and commit runtime-x64, or install VC++ Redistributable x64."
 
 if (-not $MaidBinaryDir) {
   $MaidBinaryDir = Join-Path $RepoRoot 'S-SDKD5000-011BF-ALLIN\Module\Win\Binary Files\x64'

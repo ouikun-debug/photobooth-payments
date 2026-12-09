@@ -16,18 +16,27 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.43`** / Booth OTA **`v1.2.46` (`7a6e3a4`)** | Central ไม่ redeploy (booth Local Setup + field-soak fix) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.47` publishing** | Central CSP + app-local MSVC CRT harvest |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
-| **Automated Test Suite** | 🟢 **`v1.2.46`** | 117 tests (camera settings + field-soak PS5.1) |
+| **Automated Test Suite** | 🟢 **`v1.2.47`** | 118 tests (CSP + MSVC CRT harvest) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.46` (`2111b973-…`)** | stable sha256 `af8be29a…`; Local Setup exposure + field-soak fix |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.47` publishing** | CSP N/A on booth; harvest CRT + field-soak; Local Setup already in 1.2.46 |
 | **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-09 — `v1.2.47` Admin CSP fix + app-local MSVC CRT harvest
+**บทบาท:** Senior Dev + Software Manager — ปิด CSP console บน Admin + เส้นทาง all-in-one CRT สำหรับ MAID
+- **Central CSP:** อนุญาต Google Fonts + Cloudflare Insights; theme boot → `/theme-boot.js` (ไม่เปิด `script-src 'unsafe-inline'`)
+- **MSVC CRT:** `harvest-msvc-runtime-x64.ps1` → `runtime-x64/`; `build.ps1` copy คู่ `PbMaidCore.dll`; Phase A รับ app-local
+- **หมายเหตุ:** DLL จริงยังต้อง harvest บน Windows+VS แล้ว commit ภายหลัง — รอบนี้ส่งสคริปต์/README ใน OTA
+- **Tests:** CSP asserts + CRT harvest contracts (118)
+- **Database Migration:** ไม่มี
+- **Central deploy + Windows OTA:** `v1.2.47` (publish หลัง commit)
 
 ### 2026-12-09 — `v1.2.46` Local Setup camera exposure + field-soak PS5.1 fixes
 **บทบาท:** UX/UI + Senior Dev — ช่างปรับแสงจากตู้ + แก้ soak kit จากรันบนบูธจริง โดยไม่ hard-cut digiCam

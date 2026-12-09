@@ -45,9 +45,21 @@ export function createApp({
       res.setHeader('Cache-Control', 'no-store');
     }
     if (!req.path.startsWith('/d/')) {
+      // Admin uses Google Fonts + optional Cloudflare Web Analytics beacon.
+      // Theme boot stays a same-origin /theme-boot.js (no script unsafe-inline).
       res.setHeader(
         'Content-Security-Policy',
-        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'",
+        [
+          "default-src 'self'",
+          "img-src 'self' data: blob:",
+          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+          "font-src 'self' data: https://fonts.gstatic.com",
+          "script-src 'self' https://static.cloudflareinsights.com",
+          "connect-src 'self' https://cloudflareinsights.com",
+          "manifest-src 'self'",
+          "worker-src 'self'",
+          "frame-ancestors 'none'",
+        ].join('; '),
       );
     }
     next();

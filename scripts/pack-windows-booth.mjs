@@ -76,6 +76,7 @@ const filesToCopy = [
   'scripts/smoke-nikon-maid-phase-a.ps1',
   'scripts/smoke-nikon-maid-phase-b.ps1',
   'scripts/smoke-nikon-maid-field-soak.ps1',
+  'scripts/harvest-msvc-runtime-x64.ps1',
   'dist/kiosk',
   'src/bridge',
   'native/camera-daemon',
