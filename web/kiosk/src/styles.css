@@ -119,6 +119,141 @@ input {
   --kb-radius-card: 16px;
 }
 
+/* Between Sun & Moon — BETWEEN TAKES (film-strip cream + ink + cobalt accent) */
+.kiosk-root.theme-between-takes {
+  --bt-cream: #f3eee4;
+  --bt-ink: #161616;
+  --bt-cobalt: #0047ab;
+  --bt-paper: #fffaf3;
+  --kb-bg: var(--bt-cream);
+  --kb-font-body: 'Noto Sans Thai', 'Space Grotesk', system-ui, -apple-system, sans-serif;
+  --kb-font-display: 'Space Grotesk', 'Noto Sans Thai', system-ui, -apple-system, sans-serif;
+  --kb-surface: rgba(255, 250, 243, 0.94);
+  --kb-surface-strong: var(--bt-paper);
+  --kb-border: rgba(22, 22, 22, 0.14);
+  --kb-muted: rgba(22, 22, 22, 0.58);
+  --kb-shadow: 0 18px 40px rgba(22, 22, 22, 0.08);
+  --kb-radius-card: 18px;
+  --kb-radius-btn: 14px;
+  background-color: var(--bt-cream);
+}
+.kiosk-root.theme-between-takes::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at 12% 10%, rgba(0, 71, 171, 0.05), transparent 42%),
+    radial-gradient(circle at 88% 90%, rgba(22, 22, 22, 0.04), transparent 48%);
+  pointer-events: none;
+}
+.kiosk-root.theme-between-takes .welcome-title {
+  font-family: var(--kb-font-display);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.kiosk-root.theme-between-takes .welcome-brand-chip,
+.kiosk-root.theme-between-takes .bt-eyebrow {
+  font-family: var(--kb-font-display);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-size: clamp(13px, 1.4vw, 16px);
+  color: var(--bt-ink);
+}
+.kiosk-root.theme-between-takes .welcome-brand-chip .welcome-dot,
+.kiosk-root.theme-between-takes .bt-cobalt-star {
+  background: var(--bt-cobalt);
+  box-shadow: none;
+}
+.kiosk-root.theme-between-takes .welcome-price-pill,
+.kiosk-root.theme-between-takes .pdpa-pill {
+  background: rgba(255, 250, 243, 0.92);
+  border: 1px solid rgba(22, 22, 22, 0.12);
+  color: var(--bt-ink);
+}
+.kiosk-root.theme-between-takes .btn:not(.secondary):not(.danger) {
+  background: var(--bt-ink);
+  color: #fffaf3;
+  border-radius: var(--kb-radius-btn);
+  box-shadow: none;
+}
+.kiosk-root.theme-between-takes .btn.secondary {
+  background: transparent;
+  color: var(--bt-ink);
+  border: 1.5px solid rgba(22, 22, 22, 0.28);
+}
+.kiosk-root.theme-between-takes .frame-card,
+.kiosk-root.theme-between-takes .panel,
+.kiosk-root.theme-between-takes .step-card {
+  background: var(--kb-surface);
+  border: 1px solid var(--kb-border);
+  box-shadow: var(--kb-shadow);
+  border-radius: var(--kb-radius-card);
+}
+.kiosk-root.theme-between-takes .frame-card.selected {
+  border-color: var(--bt-cobalt);
+  box-shadow: 0 0 0 2px rgba(0, 71, 171, 0.22);
+}
+.kiosk-root.theme-between-takes .cat-pill.active {
+  background: var(--bt-ink);
+  color: #fffaf3;
+  border-color: var(--bt-ink);
+}
+.kiosk-root.theme-between-takes .journey-pill,
+.kiosk-root.theme-between-takes .step-pill {
+  border-radius: 999px;
+}
+.kiosk-root.theme-between-takes .welcome-tap-hint {
+  letter-spacing: 0.14em;
+  color: rgba(22, 22, 22, 0.45);
+}
+.kiosk-root.theme-between-takes .bt-cafe-line {
+  margin-top: 10px;
+  font-size: clamp(13px, 1.3vw, 15px);
+  color: var(--kb-muted);
+  font-weight: 500;
+}
+.kiosk-root.theme-between-takes .bt-city-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-family: var(--kb-font-display);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--bt-ink);
+}
+.kiosk-root.theme-between-takes .bt-cobalt-star {
+  width: 8px;
+  height: 8px;
+  display: inline-block;
+  clip-path: polygon(50% 0%, 61% 35%, 98% 35%, 68% 57%, 79% 91%, 50% 70%, 21% 91%, 32% 57%, 2% 35%, 39% 35%);
+  background: var(--bt-cobalt);
+  flex-shrink: 0;
+}
+.kiosk-root.theme-between-takes .bt-welcome .welcome-layout {
+  gap: 22px;
+}
+.kiosk-root.theme-between-takes .frames-grid {
+  gap: 16px;
+}
+.kiosk-root.theme-between-takes .frame-card {
+  min-height: 210px;
+  padding: 14px;
+}
+.kiosk-root.theme-between-takes .frame-card .frame-name {
+  font-family: var(--kb-font-display);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.kiosk-root.theme-between-takes .select-stage .btn.lg {
+  min-height: 56px;
+  font-weight: 700;
+}
+
 /* B2B หลบฝน — Figma tokens (Royal Blue / Butter Yellow / Warm Cream / Dark Navy) */
 .kiosk-root.theme-lobfon {
   --lf-primary: #102a9a;

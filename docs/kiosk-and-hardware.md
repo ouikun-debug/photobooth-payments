@@ -12,6 +12,17 @@ When `kioskUi.themePreset === 'lobfon'`, the Kiosk uses dedicated LOB FON screen
 
 Payment/capture/print APIs are unchanged. Other presets keep the original 7-screen Gen Z flow.
 
+### Cafe theme `between-takes` (Between Sun & Moon / BETWEEN TAKES)
+
+Skin-only preset on the **Gen Z 7-screen flow** (not a lobfon-style parallel journey). Tokens: paper cream `#f3eee4`, ink `#161616`, single cobalt accent `#0047ab`, Space Grotesk display. Welcome shows brand-first `BETWEEN TAKES` + cafe line + `KHON KAEN` star when `themePreset === 'between-takes'`.
+
+**Booth setup (Admin):**
+1. Booths → แบรนด์ & สี → choose preset **BETWEEN TAKES** → Save (sets cream/ink/cobalt branding).
+2. Set `tutorial.enabled: false` for a short path (welcome → frame → pay → capture → review → result).
+3. Printer `paperProfile: 2x6` for single film strips.
+4. Frames → New → pick layout preset **`2x6 BETWEEN TAKES (3 ช่องฟิล์ม)`** (`2x6-between-takes-3cut`, canvas `600×1800`, 3 shots).
+5. Upload overlay from repo [`assets/frames/between-takes-2x6-overlay.png`](../assets/frames/between-takes-2x6-overlay.png) (cream + title + moon marks + footer; photo holes transparent). Sample mock: [`web/kiosk/public/between-takes/strip-preview.png`](../web/kiosk/public/between-takes/strip-preview.png). Regenerate overlay with `node scripts/generate-between-takes-overlay.mjs`.
+
 1. **Welcome Screen**
    - Displays remote-configured background image/color, logo, brand colors, and customizable Start button (label, color, position).
    - Optional auto-showing Promotional Pop-up Banner.

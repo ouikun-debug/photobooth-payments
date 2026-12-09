@@ -1466,6 +1466,14 @@ test('DNP 2x6x2 shared photoIndex frame validation, persistence, presets, and le
   );
   assert.ok(settings.framePresets['4x6-dnp-2x6-4cut']);
   assert.equal(settings.framePresets['4x6-dnp-2x6-4cut'].slots.length, 8);
+  assert.ok(settings.framePresets['2x6-between-takes-3cut']);
+  assert.equal(settings.framePresets['2x6-between-takes-3cut'].canvasWidth, 600);
+  assert.equal(settings.framePresets['2x6-between-takes-3cut'].canvasHeight, 1800);
+  assert.equal(settings.framePresets['2x6-between-takes-3cut'].slots.length, 3);
+  assert.deepEqual(
+    settings.framePresets['2x6-between-takes-3cut'].slots.map((s) => s.photoIndex),
+    [0, 1, 2],
+  );
 
   // 2. Create category + DNP 6-slot frame sharing 3 photoIndex values
   const cat = await (
@@ -2513,6 +2521,75 @@ test('B2B lobfon themePreset is accepted on global settings and booth bootstrap'
   assert.equal(boot.config.branding.primaryColor, '#102a9a');
   assert.equal(boot.config.branding.textColor, '#101a3a');
   assert.equal(boot.config.welcome.startButtonColor, '#ffd500');
+});
+
+test('BETWEEN TAKES themePreset is accepted on global settings and booth bootstrap', async (t) => {
+  const env = await startTestServer();
+  t.after(() => env.close());
+
+  const adminHeaders = {
+    Authorization: `Bearer ${ADMIN_TOKEN}`,
+    'Content-Type': 'application/json',
+  };
+
+  const booth = await (
+    await fetch(`${env.baseUrl}/api/admin/booths`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'booth-bt', name: 'BSM Cafe Booth' }),
+    })
+  ).json();
+
+  const putGlobal = await fetch(`${env.baseUrl}/api/admin/settings`, {
+    method: 'PUT',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      branding: {
+        brandName: 'Between Sun & Moon Coffee Roasters',
+        logoUrl: '',
+        backgroundUrl: '',
+        backgroundColor: '#f3eee4',
+        primaryColor: '#161616',
+        secondaryColor: '#0047ab',
+        textColor: '#161616',
+      },
+      welcome: {
+        title: 'BETWEEN TAKES',
+        subtitle: 'เลือกกรอบ · สแกนจ่าย · รับแถบฟิล์ม',
+        startButtonColor: '#161616',
+      },
+      tutorial: { enabled: false, steps: [] },
+      kioskUi: {
+        themePreset: 'between-takes',
+        layoutOrientation: 'landscape',
+        buttonStyle: 'rounded',
+        fontStyle: 'modern-sans',
+        overlayOpacity: 12,
+      },
+      printer: {
+        enabled: true,
+        printerName: '',
+        paperProfile: '2x6',
+      },
+    }),
+  });
+  assert.equal(putGlobal.status, 200);
+  const settings = await putGlobal.json();
+  assert.equal(settings.config.kioskUi.themePreset, 'between-takes');
+  assert.equal(settings.config.branding.secondaryColor, '#0047ab');
+  assert.equal(settings.config.tutorial.enabled, false);
+  assert.equal(settings.config.printer.paperProfile, '2x6');
+
+  const boot = await (
+    await fetch(`${env.baseUrl}/api/booths/booth-bt/config`, {
+      headers: { Authorization: `Bearer ${booth.deviceToken}` },
+    })
+  ).json();
+  assert.equal(boot.config.kioskUi.themePreset, 'between-takes');
+  assert.equal(boot.config.branding.brandName, 'Between Sun & Moon Coffee Roasters');
+  assert.equal(boot.config.branding.primaryColor, '#161616');
+  assert.equal(boot.config.welcome.startButtonColor, '#161616');
+  assert.equal(boot.config.tutorial.enabled, false);
 });
 
 test('PromptPay fast QR inline dataUrl, throttled server-side Stripe reconciliation, tamper guards, and idempotent late webhook', async (t) => {

@@ -230,6 +230,21 @@ test('Admin dashboard theme preference cycles light/dark/system and resolves cor
   assert.equal(typeof applyDocumentTheme, 'function');
 });
 
+test('BETWEEN TAKES theme assets and resolveKioskUi accept between-takes', async () => {
+  const { resolveKioskUi, getThemeDefinition, KIOSK_THEME_PRESETS } =
+    await import('../web/shared/kioskThemes.ts');
+  assert.ok(KIOSK_THEME_PRESETS.some((t) => t.id === 'between-takes'));
+  const def = getThemeDefinition('between-takes');
+  assert.equal(def.branding.secondaryColor, '#0047ab');
+  assert.equal(def.branding.backgroundColor, '#f3eee4');
+  assert.equal(resolveKioskUi({ kioskUi: { themePreset: 'between-takes' } }).themePreset, 'between-takes');
+  assert.ok(fs.existsSync(path.join(repoRoot, 'assets/frames/between-takes-2x6-overlay.png')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'web/kiosk/public/between-takes/strip-preview.png')));
+  assert.ok(fs.existsSync(path.join(repoRoot, 'scripts/generate-between-takes-overlay.mjs')));
+  const css = fs.readFileSync(path.join(repoRoot, 'web/kiosk/src/styles.css'), 'utf8');
+  assert.match(css, /\.kiosk-root\.theme-between-takes/);
+});
+
 test('lobfon journey maps Figma screens to 4 chips', async () => {
   const { lobfonJourneyIndex, LOBFON_JOURNEY, LOBFON_PAGE } =
     await import('../web/kiosk/src/lobfon/journey.ts');

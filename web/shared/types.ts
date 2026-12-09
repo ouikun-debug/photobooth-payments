@@ -3,7 +3,8 @@ export interface TutorialStep {
   description: string;
 }
 
-export type KioskThemePreset = 'korean-cream' | 'pastel-brutal' | 'y2k-chrome' | 'editorial-noir' | 'lobfon';
+export type KioskThemePreset =
+  'korean-cream' | 'pastel-brutal' | 'y2k-chrome' | 'editorial-noir' | 'lobfon' | 'between-takes';
 export type KioskButtonStyle = 'pill' | 'rounded' | 'brutal' | 'glass';
 export type KioskFontStyle = 'modern-sans' | 'editorial-serif' | 'playful-rounded' | 'mono-retro';
 export type KioskLayoutOrientation = 'portrait' | 'landscape' | 'auto';

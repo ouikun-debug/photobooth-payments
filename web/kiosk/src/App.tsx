@@ -923,6 +923,7 @@ export default function App() {
   ];
   const activeStepIdx = FLOW_STEPS.findIndex((s) => s.id === screen);
   const isLobfon = kioskUi.themePreset === 'lobfon';
+  const isBetweenTakes = kioskUi.themePreset === 'between-takes';
   const sessionCopies = 1 + (activeOrder?.pricing.extraPrints ?? extraPrints);
 
   return (
@@ -1254,7 +1255,7 @@ export default function App() {
             {/* Gen Z SCREEN 1: WELCOME */}
             {!isLobfon && screen === 'welcome' && cfg && (
               <div
-                className={`welcome-stage ${showShowcase ? 'with-showcase' : ''}`}
+                className={`welcome-stage ${showShowcase ? 'with-showcase' : ''}${isBetweenTakes ? ' bt-welcome' : ''}`}
                 style={{ cursor: kioskUi.touchAnywhereToStart ? 'pointer' : 'default' }}
                 onClick={() => {
                   if (kioskUi.touchAnywhereToStart && !showPromo) {
@@ -1268,9 +1269,9 @@ export default function App() {
                       <img src={cfg.branding.logoUrl} alt={cfg.branding.brandName} className="kiosk-logo" />
                     ) : (
                       kioskUi.showWelcomeText && (
-                        <div className="welcome-brand-chip">
+                        <div className="welcome-brand-chip bt-eyebrow">
                           <span className="welcome-dot" />
-                          <span>{cfg.branding.brandName}</span>
+                          <span>{isBetweenTakes ? 'BETWEEN TAKES' : cfg.branding.brandName}</span>
                         </div>
                       )
                     )}
@@ -1278,8 +1279,35 @@ export default function App() {
 
                   {kioskUi.showWelcomeText && (
                     <div>
-                      <h1 className="welcome-title">{cfg.welcome.title}</h1>
-                      {cfg.welcome.subtitle && <p className="welcome-sub">{cfg.welcome.subtitle}</p>}
+                      <h1 className="welcome-title">
+                        {isBetweenTakes
+                          ? cfg.welcome.title?.trim() &&
+                            cfg.welcome.title.trim().toUpperCase() !== 'SNAP YOUR MOMENT'
+                            ? cfg.welcome.title
+                            : 'BETWEEN TAKES'
+                          : cfg.welcome.title}
+                      </h1>
+                      {isBetweenTakes ? (
+                        <>
+                          <p className="bt-cafe-line">
+                            {cfg.branding.brandName?.trim() &&
+                            cfg.branding.brandName.trim() !== 'Photo Booth Studio'
+                              ? cfg.branding.brandName
+                              : 'Between Sun & Moon Coffee Roasters'}
+                          </p>
+                          <div className="bt-city-row">
+                            <span className="bt-cobalt-star" aria-hidden="true" />
+                            <span>KHON KAEN</span>
+                          </div>
+                          {cfg.welcome.subtitle && (
+                            <p className="welcome-sub" style={{ marginTop: 14 }}>
+                              {cfg.welcome.subtitle}
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        cfg.welcome.subtitle && <p className="welcome-sub">{cfg.welcome.subtitle}</p>
+                      )}
                       {kioskUi.showPriceBadge && startingPriceSatang > 0 && (
                         <div style={{ marginTop: 18 }}>
                           <span className="welcome-price-pill">

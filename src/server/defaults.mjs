@@ -16,7 +16,7 @@ export const DEFAULT_BOOTH_CONFIG = {
     startButtonPosition: 'bottom', // 'bottom' | 'center' | 'left' | 'right'
   },
   kioskUi: {
-    themePreset: 'korean-cream', // 'korean-cream' | 'pastel-brutal' | 'y2k-chrome' | 'editorial-noir' | 'lobfon'
+    themePreset: 'korean-cream', // 'korean-cream' | 'pastel-brutal' | 'y2k-chrome' | 'editorial-noir' | 'lobfon' | 'between-takes'
     layoutOrientation: 'landscape', // 'landscape' (2-column split) | 'portrait' | 'auto'
     buttonStyle: 'pill', // 'pill' | 'rounded' | 'brutal' | 'glass'
     fontStyle: 'editorial-serif', // 'modern-sans' | 'editorial-serif' | 'playful-rounded' | 'mono-retro'
@@ -155,6 +155,17 @@ export const FRAME_PRESETS = {
       { x: 40, y: 455, width: 520, height: 370, rotation: 0 },
       { x: 40, y: 850, width: 520, height: 370, rotation: 0 },
       { x: 40, y: 1245, width: 520, height: 370, rotation: 0 },
+    ],
+  },
+  /** BETWEEN TAKES film strip — 1:3 · 3 landscape shots · cream paper + moon marks on overlay */
+  '2x6-between-takes-3cut': {
+    label: '2x6 BETWEEN TAKES (3 ช่องฟิล์ม)',
+    canvasWidth: 600,
+    canvasHeight: 1800,
+    slots: [
+      { x: 28, y: 100, width: 524, height: 500, rotation: 0, photoIndex: 0 },
+      { x: 28, y: 620, width: 524, height: 500, rotation: 0, photoIndex: 1 },
+      { x: 28, y: 1140, width: 524, height: 500, rotation: 0, photoIndex: 2 },
     ],
   },
   '4x6-4grid': {

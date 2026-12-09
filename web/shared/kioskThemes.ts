@@ -124,6 +124,26 @@ export const KIOSK_THEME_PRESETS: KioskThemeDefinition[] = [
     surfaceBorder: '#102a9a',
     mutedText: 'rgba(16, 26, 58, 0.62)',
   },
+  {
+    // Between Sun & Moon — BETWEEN TAKES film-strip cafe (Gen Z × Gen Y)
+    id: 'between-takes',
+    name: 'BETWEEN TAKES',
+    tagline: 'ครีมฟิล์ม · หมึกดำ · จุด cobalt · คาเฟ่ มข.',
+    isDark: false,
+    branding: {
+      backgroundColor: '#f3eee4', // Soft paper cream
+      primaryColor: '#161616', // Ink black
+      secondaryColor: '#0047ab', // Cobalt (single accent)
+      textColor: '#161616',
+    },
+    startButtonColor: '#161616',
+    buttonStyle: 'rounded',
+    fontStyle: 'modern-sans',
+    overlayOpacity: 12,
+    surface: 'rgba(255, 252, 247, 0.92)',
+    surfaceBorder: 'rgba(22, 22, 22, 0.14)',
+    mutedText: 'rgba(22, 22, 22, 0.58)',
+  },
 ];
 
 export const DEFAULT_KIOSK_UI: KioskUiConfig = {
@@ -148,6 +168,7 @@ export function resolveKioskUi(cfg?: Partial<BoothConfig> | null): KioskUiConfig
     'y2k-chrome',
     'editorial-noir',
     'lobfon',
+    'between-takes',
   ]);
   const orientations = new Set<KioskLayoutOrientation>(['portrait', 'landscape', 'auto']);
   const btnStyles = new Set<KioskButtonStyle>(['pill', 'rounded', 'brutal', 'glass']);

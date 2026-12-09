@@ -16,17 +16,27 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **OTA `v1.2.42` (`dd7cfe0`)** | Phase B MAID runtime; Central ยัง `1.2.39` จนกว่า deploy |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.43` deploying** | BETWEEN TAKES theme + Central deploy รอบนี้ |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
-| **Automated Test Suite** | 🟢 **`v1.2.42`** | 108 tests (+ Phase B maid probe gate) |
+| **Automated Test Suite** | 🟢 **`v1.2.43`** | 110 tests (+ between-takes theme/assets) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.42` (`b5aa17b8-…`)** | stable sha256 `00c62a8e…`; Phase B MAID gated |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.43` publishing** | BETWEEN TAKES theme + strip assets |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-09 — BETWEEN TAKES theme skin + กรอบแถบฟิล์ม (local)
+**บทบาท:** UX/UI + Senior Dev — คาเฟ่ Between Sun & Moon บน flow Gen Z หลัก
+- **Theme:** `between-takes` (ครีมฟิล์ม + หมึก + cobalt cobalt) ใน `kioskThemes.ts` / CSS / welcome brand-first
+- **Frame preset:** `2x6-between-takes-3cut` (600×1800, 3 ช็อต) + overlay `assets/frames/between-takes-2x6-overlay.png` + sample `web/kiosk/public/between-takes/strip-preview.png`
+- **Flow:** ไม่แยก journey แบบ lobfon; แนะนำ `tutorial.enabled=false` + `paperProfile=2x6`
+- **Docs:** `docs/kiosk-and-hardware.md` setup Admin
+- **Tests:** bootstrap `between-takes` + frame preset assertions + asset smoke
+- **Database Migration:** ไม่มี
+- **Commit/OTA/Deploy:** รอ confirm
 
 ### 2026-12-09 — `v1.2.42` Phase B Nikon MAID runtime (OTA Live)
 **บทบาท:** Senior Dev + Software Manager — LV path จริงใน daemon โดยไม่ตัด digiCam
@@ -743,6 +753,7 @@
 - [ ] **Phase C Nikon digiCam cut**: หลัง soak + `PB_CAMERA_MAID_RUNTIME=1` + hard-cut flags เฉพาะตู้ Nikon
 - [ ] **Phase D Canon EDSDK + cut**: licensed EDSDK + soak แล้วค่อยตัด digiCam ฝั่ง Canon
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ
+- [x] **BETWEEN TAKES cafe theme + 2x6 film strip (`v1.2.43`)**: skin บน Gen Z flow + overlay/preset 3 ช่อง + OTA/Central
 - [x] **OTA Unstick + Always-On SSH (`v1.2.35`)**: TEMP updater, ota-lock, no mid-OTA RemoteSSH restart, 30s command poll, 10m stale lock recovery — live + OTA published
 - [x] **Dashboard separate Update + SSH one-liners (`v1.2.36` local)**: `/update.ps1` + `/ssh.ps1` + Admin copy boxes
 - [ ] **Optional: deeper Admin layout parity with Figma `03 — Admin & Prototype`** (เกิน skin 1a)
