@@ -248,3 +248,25 @@ test('lobfon journey maps Figma screens to 4 chips', async () => {
   assert.equal(LOBFON_PAGE.welcome, '01 / 10');
   assert.equal(LOBFON_PAGE.result, '10 / 10');
 });
+
+test('LobFon prep countdown uses Gen Z Thai cues instead of bare 3-2-1 digits', async () => {
+  const { prepCueForSecond, prepCueSequence } = await import('../web/kiosk/src/lobfon/prepCues.ts');
+  const seq = prepCueSequence();
+  assert.deepEqual(
+    seq.map((c) => c.main),
+    ['เตรียมตัว~', 'มองกล้อง!', 'ยิ้ม!'],
+  );
+  assert.equal(prepCueForSecond(3).hint.includes('โพส'), true);
+  assert.equal(prepCueForSecond(1).main, 'ยิ้ม!');
+  assert.equal(prepCueForSecond(0).main, 'ยิ้ม!');
+  const countdownSrc = fs.readFileSync(
+    path.join(process.cwd(), 'web/kiosk/src/lobfon/LobfonCountdown.tsx'),
+    'utf8',
+  );
+  assert.match(countdownSrc, /prepCueForSecond/);
+  assert.match(countdownSrc, /lf-prep-cue/);
+  assert.doesNotMatch(countdownSrc, /lf-big-count/);
+  const css = fs.readFileSync(path.join(process.cwd(), 'web/kiosk/src/styles.css'), 'utf8');
+  assert.match(css, /\.lf-prep-cue-main/);
+  assert.match(css, /lf-prep-cue-pop/);
+});

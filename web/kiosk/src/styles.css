@@ -1031,6 +1031,49 @@ input {
   border-left: none;
   border-top: none;
 }
+/* Prep cue (before Live View): Gen Z Thai phrases instead of cold 3-2-1 digits */
+.lf-cam-stage--prep .lf-prep-cue {
+  position: absolute;
+  z-index: 3;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  min-width: min(78%, 420px);
+  max-width: 92%;
+  padding: 22px 28px 18px;
+  border-radius: 28px;
+  background: color-mix(in srgb, var(--lf-yellow) 92%, #fff);
+  color: var(--lf-primary);
+  display: grid;
+  gap: 6px;
+  place-items: center;
+  text-align: center;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+  animation: lf-prep-cue-pop 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.lf-prep-cue-main {
+  font-family: var(--kb-font-display);
+  font-size: clamp(2.4rem, 7vw, 3.6rem);
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1.05;
+}
+.lf-prep-cue-hint {
+  font-size: clamp(0.95rem, 2.4vw, 1.15rem);
+  font-weight: 700;
+  opacity: 0.85;
+}
+@keyframes lf-prep-cue-pop {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -42%) scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
 .lf-big-count,
 .lf-countdown-bubble {
   position: absolute;

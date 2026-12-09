@@ -5,7 +5,7 @@
 | สถานะปัจจุบัน (อัปเดตเอกสาร) | |
 |---|---|
 | **Production** | `https://photobooth.betweensunandmoon.coffee` · Host `bsm` · Docker `payments` หลัง Nginx + Cloudflare Full (Strict) |
-| **เวอร์ชัน** | **`v1.2.40`** · SQLite **`PRAGMA user_version = 10`** · OTA channel `stable` |
+| **เวอร์ชัน** | **`v1.2.41`** · SQLite **`PRAGMA user_version = 10`** · OTA channel `stable` |
 | **สถานะละเอียด** | [`docs/CHANGELOG_AND_ROADMAP_TH.md`](docs/CHANGELOG_AND_ROADMAP_TH.md) (commit / OTA id / roadmap) |
 
 - **คู่มือประกอบเพิ่มเติม:**

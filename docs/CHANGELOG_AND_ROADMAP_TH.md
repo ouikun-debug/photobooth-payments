@@ -16,17 +16,26 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.39` (`5fddfdf`) · OTA `v1.2.40` (`60d339e`)** | Booth OTA มี native camera scaffold; Central ยัง `1.2.39` จนกว่าจะ deploy |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.41` releasing** | LobFon prep Gen Z cues; อัปเดตหลัง OTA |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
-| **Automated Test Suite** | 🟢 **`v1.2.40`** | + camera-native-policy gates (106 tests) |
+| **Automated Test Suite** | 🟢 **`v1.2.41`** | + prepCues Gen Z (107 tests) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.40` (`3e716229-…`)** | stable sha256 `c4a5630d…`; digiCam fallback ยังเปิด |
-| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.34` + capture loading in 1.2.39** | Chrome/stepper + `.lf-*-v2`; spinner หลังชัตเตอร์/ก่อนรีวิว |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.41` publishing** | prep cue เตรียมตัว~/มองกล้อง!/ยิ้ม! |
+| **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-09 — `v1.2.41` LobFon prep cue Gen Z (releasing OTA)
+**บทบาท:** UX/UI — หน้าจอดำก่อน Live View ไม่ให้รู้สึกเย็น/เหมือนนาฬิกา
+- **Copy:** `เตรียมตัว~` → `มองกล้อง!` → `ยิ้ม!` (+ hint สั้น ๆ) ใน [`prepCues.ts`](../web/kiosk/src/lobfon/prepCues.ts) / [`LobfonCountdown.tsx`](../web/kiosk/src/lobfon/LobfonCountdown.tsx)
+- **CSS:** pill `.lf-prep-cue` + pop animation (ยังเป็นจังหวะ 3 วินาทีเดิมใน App)
+- **ไม่แตะ:** นับถอยหลังรายช็อตใน CaptureStudio (ยังเป็นตัวเลขเพื่อจังหวะชัตเตอร์)
+- **Tests:** `tests/ui-architecture.test.mjs` (107 tests)
+- **Database Migration:** ไม่มี
+- **Deploy:** Windows Booth OTA `v1.2.41`
 
 ### 2026-12-09 — `v1.2.40` Native camera A→D scaffold (OTA Live)
 **บทบาท:** Senior Dev + Software Manager — วางโครงสร้างถึง Phase D โดยไม่ตัดตาข่าย digiCam
