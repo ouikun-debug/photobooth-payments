@@ -694,6 +694,9 @@ test('openssh-heal.ps1 SSOT: deep recovery, SCM 7009 capture, foreground probe, 
   assert.match(src, /function Invoke-OpenSshHeal/);
   assert.match(src, /function Repair-OpenSshServerAndStart[\s\S]*?Invoke-SshdDeepRecovery/);
   assert.match(bootstrapSrc, /function Invoke-Doctor[\s\S]*?Get-SshdFailureDiagnostics[\s\S]*?"sshd_port22"/);
+  assert.match(bootstrapSrc, /pb_camera_daemon_5514/);
+  assert.match(bootstrapSrc, /DSLR_HEADLESS_URL/);
+  assert.match(bootstrapSrc, /\$dslrProvider\s*=/);
   assert.match(bootstrapSrc, /function Invoke-RepairSsh[\s\S]*?diagnosticError\s*=\s*\$diagDetail/);
   assert.match(bootstrapSrc, /remote_ssh_task_system/);
   assert.match(bootstrapSrc, /exit 1/);

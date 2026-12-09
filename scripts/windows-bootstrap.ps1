@@ -1716,6 +1716,7 @@ function Invoke-Doctor {
   } catch {}
 
   $dslrUrl = if ($envMap["DSLR_API_URL"]) { $envMap["DSLR_API_URL"].Trim().TrimEnd("/") } else { "http://127.0.0.1:5513" }
+  $headlessUrl = if ($envMap["DSLR_HEADLESS_URL"]) { $envMap["DSLR_HEADLESS_URL"].Trim().TrimEnd("/") } else { "http://127.0.0.1:5514" }
   $dccExe = Find-DigiCamControlExe
   $dccReachable = $false
   $dccCameras = @()
@@ -1731,11 +1732,34 @@ function Invoke-Doctor {
     }
   } catch {}
 
-  $totalCams = $webcams.Count + $imagingAll.Count + $dccCameras.Count
+  $headlessReachable = $false
+  $headlessNativeReady = $false
+  $headlessBackend = ""
+  $headlessCameras = @()
+  try {
+    $hRes = Invoke-RestMethod -Uri "$headlessUrl/health" -TimeoutSec 2
+    if ($hRes -and ($hRes.ok -eq $true -or $hRes.ok -eq "True")) {
+      $headlessReachable = $true
+      $headlessNativeReady = [bool]($hRes.nativeReady -eq $true -or $hRes.nativeReady -eq "True")
+      if ($hRes.backend) { $headlessBackend = [string]$hRes.backend }
+      if ($hRes.cameras) {
+        foreach ($hc in @($hRes.cameras)) {
+          $cn = if ($hc.name) { [string]$hc.name } elseif ($hc -is [string]) { [string]$hc } else { "" }
+          if ($cn.Trim()) { $headlessCameras += $cn.Trim() }
+        }
+      }
+    }
+  } catch {}
+
+  # Effective provider: prefer headless when daemon answers (matches Bridge DSLR_PROVIDER=auto)
+  $dslrProvider = if ($headlessReachable) { "headless" } elseif ($dccReachable) { "digicamcontrol" } else { "none" }
+  $activeCameras = if ($dslrProvider -eq "headless" -and $headlessCameras.Count -gt 0) { $headlessCameras } else { $dccCameras }
+
+  $totalCams = $webcams.Count + $imagingAll.Count + $activeCameras.Count
   if ($totalCams -gt 0) {
     $wcNames = ($webcams | ForEach-Object { $_.FriendlyName }) -join ", "
     $dsNames = ($dslrUsb | ForEach-Object { $_.FriendlyName }) -join ", "
-    & $addCheck "cameras_inventory" "cameras" "pass" "Cameras detected (Webcams: $($webcams.Count), DSLR USB: $($dslrUsb.Count), digiCamControl: $($dccCameras.Count))" "Webcam=[$wcNames] | DSLR=[$dsNames]" ""
+    & $addCheck "cameras_inventory" "cameras" "pass" "Cameras detected (Webcams: $($webcams.Count), DSLR USB: $($dslrUsb.Count), tether: $($activeCameras.Count))" "Webcam=[$wcNames] | DSLR=[$dsNames] | provider=$dslrProvider" ""
   } else {
     & $addCheck "cameras_inventory" "cameras" "fail" "No cameras detected on this PC" "Webcam=0, DSLR USB=0" "Plug camera USB directly into rear motherboard port, power on camera, and enable Windows Camera Privacy"
   }
@@ -1754,15 +1778,19 @@ function Invoke-Doctor {
     & $addCheck "camera_conflicts" "cameras" "pass" "No camera-locking conflict processes running" "No LumaBooth / dslrBooth / EOSUtility / Lightroom" ""
   }
 
-  # Config mismatch check
+  # Config mismatch check (provider-aware: headless :5514 vs digiCam :5513)
+  $dslrPathUp = $dccReachable -or $headlessReachable
   if ($cameraMode -eq "webrtc" -and $webcams.Count -eq 0 -and ($dslrUsb.Count -gt 0 -or $imagingAll.Count -gt 0)) {
-    & $addCheck "camera_mode_mismatch" "cameras" "warn" "Config mismatch: cameraMode is 'webrtc' but DSLR USB detected" "DSLR USB: $(($imagingAll | ForEach-Object { $_.FriendlyName }) -join ', ')" "Switch cameraMode in Admin Dashboard to 'dslr' or 'hybrid' and ensure digiCamControl port 5513 is open"
-  } elseif ($cameraMode -eq "dslr" -and -not $dccReachable) {
-    & $addCheck "camera_mode_mismatch" "cameras" "fail" "cameraMode is 'dslr' but digiCamControl ($dslrUrl) is unreachable" "HTTP 5513 not responding" "Run Setup-OneClick.bat to install & start digiCamControl Webserver on port 5513"
-  } elseif ($cameraMode -eq "dslr" -and $dccReachable -and $dccCameras.Count -eq 0) {
-    & $addCheck "camera_mode_mismatch" "cameras" "warn" "digiCamControl is running, but no DSLR camera detected" "list cameras empty" "Power on DSLR, set USB mode to PTP, disable camera Wi-Fi, and connect USB directly"
+    & $addCheck "camera_mode_mismatch" "cameras" "warn" "Config mismatch: cameraMode is 'webrtc' but DSLR USB detected" "DSLR USB: $(($imagingAll | ForEach-Object { $_.FriendlyName }) -join ', ')" "Switch cameraMode in Admin to 'dslr'/'hybrid' and open pb-camera-daemon :5514 or digiCamControl :5513"
+  } elseif ($cameraMode -eq "dslr" -and -not $dslrPathUp) {
+    & $addCheck "camera_mode_mismatch" "cameras" "fail" "cameraMode is 'dslr' but headless ($headlessUrl) and digiCamControl ($dslrUrl) are unreachable" "provider=none" "Run Start-PhotoBooth.bat / Setup-OneClick.bat to start pb-camera-daemon or digiCamControl"
+  } elseif ($cameraMode -eq "dslr" -and $dslrPathUp -and $activeCameras.Count -eq 0 -and -not $headlessNativeReady) {
+    $missTitle = if ($dslrProvider -eq "headless") { "pb-camera-daemon is up, but no DSLR camera detected" } else { "digiCamControl is running, but no DSLR camera detected" }
+    $missDetail = if ($dslrProvider -eq "headless") { "backend=$headlessBackend nativeReady=false" } else { "list cameras empty" }
+    & $addCheck "camera_mode_mismatch" "cameras" "warn" $missTitle $missDetail "Power on DSLR, set USB mode to PTP, disable camera Wi-Fi, and connect USB directly"
   } else {
-    & $addCheck "camera_mode_mismatch" "cameras" "pass" "cameraMode ($cameraMode) matches connected hardware" $(if ($dccCameras.Count -gt 0) { "digiCamControl: $($dccCameras -join ', ')" } else { "Ready" }) ""
+    $okDetail = if ($activeCameras.Count -gt 0) { "provider=$dslrProvider cameras=$($activeCameras -join ', ')" } else { "provider=$dslrProvider Ready" }
+    & $addCheck "camera_mode_mismatch" "cameras" "pass" "cameraMode ($cameraMode) matches connected hardware" $okDetail ""
   }
 
   # 4. Printers Inventory + Spooler + Stuck Jobs
@@ -1852,10 +1880,17 @@ function Invoke-Doctor {
     & $addCheck "remote_ssh_task_system" "services" "fail" "PhotoBooth-RemoteSSH is NOT running as SYSTEM" $remoteTaskDetail "Re-run Setup-OneClick.bat as Administrator so task uses NT AUTHORITY\SYSTEM"
   }
 
+  if ($headlessReachable) {
+    & $addCheck "pb_camera_daemon_5514" "services" "pass" "pb-camera-daemon (port 5514) ready" "backend=$headlessBackend nativeReady=$headlessNativeReady provider=$dslrProvider" ""
+  } else {
+    $headlessStatus = if (($cameraMode -eq "dslr") -and -not $dccReachable) { "fail" } else { "warn" }
+    & $addCheck "pb_camera_daemon_5514" "services" $headlessStatus "pb-camera-daemon (port 5514) not responding" $(if ($dccReachable) { "digiCamControl :5513 still available as fallback" } else { "Neither headless nor digiCam reachable" }) "Run Start-PhotoBooth.bat to build/start pb-camera-daemon"
+  }
+
   if ($dccReachable) {
     & $addCheck "digicamcontrol_5513" "services" "pass" "digiCamControl Webserver (port 5513) ready" $(if ($dccCameras.Count -gt 0) { "Cameras: $($dccCameras -join ', ')" } else { "HTTP 200 OK" }) ""
   } else {
-    $dccStatus = if ($cameraMode -eq "dslr") { "fail" } else { "warn" }
+    $dccStatus = if (($cameraMode -eq "dslr") -and -not $headlessReachable) { "fail" } else { "warn" }
     & $addCheck "digicamcontrol_5513" "services" $dccStatus "digiCamControl Webserver (port 5513) not responding" $(if ($dccExe) { "Installed at $dccExe but not running" } else { "Not installed" }) "Run Setup-OneClick.bat to install, configure settings.xml, and start digiCamControl"
   }
 

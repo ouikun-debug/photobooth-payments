@@ -634,6 +634,15 @@ export function AlertsLogsTab({ onOpenCountChange }: { onOpenCountChange?: (n: n
                             <Camera size={12} style={{ verticalAlign: 'middle' }} /> กล้อง DSLR / USB
                           </div>
                           <div style={{ fontSize: 20, fontWeight: 700 }}>{inv.cameras.imagingCount} ตัว</div>
+                          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+                            {inv.cameras.dslrProvider === 'headless'
+                              ? 'เส้นทาง: headless :5514'
+                              : inv.cameras.dslrProvider === 'digicamcontrol'
+                                ? 'เส้นทาง: digiCam :5513'
+                                : inv.cameras.dslrReady
+                                  ? `เส้นทาง: ${inv.cameras.dslrProvider || inv.cameras.dslrMode}`
+                                  : 'เส้นทาง DSLR: ยังไม่พร้อม'}
+                          </div>
                         </div>
                         <div
                           style={{

@@ -586,6 +586,7 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
       const res = await localApi<{
         ok: boolean;
         mode: string;
+        dslrProvider?: string;
         webserverReachable?: boolean;
         cameraConnected?: boolean;
         cameras?: string[];
@@ -596,15 +597,25 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
       if (res.ok) {
         const camNames =
           Array.isArray(res.cameras) && res.cameras.length > 0 ? ` (${res.cameras.join(', ')})` : '';
-        setNotice(`เชื่อมต่อกล้อง DSLR พร้อมใช้งาน${camNames} — โหมด: ${res.mode}`);
+        const pathLabel =
+          res.dslrProvider === 'headless'
+            ? 'headless :5514'
+            : res.dslrProvider === 'digicamcontrol'
+              ? 'digiCam :5513'
+              : res.mode || 'dslr';
+        setNotice(`เชื่อมต่อกล้อง DSLR พร้อมใช้งาน${camNames} — เส้นทาง: ${pathLabel}`);
         setShowDslrLiveTest(true);
       } else if (res.webserverReachable && res.cameraConnected === false) {
         setError(
-          'พบ digiCamControl Webserver (พอร์ต 5513) แล้ว แต่ยังตรวจไม่พบกล้อง Nikon/Canon ต่อสาย USB — เช็กสวิตช์กล้อง, สาย USB และปิด Wi-Fi ในตัวกล้อง',
+          res.dslrProvider === 'headless'
+            ? 'พบ pb-camera-daemon (พอร์ต 5514) แล้ว แต่ยังตรวจไม่พบกล้อง Nikon/Canon — เช็กสวิตช์กล้อง, สาย USB (PTP) และปิด Wi-Fi ในตัวกล้อง'
+            : 'พบ digiCamControl Webserver (พอร์ต 5513) แล้ว แต่ยังตรวจไม่พบกล้อง Nikon/Canon ต่อสาย USB — เช็กสวิตช์กล้อง, สาย USB และปิด Wi-Fi ในตัวกล้อง',
         );
       } else {
         setError(
-          `ไม่พบ digiCamControl Webserver (โหมด: ${res.mode}) — ตรวจสอบว่าเปิดโปรแกรมและติ๊ก Enable webserver (พอร์ต 5513) แล้ว`,
+          res.dslrProvider === 'headless'
+            ? `ไม่พบ pb-camera-daemon (โหมด: ${res.mode}) — รัน Start-PhotoBooth.bat หรือเช็กพอร์ต 5514`
+            : `ไม่พบ digiCamControl Webserver (โหมด: ${res.mode}) — ตรวจสอบว่าเปิดโปรแกรมและติ๊ก Enable webserver (พอร์ต 5513) แล้ว`,
         );
       }
     } catch (err) {
@@ -1439,6 +1450,15 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
                       >
                         {hardwareReport.cameras.imagingCount} ตัว
                       </strong>
+                      <div style={{ opacity: 0.65, marginTop: 4, fontSize: 11, lineHeight: 1.35 }}>
+                        {hardwareReport.cameras.dslrProvider === 'headless'
+                          ? 'เส้นทาง: headless :5514'
+                          : hardwareReport.cameras.dslrProvider === 'digicamcontrol'
+                            ? 'เส้นทาง: digiCam :5513'
+                            : hardwareReport.cameras.dslrReady
+                              ? `เส้นทาง: ${hardwareReport.cameras.dslrProvider || hardwareReport.cameras.dslrMode}`
+                              : 'เส้นทาง DSLR: ยังไม่พร้อม'}
+                      </div>
                     </div>
                     <div
                       style={{

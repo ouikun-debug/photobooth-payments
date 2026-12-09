@@ -545,7 +545,7 @@ test('heartbeat persists sanitized hardwareInventory with RBAC isolation and cam
     const ownerBCookie = regBRes.headers.get('set-cookie').split(';')[0];
 
     const sampleInventory = analyzeHardwareSnapshot({
-      cameraMode: 'webrtc',
+      cameraMode: 'dslr',
       configuredPrinterName: 'DNP DS-RX1HS',
       bridgeVersion: '1.2.4+abc1234',
       webcams: [{ name: 'Logitech BRIO', status: 'OK' }],
@@ -555,7 +555,15 @@ test('heartbeat persists sanitized hardwareInventory with RBAC isolation and cam
         { name: 'Microsoft Print to PDF', isDefault: false, workOffline: false },
       ],
       processes: [{ name: 'EOSUtility3', pid: 9911 }],
+      dslrStatus: {
+        ready: true,
+        mode: 'headless',
+        dslrProvider: 'headless',
+        webserverReachable: true,
+        cameraConnected: true,
+      },
     });
+    assert.equal(sampleInventory.cameras.dslrProvider, 'headless');
 
     // 1. Booth heartbeat persists hardwareInventory
     const hbRes = await fetch(`${baseUrl}/api/booths/booth-hw-a/heartbeat`, {
@@ -584,6 +592,10 @@ test('heartbeat persists sanitized hardwareInventory with RBAC isolation and cam
     assert.ok(target);
     assert.equal(target.hardwareStatus.hardwareInventory.cameras.webcamCount, 1);
     assert.equal(target.hardwareStatus.hardwareInventory.cameras.imagingCount, 1);
+    assert.equal(
+      target.hardwareStatus.hardwareInventory.cameras.dslrProvider,
+      sampleInventory.cameras.dslrProvider,
+    );
     assert.equal(target.hardwareStatus.hardwareInventory.printers.physicalCount, 1);
     assert.equal(target.hardwareStatus.hardwareInventory.conflictProcesses.length, 1);
     assert.equal(target.hardwareStatus.hardwareInventory.conflictProcesses[0].processName, 'EOSUtility3');
@@ -768,6 +780,8 @@ test('evaluateDiagnosticScorecard audits cameras, DSLR PTP, conflicts (LumaBooth
     imagingDevices: [{ name: 'Nikon D5600', status: 'OK' }],
     dslrWebserverReachable: true,
     dslrCameras: ['Nikon D5600 (SN:12345)'],
+    dslrProvider: 'digicamcontrol',
+    headlessDaemonReachable: false,
     printers: [
       { name: 'DNP DS-RX1HS', isDefault: true, workOffline: false },
       { name: 'Microsoft Print to PDF', isDefault: false, workOffline: false },
@@ -790,7 +804,8 @@ test('evaluateDiagnosticScorecard audits cameras, DSLR PTP, conflicts (LumaBooth
   });
 
   assert.equal(healthy.summary.fail, 0);
-  assert.equal(healthy.summary.warn, 0);
+  // digiCam-primary booth warns that headless :5514 is down (soft — fallback digiCam is OK)
+  assert.equal(healthy.summary.warn, 1);
   assert.ok(healthy.summary.pass >= 9);
   assert.equal(healthy.cameras.webcamCount, 1);
   assert.equal(healthy.cameras.dslrUsbCount, 1);
@@ -803,6 +818,40 @@ test('evaluateDiagnosticScorecard audits cameras, DSLR PTP, conflicts (LumaBooth
     healthy.sshCommand,
     'ssh -o ProxyCommand="cloudflared access ssh --hostname demo-booth.trycloudflare.com" -l "LHOB PHON" demo-booth.trycloudflare.com',
   );
+  assert.equal(healthy.services.dslrProvider, 'digicamcontrol');
+  assert.ok(healthy.checks.some((c) => c.id === 'digicamcontrol_5513' && c.status === 'pass'));
+  assert.ok(healthy.checks.some((c) => c.id === 'pb_camera_daemon_5514' && c.status === 'warn'));
+
+  // 1b. Headless-primary booth: :5514 up, digiCam :5513 down — must not fail digiCam when fallback soft
+  const headlessPrimary = evaluateDiagnosticScorecard({
+    cameraMode: 'dslr',
+    imagingDevices: [{ name: 'Nikon D5000', status: 'OK' }],
+    dslrWebserverReachable: false,
+    dslrCameras: ['Nikon D5000'],
+    dslrProvider: 'headless',
+    headlessDaemonReachable: true,
+    headlessNativeReady: true,
+    headlessBackend: 'digicam_devices',
+    digicamFallback: true,
+    printers: [{ name: 'DNP DS-RX1HS', isDefault: true, workOffline: false }],
+    spoolerRunning: true,
+    processes: [],
+    sshdRunning: true,
+    port22Listening: true,
+    bridgeReachable: true,
+    remoteSshRunning: true,
+    remoteSshHost: 'demo-booth.trycloudflare.com',
+    remoteSshUser: 'booth',
+    centralReachable: true,
+    boothAuthOk: true,
+    versionMatch: true,
+  });
+  const headlessById = Object.fromEntries(headlessPrimary.checks.map((c) => [c.id, c]));
+  assert.equal(headlessById.pb_camera_daemon_5514.status, 'pass');
+  assert.equal(headlessById.digicamcontrol_5513.status, 'warn');
+  assert.equal(headlessById.camera_mode_mismatch.status, 'pass');
+  assert.equal(headlessPrimary.summary.fail, 0);
+  assert.equal(headlessPrimary.cameras.dslrProvider, 'headless');
 
   // 2. Broken/conflicted booth: DSLR attached in webrtc mode, LumaBooth + dslrBooth + ms-teams locking USB/webcam,
   //    Spooler stopped + stuck jobs, sshd/port 22 down, version mismatch

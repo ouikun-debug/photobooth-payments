@@ -106,7 +106,7 @@ Kiosk: QR + poll (provider-agnostic ส่วนใหญ่)
 - [ ] **Phase C Nikon digiCam cut** — เฉพาะตู้ Nikon หลัง soak + flags
 - [ ] **Phase D Canon EDSDK** — licensed SDK + soak แล้วค่อยตัด digiCam ฝั่ง Canon
 - [ ] **`NativeGatedSession`** — คงไว้เป็น soft-fail จนกว่า runtime จริงพร้อม; อย่าให้ HTTP 200 ทำให้เข้าใจผิดว่าพร้อมถ่าย
-- [ ] **Diagnostics SSOT** — scorecard แสดง `dslrProvider` จริง (`headless` vs digiCam) ไม่ผูกแค่ `:5513`
+- [x] **Diagnostics SSOT** — scorecard / Doctor / heartbeat inventory / Admin+Local Setup แสดง `dslrProvider` จริง (`headless` :5514 vs digiCam :5513)
 
 ### 3.5 P1 — เอกสาร / ความเข้าใจระบบ
 

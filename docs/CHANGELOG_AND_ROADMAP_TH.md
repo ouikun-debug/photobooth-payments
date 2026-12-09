@@ -16,18 +16,28 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.47` (`1dd9095`)** / Booth OTA **`v1.2.47`** | CSP + MSVC CRT harvest |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.48` publishing** | Diagnostics SSOT headless vs digiCam |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
-| **Automated Test Suite** | 🟢 **`v1.2.47`** | 118 tests (CSP + MSVC CRT harvest) |
+| **Automated Test Suite** | 🟢 **`v1.2.48`** | 118 tests (Diagnostics SSOT) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.47` (`93e3e587-…`)** | stable sha256 `2883ada2…`; harvest CRT + CSP (Central) |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.48` publishing** | Diagnostics SSOT dslrProvider |
 | **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-09 — `v1.2.48` Diagnostics SSOT: `dslrProvider` headless :5514 vs digiCam :5513
+**บทบาท:** Senior Dev + Software Manager — triage หน้างานไม่เข้าใจผิดว่ามีแค่ digiCam (ไม่ hard-cut)
+- **Scorecard:** `evaluateDiagnosticScorecard` เพิ่ม `pb_camera_daemon_5514` + provider-aware mismatch; digiCam 5513 เป็น warn เมื่อ headless พร้อม
+- **Doctor (`windows-bootstrap.ps1`):** probe `/health` ที่ 5514 แล้ว derive effective provider
+- **Heartbeat / Central:** คง `cameras.dslrProvider` ใน inventory + `hardwareHealth.dslrProvider`
+- **UI:** Local Setup + Admin Alerts แสดงเส้นทาง DSLR; ข้อความ test-dslr แยก headless/digiCam
+- **Tests:** headless-primary scorecard + inventory persist (118)
+- **Database Migration:** ไม่มี
+- **Central deploy + Windows OTA:** `v1.2.48` (publish หลัง commit)
 
 ### 2026-12-09 — `v1.2.47` Admin CSP fix + app-local MSVC CRT harvest
 **บทบาท:** Senior Dev + Software Manager — ปิด CSP console บน Admin + เส้นทาง all-in-one CRT สำหรับ MAID
@@ -825,6 +835,7 @@
 - [x] **Phase A/B field soak kit (code)**: `smoke-nikon-maid-field-soak.ps1` + pack maid-core/smokes — ค้างรัน `-Build -Live` บนฮาร์ดแวร์
 - [ ] **Phase B field soak (hardware)**: บนบูธ `field-soak.ps1 -Build -StartDaemon -Live` แล้วค่อย `PB_CAMERA_MAID_RUNTIME=1` (fallback ยัง ON)
 - [x] **Phase B capture harden (code)**: full MAID item/DRAM JPEG acquire + preview fallback ใน `pb_maid_api.cpp` (field soak ยังค้าง)
+- [x] **Diagnostics SSOT (code)**: scorecard/Doctor/heartbeat/Admin+Local Setup แสดง `dslrProvider` headless :5514 vs digiCam :5513 (ไม่ hard-cut)
 - [ ] **Phase C Nikon digiCam cut**: หลัง soak + `PB_CAMERA_MAID_RUNTIME=1` + hard-cut flags เฉพาะตู้ Nikon
 - [ ] **Phase D Canon EDSDK + cut**: licensed EDSDK + soak แล้วค่อยตัด digiCam ฝั่ง Canon
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ

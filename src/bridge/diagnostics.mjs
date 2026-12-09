@@ -228,12 +228,18 @@ export function analyzeHardwareSnapshot({
         : 'เปลี่ยนโหมดกล้องใน Admin เป็น "DSLR (USB)" แล้วเปิด digiCamControl (พอร์ต 5513) เพื่อดึงภาพสด Real-Time + ถ่ายภาพคมชัดผ่านสาย USB เส้นเดียว (รองรับทั้ง Nikon และ Canon) หรือต่อผ่าน HDMI Capture Card',
     });
   } else if (cameraMode === 'dslr' && !dslrStatus?.ready) {
+    const providerHint = String(dslrStatus?.dslrProvider || dslrStatus?.mode || '').toLowerCase();
+    const headlessPath = providerHint === 'headless' || providerHint.includes('headless');
     if (dslrStatus?.webserverReachable && dslrStatus?.cameraConnected === false) {
       diagnosis.push({
         severity: 'critical',
         code: 'dslr_no_camera_attached',
-        title: 'เปิด digiCamControl แล้ว แต่ยังตรวจไม่พบกล้อง Nikon / Canon',
-        detail: 'ติดต่อ digiCamControl Webserver (พอร์ต 5513) ได้ปกติ แต่ยังไม่มีรายชื่อกล้องที่เชื่อมต่ออยู่',
+        title: headlessPath
+          ? 'daemon กล้องเปิดแล้ว แต่ยังตรวจไม่พบกล้อง Nikon / Canon'
+          : 'เปิด digiCamControl แล้ว แต่ยังตรวจไม่พบกล้อง Nikon / Canon',
+        detail: headlessPath
+          ? 'ติดต่อ pb-camera-daemon (พอร์ต 5514) ได้ปกติ แต่ยังไม่มีรายชื่อกล้องที่เชื่อมต่ออยู่'
+          : 'ติดต่อ digiCamControl Webserver (พอร์ต 5513) ได้ปกติ แต่ยังไม่มีรายชื่อกล้องที่เชื่อมต่ออยู่',
         fixHint:
           'ตรวจสาย USB (เสียบตรงพอร์ตหลังเมนบอร์ด), เปิดสวิตช์กล้อง, ปิด Wi-Fi ในตัวกล้อง, ตั้งค่า USB เป็น PTP และตั้งกล้องเป็น JPG + AF-S + Single Shot + ฟอร์แมต SD Card ให้ว่าง',
       });
@@ -241,10 +247,15 @@ export function analyzeHardwareSnapshot({
       diagnosis.push({
         severity: 'critical',
         code: 'dslr_bridge_unreachable',
-        title: 'ไม่พบการเชื่อมต่อ digiCamControl (โหมด DSLR)',
-        detail: 'ระบบตั้งโหมดกล้องเป็น DSLR แต่ไม่สามารถติดต่อ digiCamControl Webserver (พอร์ต 5513) ได้',
-        fixHint:
-          'เปิดโปรแกรม digiCamControl → Settings → Webserver → ติ๊ก Enable webserver (พอร์ต 5513) แล้วรีสตาร์ตโปรแกรม (หรือรัน Start-PhotoBooth.bat ใหม่เพื่อเปิดอัตโนมัติ)',
+        title: headlessPath
+          ? 'ไม่พบ pb-camera-daemon / digiCamControl (โหมด DSLR)'
+          : 'ไม่พบการเชื่อมต่อ digiCamControl (โหมด DSLR)',
+        detail: headlessPath
+          ? 'ระบบตั้งโหมดกล้องเป็น DSLR แต่ติดต่อ pb-camera-daemon (พอร์ต 5514) ไม่ได้ และยังไม่มี digiCam fallback ที่พร้อม'
+          : 'ระบบตั้งโหมดกล้องเป็น DSLR แต่ไม่สามารถติดต่อ digiCamControl Webserver (พอร์ต 5513) ได้',
+        fixHint: headlessPath
+          ? 'รัน Start-PhotoBooth.bat เพื่อเปิด pb-camera-daemon (5514) หรือ digiCamControl (5513) อัตโนมัติ — ปิดโปรแกรมแย่ง USB ก่อน'
+          : 'เปิดโปรแกรม digiCamControl → Settings → Webserver → ติ๊ก Enable webserver (พอร์ต 5513) แล้วรีสตาร์ตโปรแกรม (หรือรัน Start-PhotoBooth.bat ใหม่เพื่อเปิดอัตโนมัติ)',
       });
     }
   } else if (totalCameraCount === 0) {
@@ -365,6 +376,12 @@ export function evaluateDiagnosticScorecard({
   imagingDevices = [],
   dslrWebserverReachable = false,
   dslrCameras = [],
+  /** Effective provider currently preferred by Bridge (`headless` | `digicamcontrol` | `none`). */
+  dslrProvider = 'none',
+  headlessDaemonReachable = false,
+  headlessNativeReady = false,
+  headlessBackend = '',
+  digicamFallback = true,
   printers = [],
   spoolerRunning = true,
   stuckPrintJobs = 0,
@@ -442,8 +459,12 @@ export function evaluateDiagnosticScorecard({
     );
   }
 
-  // Config mismatch check
+  // Config mismatch check (provider-aware: headless :5514 vs digiCam :5513)
   const mode = String(cameraMode || 'webrtc').toLowerCase();
+  const provider = String(dslrProvider || 'none').toLowerCase();
+  const digicamUp = Boolean(dslrWebserverReachable);
+  const headlessUp = Boolean(headlessDaemonReachable);
+  const dslrPathUp = digicamUp || headlessUp;
   if (
     mode === 'webrtc' &&
     (dslrUsbDevices.length > 0 || (normWebcams.length === 0 && normImaging.length > 0))
@@ -454,35 +475,45 @@ export function evaluateDiagnosticScorecard({
       'warn',
       'โหมดกล้องไม่ตรงกับอุปกรณ์ (ตั้ง WebRTC แต่พบกล้อง DSLR USB)',
       `พบ DSLR USB (${(dslrUsbDevices.length > 0 ? dslrUsbDevices : normImaging).map((d) => d.name).join(', ')}) ขณะที่โหมดกล้องตั้งเป็น webrtc`,
-      'เปลี่ยนโหมดกล้องใน Admin Dashboard เป็น "dslr" หรือ "hybrid" และเปิด digiCamControl พอร์ต 5513',
+      'เปลี่ยนโหมดกล้องใน Admin Dashboard เป็น "dslr" หรือ "hybrid" แล้วเปิด pb-camera-daemon (5514) หรือ digiCamControl (5513)',
     );
-  } else if (mode === 'dslr' && !dslrWebserverReachable) {
+  } else if (mode === 'dslr' && !dslrPathUp) {
     pushCheck(
       'camera_mode_mismatch',
       'cameras',
       'fail',
-      'โหมดกล้องเป็น DSLR แต่ติดต่อ digiCamControl (5513) ไม่ได้',
-      'http://127.0.0.1:5513 ไม่ตอบสนอง',
-      'รัน Setup-OneClick.bat เพื่อติดตั้ง/เปิด digiCamControl Webserver พอร์ต 5513 อัตโนมัติ',
+      'โหมดกล้องเป็น DSLR แต่ติดต่อ daemon (5514) และ digiCamControl (5513) ไม่ได้',
+      `dslrProvider=${provider || 'none'} | headless=${headlessUp} | digiCam=${digicamUp}`,
+      'รัน Start-PhotoBooth.bat / Setup-OneClick.bat เพื่อเปิด pb-camera-daemon หรือ digiCamControl',
     );
-  } else if (mode === 'dslr' && dslrWebserverReachable && normDslrCameras.length === 0) {
+  } else if (mode === 'dslr' && dslrPathUp && normDslrCameras.length === 0 && !headlessNativeReady) {
     pushCheck(
       'camera_mode_mismatch',
       'cameras',
       'warn',
-      'digiCamControl เปิดแล้ว แต่ยังไม่พบกล้อง DSLR เชื่อมต่ออยู่',
-      '/?slc=list&param1=cameras ว่าง',
+      provider === 'headless'
+        ? 'daemon กล้องเปิดแล้ว แต่ยังไม่พบกล้อง DSLR เชื่อมต่ออยู่'
+        : 'digiCamControl เปิดแล้ว แต่ยังไม่พบกล้อง DSLR เชื่อมต่ออยู่',
+      provider === 'headless'
+        ? `pb-camera-daemon backend=${headlessBackend || 'unknown'} nativeReady=false`
+        : '/?slc=list&param1=cameras ว่าง',
       'เปิดสวิตช์กล้อง, ตั้งโหมด USB เป็น PTP, ปิด Wi-Fi ในกล้อง และเสียบสาย USB ตรงพอร์ตหลังเครื่อง',
     );
   } else {
+    const providerLabel =
+      provider === 'headless'
+        ? `headless :5514 (${headlessBackend || 'digicam_devices'})`
+        : provider === 'digicamcontrol'
+          ? 'digiCamControl :5513'
+          : provider || 'auto';
     pushCheck(
       'camera_mode_mismatch',
       'cameras',
       'pass',
       `โหมดกล้อง (${mode}) สอดคล้องกับอุปกรณ์ที่เชื่อมต่อ`,
       normDslrCameras.length > 0
-        ? `digiCamControl พบกล้อง: ${normDslrCameras.join(', ')}`
-        : `โหมด ${mode} พร้อมใช้งาน`,
+        ? `${providerLabel} พบกล้อง: ${normDslrCameras.join(', ')}`
+        : `โหมด ${mode} · provider=${providerLabel}`,
     );
   }
 
@@ -575,7 +606,31 @@ export function evaluateDiagnosticScorecard({
     );
   }
 
-  if (dslrWebserverReachable) {
+  if (headlessUp) {
+    pushCheck(
+      'pb_camera_daemon_5514',
+      'services',
+      'pass',
+      'pb-camera-daemon (พอร์ต 5514) พร้อมใช้งาน',
+      `backend=${headlessBackend || 'unknown'} · nativeReady=${Boolean(headlessNativeReady)} · provider=${provider || 'headless'}`,
+    );
+  } else {
+    const headlessRequired = mode === 'dslr' && !digicamUp;
+    pushCheck(
+      'pb_camera_daemon_5514',
+      'services',
+      headlessRequired ? 'fail' : 'warn',
+      'pb-camera-daemon (พอร์ต 5514) ไม่ได้เปิดอยู่',
+      mode === 'dslr'
+        ? digicamUp
+          ? 'ยังใช้ digiCamControl :5513 ได้ (fallback)'
+          : 'จำเป็นเมื่อ digiCamControl ก็ไม่พร้อม'
+        : 'ปกติหากใช้ Webcam / หรือยังไม่เปิด headless',
+      'รัน Start-PhotoBooth.bat เพื่อ build/start pb-camera-daemon หรือตรวจ DSLR_HEADLESS_URL',
+    );
+  }
+
+  if (digicamUp) {
     pushCheck(
       'digicamcontrol_5513',
       'services',
@@ -584,12 +639,17 @@ export function evaluateDiagnosticScorecard({
       normDslrCameras.length > 0 ? `กล้อง DSLR: ${normDslrCameras.join(', ')}` : 'HTTP 200 OK',
     );
   } else {
+    const digicamFail = mode === 'dslr' && !headlessUp && (provider === 'digicamcontrol' || !digicamFallback);
     pushCheck(
       'digicamcontrol_5513',
       'services',
-      mode === 'dslr' ? 'fail' : 'warn',
+      digicamFail ? 'fail' : 'warn',
       'digiCamControl Webserver (พอร์ต 5513) ไม่ได้เปิดอยู่',
-      mode === 'dslr' ? 'จำเป็นสำหรับโหมด DSLR USB' : 'ปกติหากใช้กล้อง Webcam / Capture Card',
+      mode === 'dslr'
+        ? headlessUp
+          ? 'ไม่บังคับขณะใช้ headless :5514 (fallback ยังแนะนำให้ติดตั้ง digiCam)'
+          : 'จำเป็นสำหรับโหมด DSLR เมื่อ daemon 5514 ไม่พร้อม'
+        : 'ปกติหากใช้กล้อง Webcam / Capture Card',
       'รัน Setup-OneClick.bat เพื่อติดตั้งและเปิด digiCamControl พอร์ต 5513 อัตโนมัติ',
     );
   }
@@ -692,6 +752,10 @@ export function evaluateDiagnosticScorecard({
       imagingCount: normImaging.length,
       dslrWebserverReachable: Boolean(dslrWebserverReachable),
       dslrCameras: normDslrCameras,
+      dslrProvider: provider || 'none',
+      headlessDaemonReachable: headlessUp,
+      headlessNativeReady: Boolean(headlessNativeReady),
+      headlessBackend: String(headlessBackend || '').slice(0, 48),
       conflicts,
     },
     printers: {
@@ -706,6 +770,8 @@ export function evaluateDiagnosticScorecard({
       sshdRunning: Boolean(sshdRunning),
       port22Listening: Boolean(port22Listening),
       digiCamControlReachable: Boolean(dslrWebserverReachable),
+      headlessDaemonReachable: headlessUp,
+      dslrProvider: provider || 'none',
       bridgeReachable: Boolean(bridgeReachable),
       remoteSshRunning: Boolean(remoteSshRunning),
       remoteSshHost: cleanHost,

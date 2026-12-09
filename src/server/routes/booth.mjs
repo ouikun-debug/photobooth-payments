@@ -406,6 +406,13 @@ export function createBoothRouter({
               status.hardwareHealth.diskFreeMb !== undefined && status.hardwareHealth.diskFreeMb !== null
                 ? Number(status.hardwareHealth.diskFreeMb)
                 : null,
+            dslrProvider: status.hardwareHealth.dslrProvider
+              ? String(status.hardwareHealth.dslrProvider).slice(0, 32)
+              : null,
+            dslrReady:
+              status.hardwareHealth.dslrReady === undefined
+                ? undefined
+                : Boolean(status.hardwareHealth.dslrReady),
           }
         : undefined;
 
@@ -428,6 +435,10 @@ export function createBoothRouter({
             totalCameraCount: Math.max(0, Number(rawInv.cameras?.totalCameraCount || 0) || 0),
             dslrReady: Boolean(rawInv.cameras?.dslrReady),
             dslrMode: String(rawInv.cameras?.dslrMode || 'none').slice(0, 24),
+            dslrProvider: String(rawInv.cameras?.dslrProvider || rawInv.cameras?.dslrMode || 'none').slice(
+              0,
+              32,
+            ),
             webcams: (Array.isArray(rawInv.cameras?.webcams) ? rawInv.cameras.webcams : [])
               .slice(0, 15)
               .map((c) => ({

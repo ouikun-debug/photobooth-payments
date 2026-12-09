@@ -216,6 +216,8 @@ export interface HardwareInventoryReport {
     totalCameraCount: number;
     dslrReady: boolean;
     dslrMode: string;
+    /** Effective DSLR path: `headless` (:5514) or `digicamcontrol` (:5513). */
+    dslrProvider?: string;
     webcams: Array<{ name: string; status: string }>;
     imagingDevices: Array<{ name: string; status: string }>;
     browserCameras: Array<{ name: string; status: string }>;
@@ -254,6 +256,8 @@ export interface BridgeReadiness {
   otaProgress?: BridgeOtaProgress | null;
   centralReachable: boolean;
   dslrReachable: boolean;
+  /** Effective DSLR path from Bridge (`headless` | `digicamcontrol`). */
+  dslrProvider?: string | null;
   printerConfigured: boolean;
   printerHealth?: PrinterHealth;
   hardwareWarnings?: HardwareWarning[];
