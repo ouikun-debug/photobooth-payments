@@ -1,5 +1,7 @@
 # System Architecture
 
+> **Architectural debt queue (post-camera):** see [`docs/ARCHITECTURAL_DEBT_TH.md`](./ARCHITECTURAL_DEBT_TH.md). Do not hard-cut digiCam or large dual-journey refactors until Phase A–B camera soak is done. MAID capture harden (item/DRAM JPEG acquire) is in code (`phase=B_maid_capture_harden`); field soak still required before `MAID_RUNTIME=1`. This diagram may lag Beam / `:5514` gates — prefer kiosk-and-hardware + the debt doc for cutover truth.
+
 ## Overview
 
 `photobooth-payments` is a multi-booth, self-service photobooth platform replacing third-party booth software (such as LumaBooth) with an integrated **Paywall + Kiosk Capture Studio + Silent Printing + Branded Download Portal + Remote Admin Dashboard**.

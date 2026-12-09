@@ -30,7 +30,19 @@ PB_CAMERA_MAID_RUNTIME=0
 PB_CAMERA_DIGICAM_FALLBACK=1
 ```
 
-7. Smoke Phase A sample first (`scripts\smoke-nikon-maid-phase-a.ps1`), then set `PB_CAMERA_MAID_RUNTIME=1` only after LV JPEG is confirmed via `/health` + `/liveview.jpg`.
+7. Smoke Phase A sample first (`scripts\smoke-nikon-maid-phase-a.ps1`), then Phase B (`scripts\smoke-nikon-maid-phase-b.ps1`).
+8. Confirm `/health` (`nativeReady`, `phase=B_maid_capture_harden`), `/liveview.jpg`, and `POST /capture` JPEG before setting `PB_CAMERA_MAID_RUNTIME=1` (keep `DIGICAM_FALLBACK=1`).
+
+## Capture path
+
+`pb_maid_capture_jpeg` after `CapStart(Capture)`:
+
+1. Poll source `Children` for a new DRAM item ID
+2. `AddChild` item → Image data object → `DataProc` + `Acquire` (in-memory File/JPEG)
+3. Fallback: `CurrentPreviewID` + `GetPreviewImageNormal` (strip 32-byte header)
+4. `DeleteDramImage` + `RemoveChild` to free camera DRAM
+
+Camera should be set to **JPEG** (or JPEG+NEF); NEF-only may only yield the preview fallback.
 
 ## API
 

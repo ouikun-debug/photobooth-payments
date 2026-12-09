@@ -171,7 +171,7 @@ namespace PbCameraDaemon
                     { "lastFrameAt", _lastFrameUtc == DateTime.MinValue ? null : _lastFrameUtc.ToString("o") },
                     { "lastError", _lastError ?? "" },
                     { "cutoverGate", "digicam_fallback_required_until_field_soak" },
-                    { "phase", "B_maid_runtime" },
+                    { "phase", "B_maid_capture_harden" },
                 };
             }
         }

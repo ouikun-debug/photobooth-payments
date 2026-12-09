@@ -63,15 +63,23 @@ Write-Host "             PB_CAMERA_DIGICAM_FALLBACK=1  PB_CAMERA_MAID_RUNTIME=0"
 Write-Host "  3. Start x64 pb-camera-daemon; GET $DaemonUrl/health"
 Write-Host "     Expect backend=maid; nativeReady=true only when camera connected."
 Write-Host "  4. POST /liveview/start then GET /liveview.jpg — JPEG SOI FF D8, fps useful."
-Write-Host "  5. POST /capture — if JPEG extract TODO fails, digiCam fallback must still serve Bridge."
-Write-Host "  6. Only after LV soak on LobFon: PB_CAMERA_MAID_RUNTIME=1 (still fallback=1)."
+Write-Host "  5. POST /capture — expect full-res JPEG (item/DRAM acquire); if fail, digiCam fallback must still serve Bridge."
+Write-Host "  6. Only after LV+capture soak on LobFon: PB_CAMERA_MAID_RUNTIME=1 (still fallback=1)."
 Write-Host "  7. Phase C hard-cut only with ALLOW_HARD_CUT + DIGICAM_FALLBACK=0 after soak."
 Write-Host ""
+
+# Source contract: capture harden must be present (no leftover item-acquire TODO).
+if (Test-Path $apiCpp) {
+  $cpp = Get-Content -Raw -Path $apiCpp
+  Assert-Step "capture harden: item Acquire path" ($cpp -match 'kNkMAIDCapability_Acquire') "pb_maid_capture_jpeg missing Acquire."
+  Assert-Step "capture harden: CurrentPreviewID fallback" ($cpp -match 'kNkMAIDCapability_CurrentPreviewID') "preview fallback missing."
+  Assert-Step "capture harden: TODO removed" ($cpp -notmatch 'item acquire TODO') "still has item acquire TODO."
+}
 
 if ($fail -gt 0) {
   Write-Host "Phase B automated prechecks: $fail FAIL." -ForegroundColor Red
   exit 1
 }
 
-Write-Host "Phase B automated prechecks: PASS — complete MANUAL steps 1–5 on hardware." -ForegroundColor Green
+Write-Host "Phase B automated prechecks: PASS — complete MANUAL steps 1–7 on hardware." -ForegroundColor Green
 exit 0

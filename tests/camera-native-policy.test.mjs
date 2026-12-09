@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   isHeadlessDaemonUsable,
@@ -7,6 +10,8 @@ import {
   resolveNativeCameraPolicy,
 } from '../src/bridge/camera-native-policy.mjs';
 import { probeHeadlessDaemon } from '../src/bridge/camera-dslr-headless.mjs';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('resolveNativeCameraPolicy defaults keep digiCam and disable native runtime', () => {
   const p = resolveNativeCameraPolicy({});
@@ -118,7 +123,7 @@ test('probeHeadlessDaemon accepts Phase B maid only with MAID_RUNTIME=1 and nati
     daemon: 'pb-camera-daemon',
     backend: 'maid',
     nativeReady: true,
-    phase: 'B_maid_runtime',
+    phase: 'B_maid_capture_harden',
     cutoverGate: 'digicam_fallback_required_until_field_soak',
   };
   const fetchImpl = async () => ({
@@ -140,4 +145,19 @@ test('probeHeadlessDaemon accepts Phase B maid only with MAID_RUNTIME=1 and nati
   });
   assert.equal(allowed.ok, true);
   assert.equal(allowed.body?.nativeReady, true);
+});
+
+test('Phase B capture harden: pb_maid_capture_jpeg does item Acquire + preview fallback', () => {
+  const cppPath = path.join(repoRoot, 'native/maid-core/pb_maid_api.cpp');
+  const csPath = path.join(repoRoot, 'native/camera-daemon/MaidCameraSession.cs');
+  const cpp = fs.readFileSync(cppPath, 'utf8');
+  const cs = fs.readFileSync(csPath, 'utf8');
+
+  assert.match(cpp, /kNkMAIDCapability_Acquire/);
+  assert.match(cpp, /kNkMAIDCapability_CurrentPreviewID/);
+  assert.match(cpp, /kNkMAIDCapability_GetPreviewImageNormal/);
+  assert.match(cpp, /kNkMAIDCapability_DeleteDramImage/);
+  assert.match(cpp, /PbJpegDataProc/);
+  assert.doesNotMatch(cpp, /item acquire TODO/);
+  assert.match(cs, /B_maid_capture_harden/);
 });
