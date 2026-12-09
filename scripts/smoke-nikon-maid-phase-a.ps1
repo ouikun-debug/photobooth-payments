@@ -36,8 +36,16 @@ function Assert-Step([string]$name, [bool]$ok, [string]$hint) {
 
 Assert-Step "Windows OS" ($env:OS -eq 'Windows_NT') "Run this script on the booth PC, not macOS."
 
-$vc = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue
-Assert-Step "VC++ 2017+ x64 redistributable registry hint" ($null -ne $vc) "Install microsoft visual c++ redistributable 2017 x64 (Nikon ReadMe)."
+$vc = $null
+foreach ($p in @(
+    'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x64'
+  )) {
+  $vc = Get-ItemProperty -Path $p -ErrorAction SilentlyContinue
+  if ($vc) { break }
+}
+$vcDll = Test-Path (Join-Path $env:SystemRoot 'System32\vcruntime140.dll')
+Assert-Step "VC++ 2015-2022 x64 runtime" (($null -ne $vc) -or $vcDll) "Install 'Visual C++ Redistributable x64' (2015-2022) from Microsoft — Nikon Type0003 needs it."
 
 if (-not $MaidBinaryDir) {
   $MaidBinaryDir = Join-Path $RepoRoot 'S-SDKD5000-011BF-ALLIN\Module\Win\Binary Files\x64'

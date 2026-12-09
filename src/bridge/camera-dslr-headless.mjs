@@ -68,9 +68,14 @@ export async function probeHeadlessDaemon(baseUrl, { timeoutMs = 800, fetchImpl,
   }
 }
 
-function httpRequest(baseUrl, pathAndQuery, { method = 'GET', timeoutMs = 3000, headers = {} } = {}) {
+function httpRequest(
+  baseUrl,
+  pathAndQuery,
+  { method = 'GET', timeoutMs = 3000, headers = {}, body = null } = {},
+) {
   const base = new URL(baseUrl);
   const u = new URL(pathAndQuery, `${base.origin}/`);
+  const payload = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -82,6 +87,7 @@ function httpRequest(baseUrl, pathAndQuery, { method = 'GET', timeoutMs = 3000, 
         headers: {
           Connection: 'keep-alive',
           Accept: '*/*',
+          ...(payload ? { 'Content-Length': String(payload.length) } : {}),
           ...headers,
         },
         timeout: timeoutMs,
@@ -92,6 +98,7 @@ function httpRequest(baseUrl, pathAndQuery, { method = 'GET', timeoutMs = 3000, 
         res.on('end', () => {
           resolve({
             ok: (res.statusCode || 500) >= 200 && (res.statusCode || 500) < 300,
+            status: res.statusCode || 0,
             statusCode: res.statusCode || 0,
             headers: res.headers,
             body: Buffer.concat(chunks),
@@ -103,6 +110,7 @@ function httpRequest(baseUrl, pathAndQuery, { method = 'GET', timeoutMs = 3000, 
       req.destroy(new Error('timeout'));
     });
     req.on('error', reject);
+    if (payload) req.write(payload);
     req.end();
   });
 }
@@ -386,6 +394,64 @@ export function createHeadlessDslrAdapter({
     liveViewOpened = false;
   }
 
+  async function getCameraSettings() {
+    if (!safeApiUrl) {
+      return { ok: false, supported: false, transport: 'headless', error: 'dslr_not_configured', fields: [] };
+    }
+    try {
+      const res = await httpRequest(safeApiUrl, '/settings', { method: 'GET', timeoutMs: 5000 });
+      if (!res.ok) {
+        return {
+          ok: false,
+          supported: false,
+          transport: 'headless',
+          error: `http_${res.status}`,
+          fields: [],
+        };
+      }
+      const body = JSON.parse(res.body.toString('utf8') || '{}');
+      return { ...body, transport: body.transport || 'headless' };
+    } catch (err) {
+      return {
+        ok: false,
+        supported: false,
+        transport: 'headless',
+        error: String(err?.message || err),
+        fields: [],
+      };
+    }
+  }
+
+  async function applyCameraSettings(values = {}) {
+    if (!safeApiUrl) {
+      return {
+        ok: false,
+        supported: false,
+        transport: 'headless',
+        error: 'dslr_not_configured',
+        results: [],
+      };
+    }
+    try {
+      const res = await httpRequest(safeApiUrl, '/settings', {
+        method: 'PUT',
+        timeoutMs: 8000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(values || {}),
+      });
+      const body = JSON.parse(res.body.toString('utf8') || '{}');
+      return { ...body, transport: body.transport || 'headless' };
+    } catch (err) {
+      return {
+        ok: false,
+        supported: false,
+        transport: 'headless',
+        error: String(err?.message || err),
+        results: [],
+      };
+    }
+  }
+
   return {
     checkReady,
     capturePhoto,
@@ -394,6 +460,8 @@ export function createHeadlessDslrAdapter({
     fetchLiveViewFrame,
     subscribeLiveView,
     getLiveViewStats,
+    getCameraSettings,
+    applyCameraSettings,
     destroy,
     getProvider: () => 'headless',
   };

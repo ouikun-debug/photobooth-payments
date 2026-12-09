@@ -7,6 +7,13 @@ import { exec, execFile, spawn as nodeSpawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHeadlessDslrAdapter, probeHeadlessDaemon } from './camera-dslr-headless.mjs';
 import { mustKeepDigicamFallback, resolveNativeCameraPolicy } from './camera-native-policy.mjs';
+import {
+  CAMERA_SETTING_FIELDS,
+  mergeOptions,
+  normalizePropertyValue,
+  parsePropertyListText,
+  sanitizeCameraSettingValue,
+} from './camera-settings.mjs';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -1172,6 +1179,98 @@ export function createDslrAdapter({
     activeSockets.clear();
   }
 
+  async function getCameraSettings() {
+    if (!safeApiUrl) {
+      return {
+        ok: false,
+        supported: false,
+        transport: 'digicamcontrol',
+        error: 'dslr_not_configured',
+        fields: [],
+      };
+    }
+    const fields = [];
+    let anyOk = false;
+    for (const field of CAMERA_SETTING_FIELDS) {
+      let current = '';
+      let available = [];
+      try {
+        const getRes = await requestLocalHttp(`/?slc=get&param1=${encodeURIComponent(field.digicamParam)}`, {
+          timeoutMs: 3000,
+        });
+        if (getRes.ok) {
+          current = normalizePropertyValue(getRes.body.toString('utf8'));
+          anyOk = true;
+        }
+      } catch {
+        // ignore per-field
+      }
+      try {
+        const listRes = await requestLocalHttp(
+          `/?slc=list&param1=${encodeURIComponent(field.digicamParam)}`,
+          {
+            timeoutMs: 3000,
+          },
+        );
+        if (listRes.ok) {
+          available = parsePropertyListText(listRes.body.toString('utf8'));
+          anyOk = true;
+        }
+      } catch {
+        // ignore
+      }
+      fields.push({
+        key: field.key,
+        labelTh: field.labelTh,
+        hintTh: field.hintTh,
+        current,
+        options: mergeOptions(current, available, field.key),
+      });
+    }
+    return { ok: anyOk, supported: anyOk, transport: 'digicamcontrol', fields };
+  }
+
+  async function applyCameraSettings(values = {}) {
+    if (!safeApiUrl) {
+      return {
+        ok: false,
+        supported: false,
+        transport: 'digicamcontrol',
+        error: 'dslr_not_configured',
+        results: [],
+      };
+    }
+    const results = [];
+    for (const field of CAMERA_SETTING_FIELDS) {
+      if (values[field.key] === undefined) continue;
+      let value = '';
+      try {
+        value = sanitizeCameraSettingValue(values[field.key]);
+      } catch (err) {
+        results.push({ key: field.key, ok: false, error: err.message || 'invalid' });
+        continue;
+      }
+      if (!value) continue;
+      try {
+        const res = await requestLocalHttp(
+          `/?CMD=Set&Param1=${encodeURIComponent(field.digicamParam)}&Param2=${encodeURIComponent(value)}`,
+          { timeoutMs: 5000 },
+        );
+        const bodyText = res.body?.toString('utf8') || '';
+        const ok = res.ok && !/\b(error|fail|unknown|invalid|not\s*supported)\b/i.test(bodyText);
+        results.push({ key: field.key, ok, value, detail: bodyText.slice(0, 120) });
+      } catch (err) {
+        results.push({ key: field.key, ok: false, value, error: String(err?.message || err) });
+      }
+    }
+    return {
+      ok: results.length > 0 && results.every((r) => r.ok),
+      supported: true,
+      transport: 'digicamcontrol',
+      results,
+    };
+  }
+
   return {
     checkReady,
     capturePhoto,
@@ -1180,6 +1279,8 @@ export function createDslrAdapter({
     fetchLiveViewFrame,
     subscribeLiveView,
     getLiveViewStats,
+    getCameraSettings,
+    applyCameraSettings,
     destroy,
     getProvider: () => 'digicamcontrol',
   };
@@ -1382,6 +1483,47 @@ export function createPreferredDslrAdapter({
     getLiveViewStats() {
       const stats = active().getLiveViewStats();
       return { ...stats, provider: selected || stats.provider || 'pending' };
+    },
+    async getCameraSettings() {
+      await resolveProvider();
+      const primary = active();
+      if (typeof primary.getCameraSettings === 'function') {
+        const res = await primary.getCameraSettings();
+        if (res?.supported || res?.ok) return { ...res, provider: selected };
+      }
+      // Headless may own USB — still try digiCam webserver if it answers (manual digiCam open).
+      if (primary !== digicam && typeof digicam.getCameraSettings === 'function') {
+        const fallback = await digicam.getCameraSettings();
+        return { ...fallback, provider: 'digicamcontrol', via: 'fallback' };
+      }
+      return {
+        ok: false,
+        supported: false,
+        transport: selected || 'pending',
+        error: 'camera_settings_unavailable',
+        fields: [],
+      };
+    },
+    async applyCameraSettings(values) {
+      await resolveProvider();
+      const primary = active();
+      if (typeof primary.applyCameraSettings === 'function') {
+        const res = await primary.applyCameraSettings(values);
+        if (res?.ok || (Array.isArray(res?.results) && res.results.some((r) => r.ok))) {
+          return { ...res, provider: selected };
+        }
+      }
+      if (primary !== digicam && typeof digicam.applyCameraSettings === 'function') {
+        const fallback = await digicam.applyCameraSettings(values);
+        return { ...fallback, provider: 'digicamcontrol', via: 'fallback' };
+      }
+      return {
+        ok: false,
+        supported: false,
+        transport: selected || 'pending',
+        error: 'camera_settings_unavailable',
+        results: [],
+      };
     },
     destroy() {
       liveSubscribers.clear();

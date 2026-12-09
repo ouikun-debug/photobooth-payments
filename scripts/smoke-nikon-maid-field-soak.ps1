@@ -72,6 +72,32 @@ function Invoke-JsonGet([string]$url) {
   }
 }
 
+function Invoke-PhaseScript([string]$scriptPath, [hashtable]$extraArgs) {
+  if (-not (Test-Path $scriptPath)) { return 1 }
+  $argList = @(
+    '-NoProfile',
+    '-ExecutionPolicy', 'Bypass',
+    '-File', $scriptPath,
+    '-RepoRoot', $RepoRoot
+  )
+  if ($extraArgs) {
+    foreach ($k in $extraArgs.Keys) {
+      $v = [string]$extraArgs[$k]
+      if ([string]::IsNullOrWhiteSpace($v)) { continue }
+      $argList += @("-$k", $v)
+    }
+  }
+  & powershell.exe @argList
+  return $LASTEXITCODE
+}
+
+function Test-MaidSdkPresent([string]$root) {
+  $sdk = Join-Path $root 'S-SDKD5000-011BF-ALLIN'
+  $header = Join-Path $sdk 'Module\Win\Header Files'
+  $md3 = Join-Path $sdk 'Module\Win\Binary Files\x64\Type0003.md3'
+  return ((Test-Path $header) -and (Test-Path $md3))
+}
+
 function Invoke-EmptyPost([string]$url) {
   try {
     $resp = Invoke-WebRequest -Uri $url -Method POST -UseBasicParsing -TimeoutSec 20
@@ -87,23 +113,42 @@ $phaseB = Join-Path $RepoRoot 'scripts\smoke-nikon-maid-phase-b.ps1'
 Assert-Step "Phase A smoke script present" (Test-Path $phaseA) "Pull latest main."
 Assert-Step "Phase B smoke script present" (Test-Path $phaseB) "Pull latest main."
 
-if (-not $SkipPhaseA -and (Test-Path $phaseA)) {
-  Write-Host ""
-  Write-Host "--- Phase A prechecks ---" -ForegroundColor Yellow
-  & powershell -NoProfile -ExecutionPolicy Bypass -File $phaseA -RepoRoot $RepoRoot
-  if ($LASTEXITCODE -ne 0) { $fail++ }
-}
-
-Write-Host ""
-Write-Host "--- Phase B prechecks ---" -ForegroundColor Yellow
-& powershell -NoProfile -ExecutionPolicy Bypass -File $phaseB -RepoRoot $RepoRoot -MaidBinDir $MaidBinDir -DaemonUrl $DaemonUrl
-# Phase B fails when DLL missing — OK before -Build; recount after build.
-$phaseBExit = $LASTEXITCODE
-
 if (-not $MaidBinDir) {
   if ($env:PB_MAID_DIR) { $MaidBinDir = $env:PB_MAID_DIR.Trim() }
   else { $MaidBinDir = Join-Path $RepoRoot 'native\maid-core\bin' }
 }
+
+$sdkPresent = Test-MaidSdkPresent $RepoRoot
+if (-not $sdkPresent) {
+  Write-Host ""
+  Write-Host "BLOCKER: Nikon S-SDK not on this booth (gitignored / not in OTA)." -ForegroundColor Red
+  Write-Host "Copy licensed tree to:" -ForegroundColor Yellow
+  Write-Host "  $RepoRoot\S-SDKD5000-011BF-ALLIN\" -ForegroundColor Yellow
+  Write-Host "Must include:" -ForegroundColor Yellow
+  Write-Host "  Module\Win\Header Files\" -ForegroundColor Yellow
+  Write-Host "  Module\Win\Binary Files\x64\Type0003.md3" -ForegroundColor Yellow
+  Write-Host "  Module\Win\Sample Program\Type0003_CtrlSample_Win\" -ForegroundColor Yellow
+  Write-Host "From the Mac/dev machine (where S-SDK already lives), e.g. scp/rsync/USB, then re-run -Build -StartDaemon -Live." -ForegroundColor Yellow
+  Write-Host "Until then digiCam fallback remains the production path." -ForegroundColor Yellow
+  Assert-Step "S-SDKD5000 present on booth" $false "Copy S-SDKD5000-011BF-ALLIN onto C:\photobooth-payments (not shipped in OTA)."
+}
+
+if (-not $SkipPhaseA -and (Test-Path $phaseA)) {
+  Write-Host ""
+  Write-Host "--- Phase A prechecks ---" -ForegroundColor Yellow
+  $phaseAExit = Invoke-PhaseScript $phaseA @{}
+  if ($phaseAExit -ne 0) {
+    Write-Host "[WARN] Phase A prechecks failed (often = missing S-SDK / VC++). Continuing diagnostics." -ForegroundColor Yellow
+    $fail++
+  }
+}
+
+Write-Host ""
+Write-Host "--- Phase B prechecks ---" -ForegroundColor Yellow
+$phaseBExtra = @{ DaemonUrl = $DaemonUrl }
+if (-not [string]::IsNullOrWhiteSpace($MaidBinDir)) { $phaseBExtra.MaidBinDir = $MaidBinDir }
+$phaseBExit = Invoke-PhaseScript $phaseB $phaseBExtra
+# Phase B fails when DLL missing — OK before -Build; recount after build.
 
 # --- Optional builds ---
 if ($Build) {
@@ -114,22 +159,25 @@ if ($Build) {
   } else {
     $maidBuild = Join-Path $RepoRoot 'native\maid-core\build.ps1'
     $daemonBuild = Join-Path $RepoRoot 'native\camera-daemon\build.ps1'
-    try {
-      & powershell -NoProfile -ExecutionPolicy Bypass -File $maidBuild
-      Assert-Step "maid-core build.ps1" ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $MaidBinDir 'PbMaidCore.dll'))) "Check S-SDK path / vcvars64."
-    } catch {
-      Assert-Step "maid-core build.ps1" $false $_.Exception.Message
+    if ($sdkPresent) {
+      try {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $maidBuild
+        Assert-Step "maid-core build.ps1" ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $MaidBinDir 'PbMaidCore.dll'))) "Check S-SDK path / vcvars64 / VS Build Tools C++."
+      } catch {
+        Assert-Step "maid-core build.ps1" $false $_.Exception.Message
+      }
+    } else {
+      Assert-Step "maid-core build.ps1" $false "Skipped — copy S-SDK first (see BLOCKER above)."
     }
     try {
-      & powershell -NoProfile -ExecutionPolicy Bypass -File $daemonBuild -Platform x64
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $daemonBuild -Platform x64
       $exe = Join-Path $RepoRoot 'native\camera-daemon\bin\pb-camera-daemon.exe'
       Assert-Step "camera-daemon x64 build" ($LASTEXITCODE -eq 0 -and (Test-Path $exe)) "csc/x64 build failed."
     } catch {
       Assert-Step "camera-daemon x64 build" $false $_.Exception.Message
     }
-    # Re-run Phase B after build
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $phaseB -RepoRoot $RepoRoot -MaidBinDir $MaidBinDir -DaemonUrl $DaemonUrl
-    $phaseBExit = $LASTEXITCODE
+    # Re-run Phase B after build (omit empty MaidBinDir — PS 5.1 treats '' as missing arg)
+    $phaseBExit = Invoke-PhaseScript $phaseB $phaseBExtra
   }
 }
 
@@ -172,18 +220,25 @@ if ($StartDaemon -or $Live) {
     if (Test-Path $exe) {
       Get-Process -Name 'CameraControl','pb-camera-daemon' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
       Start-Sleep -Seconds 1
+      $maidDll = Join-Path $MaidBinDir 'PbMaidCore.dll'
+      $useMaid = (Test-Path $maidDll) -and (Test-Path (Join-Path $MaidBinDir 'Type0003.md3'))
+      $backend = if ($useMaid) { 'maid' } else { 'digicam_devices' }
+      if (-not $useMaid) {
+        Write-Host "[WARN] PbMaidCore.dll/Type0003.md3 missing — starting daemon as digicam_devices (MAID soak blocked until S-SDK build)." -ForegroundColor Yellow
+      }
       $prevBackend = $env:PB_CAMERA_BACKEND
       $prevMaidDir = $env:PB_MAID_DIR
       $prevFallback = $env:PB_CAMERA_DIGICAM_FALLBACK
       $prevRuntime = $env:PB_CAMERA_MAID_RUNTIME
-      $env:PB_CAMERA_BACKEND = 'maid'
+      $env:PB_CAMERA_BACKEND = $backend
       $env:PB_MAID_DIR = $MaidBinDir
       $env:PB_CAMERA_DIGICAM_FALLBACK = '1'
       $env:PB_CAMERA_MAID_RUNTIME = '0'
       try {
-        $daemonProc = Start-Process -FileName $exe -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Hidden -PassThru
+        # PS 5.1 uses -FilePath (not -FileName)
+        $daemonProc = Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Hidden -PassThru
         Start-Sleep -Seconds 2
-        Assert-Step "Started pb-camera-daemon (maid, RUNTIME=0)" ($null -ne $daemonProc -and -not $daemonProc.HasExited) "Process exited immediately — check lastError / USB PTP."
+        Assert-Step ("Started pb-camera-daemon ($backend, RUNTIME=0)") ($null -ne $daemonProc -and -not $daemonProc.HasExited) "Process exited immediately — check lastError / USB PTP / digiCam Devices.dll."
       } catch {
         Assert-Step "Started pb-camera-daemon" $false $_.Exception.Message
       } finally {
@@ -215,9 +270,23 @@ if ($Live) {
       $healthOk = $false
     }
   }
-  Assert-Step "/health backend=maid" $healthOk "Is daemon up? PB_CAMERA_BACKEND=maid?"
-  Assert-Step "/health nativeReady=true" $nativeReady "Camera USB PTP + exclusive (close digiCam). Soft-fail keeps digiCam path."
-  Assert-Step "/health phase capture_harden" ($phase -match 'capture_harden') "Expected phase=B_maid_capture_harden (OTA v1.2.44+)."
+  $maidDllReady = (Test-Path (Join-Path $MaidBinDir 'PbMaidCore.dll'))
+  if ($maidDllReady) {
+    Assert-Step "/health backend=maid" $healthOk "Is daemon up? PB_CAMERA_BACKEND=maid?"
+    Assert-Step "/health nativeReady=true" $nativeReady "Camera USB PTP + exclusive (close digiCam). Soft-fail keeps digiCam path."
+    Assert-Step "/health phase capture_harden" ($phase -match 'capture_harden') "Expected phase=B_maid_capture_harden (OTA v1.2.44+)."
+  } else {
+    $daemonUp = $false
+    if ($healthRaw.ok) {
+      try {
+        $h2 = $healthRaw.body | ConvertFrom-Json
+        $daemonUp = ($h2.ok -eq $true)
+        $report.health = $h2
+      } catch { }
+    }
+    Assert-Step "/health daemon up (digicam_devices fallback)" $daemonUp "Daemon should answer even without MAID DLL."
+    Write-Host "[SKIP] maid nativeReady/phase — PbMaidCore.dll not built yet (need S-SDK on booth)." -ForegroundColor Yellow
+  }
 
   if ($nativeReady) {
     $lvStart = Invoke-EmptyPost "$DaemonUrl/liveview/start"

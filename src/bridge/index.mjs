@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { assertSafeCentralUrl, createCentralClient } from './central-client.mjs';
 import { createPreferredDslrAdapter } from './camera-dslr.mjs';
+import { fieldByKey, mergeOptions, readConfiguredCameraSettings } from './camera-settings.mjs';
 import { attachLiveViewWebSocket } from './liveview-ws.mjs';
 import { createPrinter } from './printer.mjs';
 import { createAssetCache } from './asset-cache.mjs';
@@ -826,6 +827,17 @@ app.put('/api/local/config', requireSetupUnlock, async (req, res) => {
     const { env: nextEnv, requiresKioskRestart } = envStore.validateAndSave(req.body || {});
     reloadRuntimeAdapters(nextEnv);
     reloadCfTunnel(nextEnv, listenPort);
+    // Best-effort: push saved ISO/shutter/etc to the live camera after env save.
+    let cameraApply = null;
+    try {
+      const values = readConfiguredCameraSettings(nextEnv);
+      const hasAny = Object.values(values).some(Boolean);
+      if (hasAny && dslrAdapter?.applyCameraSettings) {
+        cameraApply = await dslrAdapter.applyCameraSettings(values);
+      }
+    } catch (err) {
+      cameraApply = { ok: false, error: err.message };
+    }
     if (isConfiguredEnv(nextEnv)) {
       await syncHeartbeat();
       await checkOtaManifest();
@@ -837,6 +849,7 @@ app.put('/api/local/config', requireSetupUnlock, async (req, res) => {
       config: envStore.toPublicConfig(nextEnv),
       centralReachable,
       requiresKioskRestart,
+      cameraApply,
       cloudflareTunnel: cfTunnel ? cfTunnel.getPublicStatus() : null,
     });
   } catch (err) {
@@ -887,6 +900,91 @@ app.post('/api/local/test-dslr', requireSetupUnlock, async (_req, res) => {
     return res.json({ ok: status.ready, ...status });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/local/camera/settings', requireSetupUnlock, async (_req, res) => {
+  try {
+    if (!dslrAdapter || typeof dslrAdapter.getCameraSettings !== 'function') {
+      return res
+        .status(503)
+        .json({ ok: false, supported: false, error: 'dslr_adapter_unavailable', fields: [] });
+    }
+    const live = await dslrAdapter.getCameraSettings();
+    const saved = readConfiguredCameraSettings(runtimeEnv);
+    const fields = Array.isArray(live.fields)
+      ? live.fields.map((f) => {
+          const key = f.key;
+          const meta = fieldByKey(key);
+          const savedVal = saved[key] || '';
+          const current = f.current || savedVal || '';
+          return {
+            ...f,
+            labelTh: f.labelTh || meta?.labelTh || key,
+            hintTh: f.hintTh || meta?.hintTh || '',
+            saved: savedVal,
+            current,
+            options: mergeOptions(current, f.options || [], key),
+          };
+        })
+      : [];
+    return res.json({
+      ok: Boolean(live.ok || live.supported),
+      supported: Boolean(live.supported || live.ok),
+      transport: live.transport || null,
+      provider: live.provider || dslrAdapter.getProvider?.() || null,
+      error: live.error || null,
+      saved,
+      fields,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, supported: false, error: err.message, fields: [] });
+  }
+});
+
+app.put('/api/local/camera/settings', requireSetupUnlock, async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const persist = body.persist !== false;
+    const applyNow = body.apply !== false;
+    const patch = {
+      dslrIso: body.iso,
+      dslrShutterSpeed: body.shutterSpeed,
+      dslrAperture: body.aperture,
+      dslrExposureComp: body.exposureComp,
+      dslrWhiteBalance: body.whiteBalance,
+    };
+    // Only pass defined keys so empty omit does not wipe unrelated env on accidental {}
+    const filtered = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== undefined) filtered[k] = v;
+    }
+
+    let savedEnv = runtimeEnv;
+    if (persist && Object.keys(filtered).length > 0) {
+      const result = envStore.validateAndSave(filtered);
+      savedEnv = result.env;
+      runtimeEnv = savedEnv;
+    }
+
+    let applyResult = null;
+    if (applyNow && dslrAdapter && typeof dslrAdapter.applyCameraSettings === 'function') {
+      const values = readConfiguredCameraSettings(savedEnv);
+      // Prefer explicit body values over env for this request
+      for (const key of ['iso', 'shutterSpeed', 'aperture', 'exposureComp', 'whiteBalance']) {
+        if (body[key] !== undefined) values[key] = String(body[key] || '').trim();
+      }
+      applyResult = await dslrAdapter.applyCameraSettings(values);
+    }
+
+    return res.json({
+      ok: true,
+      persisted: persist,
+      config: envStore.toPublicConfig(savedEnv),
+      apply: applyResult,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ ok: false, error: err.message });
   }
 });
 

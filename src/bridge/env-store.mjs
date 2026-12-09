@@ -19,6 +19,11 @@ export const EDITABLE_ENV_KEYS = [
   'DSLR_CAPTURE_DIR',
   'DSLR_CAPTURE_CMD',
   'DSLR_CAPTURE_MODE',
+  'DSLR_ISO',
+  'DSLR_SHUTTER_SPEED',
+  'DSLR_APERTURE',
+  'DSLR_EXPOSURE_COMP',
+  'DSLR_WHITE_BALANCE',
   'BROWSER_PATH',
   'KIOSK_SCALE_FACTOR',
   'BOOTH_BUNDLE_URL',
@@ -199,6 +204,22 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       next.DSLR_CAPTURE_MODE = mode === 'CaptureNoAf' ? 'CaptureNoAf' : 'Capture';
     }
 
+    const exposureEnvMap = [
+      ['dslrIso', 'DSLR_ISO'],
+      ['dslrShutterSpeed', 'DSLR_SHUTTER_SPEED'],
+      ['dslrAperture', 'DSLR_APERTURE'],
+      ['dslrExposureComp', 'DSLR_EXPOSURE_COMP'],
+      ['dslrWhiteBalance', 'DSLR_WHITE_BALANCE'],
+    ];
+    for (const [patchKey, envKey] of exposureEnvMap) {
+      if (patch[patchKey] !== undefined) {
+        next[envKey] = String(patch[patchKey] || '')
+          .replace(/[\r\n<>`$;|&]/g, '')
+          .trim()
+          .slice(0, 48);
+      }
+    }
+
     if (patch.browserPath !== undefined) {
       next.BROWSER_PATH = String(patch.browserPath || '')
         .replace(/[\r\n]/g, '')
@@ -345,6 +366,11 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       `DSLR_CAPTURE_DIR=${formatEnvValue(next.DSLR_CAPTURE_DIR)}`,
       `DSLR_CAPTURE_CMD=${formatEnvValue(next.DSLR_CAPTURE_CMD)}`,
       `DSLR_CAPTURE_MODE=${formatEnvValue(next.DSLR_CAPTURE_MODE || 'Capture')}`,
+      `DSLR_ISO=${formatEnvValue(next.DSLR_ISO || '')}`,
+      `DSLR_SHUTTER_SPEED=${formatEnvValue(next.DSLR_SHUTTER_SPEED || '')}`,
+      `DSLR_APERTURE=${formatEnvValue(next.DSLR_APERTURE || '')}`,
+      `DSLR_EXPOSURE_COMP=${formatEnvValue(next.DSLR_EXPOSURE_COMP || '')}`,
+      `DSLR_WHITE_BALANCE=${formatEnvValue(next.DSLR_WHITE_BALANCE || '')}`,
       '',
       '# Kiosk Display, Local Setup PIN & Domain OTA',
       `BROWSER_PATH=${formatEnvValue(next.BROWSER_PATH)}`,
@@ -398,6 +424,11 @@ export function createEnvStore(envFilePath, initialEnv = process.env) {
       dslrCaptureDir: env.DSLR_CAPTURE_DIR,
       dslrCaptureCmd: env.DSLR_CAPTURE_CMD,
       dslrCaptureMode: env.DSLR_CAPTURE_MODE || 'Capture',
+      dslrIso: env.DSLR_ISO || '',
+      dslrShutterSpeed: env.DSLR_SHUTTER_SPEED || '',
+      dslrAperture: env.DSLR_APERTURE || '',
+      dslrExposureComp: env.DSLR_EXPOSURE_COMP || '',
+      dslrWhiteBalance: env.DSLR_WHITE_BALANCE || '',
       browserPath: env.BROWSER_PATH,
       kioskScaleFactor: env.KIOSK_SCALE_FACTOR,
       boothBundleUrl: env.BOOTH_BUNDLE_URL,

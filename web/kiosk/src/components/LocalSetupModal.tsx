@@ -42,6 +42,11 @@ interface LocalConfigResponse {
     dslrCaptureDir: string;
     dslrCaptureCmd: string;
     dslrCaptureMode?: string;
+    dslrIso?: string;
+    dslrShutterSpeed?: string;
+    dslrAperture?: string;
+    dslrExposureComp?: string;
+    dslrWhiteBalance?: string;
     browserPath: string;
     kioskScaleFactor: string;
     boothBundleUrl: string;
@@ -116,6 +121,28 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
   const [dslrCaptureDir, setDslrCaptureDir] = useState('');
   const [dslrCaptureCmd, setDslrCaptureCmd] = useState('');
   const [dslrCaptureMode, setDslrCaptureMode] = useState('Capture');
+  const [dslrIso, setDslrIso] = useState('');
+  const [dslrShutterSpeed, setDslrShutterSpeed] = useState('');
+  const [dslrAperture, setDslrAperture] = useState('');
+  const [dslrExposureComp, setDslrExposureComp] = useState('');
+  const [dslrWhiteBalance, setDslrWhiteBalance] = useState('');
+  const [cameraSettingFields, setCameraSettingFields] = useState<
+    Array<{
+      key: string;
+      labelTh: string;
+      hintTh?: string;
+      current: string;
+      options: string[];
+      saved?: string;
+    }>
+  >([]);
+  const [cameraSettingsMeta, setCameraSettingsMeta] = useState<{
+    supported: boolean;
+    transport?: string | null;
+    provider?: string | null;
+    error?: string | null;
+  } | null>(null);
+  const [cameraSettingsBusy, setCameraSettingsBusy] = useState(false);
   const [showDslrLiveTest, setShowDslrLiveTest] = useState(false);
   const [browserPath, setBrowserPath] = useState('');
   const [kioskScaleFactor, setKioskScaleFactor] = useState('');
@@ -235,6 +262,11 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
     setDslrCaptureDir(res.config.dslrCaptureDir || '');
     setDslrCaptureCmd(res.config.dslrCaptureCmd || '');
     setDslrCaptureMode(res.config.dslrCaptureMode || 'Capture');
+    setDslrIso(res.config.dslrIso || '');
+    setDslrShutterSpeed(res.config.dslrShutterSpeed || '');
+    setDslrAperture(res.config.dslrAperture || '');
+    setDslrExposureComp(res.config.dslrExposureComp || '');
+    setDslrWhiteBalance(res.config.dslrWhiteBalance || '');
     setBrowserPath(res.config.browserPath || '');
     setKioskScaleFactor(res.config.kioskScaleFactor || '');
     setSetupPin('');
@@ -246,13 +278,67 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
     setCfRemoteHost(res.config.cfRemoteHost || '');
   }, []);
 
+  const loadCameraSettings = useCallback(async (tok: string | null) => {
+    if (!tok) return;
+    try {
+      const res = await localApi<{
+        ok: boolean;
+        supported: boolean;
+        transport?: string | null;
+        provider?: string | null;
+        error?: string | null;
+        fields: Array<{
+          key: string;
+          labelTh: string;
+          hintTh?: string;
+          current: string;
+          options: string[];
+          saved?: string;
+        }>;
+        saved?: {
+          iso?: string;
+          shutterSpeed?: string;
+          aperture?: string;
+          exposureComp?: string;
+          whiteBalance?: string;
+        };
+      }>('/api/local/camera/settings', tok);
+      setCameraSettingsMeta({
+        supported: Boolean(res.supported),
+        transport: res.transport,
+        provider: res.provider,
+        error: res.error,
+      });
+      setCameraSettingFields(Array.isArray(res.fields) ? res.fields : []);
+      if (res.saved) {
+        if (res.saved.iso) setDslrIso(res.saved.iso);
+        if (res.saved.shutterSpeed) setDslrShutterSpeed(res.saved.shutterSpeed);
+        if (res.saved.aperture) setDslrAperture(res.saved.aperture);
+        if (res.saved.exposureComp) setDslrExposureComp(res.saved.exposureComp);
+        if (res.saved.whiteBalance) setDslrWhiteBalance(res.saved.whiteBalance);
+      }
+      for (const f of res.fields || []) {
+        const cur = f.current || f.saved || '';
+        if (!cur) continue;
+        if (f.key === 'iso') setDslrIso(cur);
+        if (f.key === 'shutterSpeed') setDslrShutterSpeed(cur);
+        if (f.key === 'aperture') setDslrAperture(cur);
+        if (f.key === 'exposureComp') setDslrExposureComp(cur);
+        if (f.key === 'whiteBalance') setDslrWhiteBalance(cur);
+      }
+    } catch {
+      setCameraSettingsMeta({ supported: false, error: 'โหลดค่ากล้องไม่สำเร็จ' });
+    }
+  }, []);
+
   const loadConfig = useCallback(
     async (tok: string | null) => {
       const res = await localApi<LocalConfigResponse>('/api/local/config', tok);
       hydrateForm(res);
       void loadDiagnostics(tok);
+      void loadCameraSettings(tok);
     },
-    [hydrateForm, loadDiagnostics],
+    [hydrateForm, loadDiagnostics, loadCameraSettings],
   );
 
   async function handleResetPaper() {
@@ -371,6 +457,11 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
           dslrCaptureDir: dslrCaptureDir.trim(),
           dslrCaptureCmd: dslrCaptureCmd.trim(),
           dslrCaptureMode: dslrCaptureMode === 'CaptureNoAf' ? 'CaptureNoAf' : 'Capture',
+          dslrIso: dslrIso.trim(),
+          dslrShutterSpeed: dslrShutterSpeed.trim(),
+          dslrAperture: dslrAperture.trim(),
+          dslrExposureComp: dslrExposureComp.trim(),
+          dslrWhiteBalance: dslrWhiteBalance.trim(),
           browserPath: browserPath.trim(),
           kioskScaleFactor: kioskScaleFactor.trim(),
           setupPin: setupPin.trim() || undefined,
@@ -432,6 +523,58 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
       setError(`ทดสอบพิมพ์ไม่สำเร็จ: ${err instanceof Error ? err.message : 'error'}`);
     } finally {
       setBusy(false);
+    }
+  }
+
+  function cameraFieldValue(key: string): string {
+    if (key === 'iso') return dslrIso;
+    if (key === 'shutterSpeed') return dslrShutterSpeed;
+    if (key === 'aperture') return dslrAperture;
+    if (key === 'exposureComp') return dslrExposureComp;
+    if (key === 'whiteBalance') return dslrWhiteBalance;
+    return '';
+  }
+
+  function setCameraFieldValue(key: string, value: string) {
+    if (key === 'iso') setDslrIso(value);
+    else if (key === 'shutterSpeed') setDslrShutterSpeed(value);
+    else if (key === 'aperture') setDslrAperture(value);
+    else if (key === 'exposureComp') setDslrExposureComp(value);
+    else if (key === 'whiteBalance') setDslrWhiteBalance(value);
+  }
+
+  async function handleApplyCameraSettings() {
+    setCameraSettingsBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await localApi<{
+        ok: boolean;
+        apply?: { ok?: boolean; error?: string; results?: Array<{ key: string; ok: boolean }> };
+      }>('/api/local/camera/settings', setupToken, {
+        method: 'PUT',
+        body: JSON.stringify({
+          persist: true,
+          apply: true,
+          iso: dslrIso.trim(),
+          shutterSpeed: dslrShutterSpeed.trim(),
+          aperture: dslrAperture.trim(),
+          exposureComp: dslrExposureComp.trim(),
+          whiteBalance: dslrWhiteBalance.trim(),
+        }),
+      });
+      const appliedOk = res.apply?.ok !== false;
+      const failKeys = (res.apply?.results || []).filter((r) => !r.ok).map((r) => r.key);
+      setNotice(
+        appliedOk
+          ? 'ส่งค่ากล้องไปยัง DSLR แล้ว และบันทึกลง .env.agent แล้ว — ลองดูภาพสดเพื่อเช็กแสง'
+          : `บันทึกค่าแล้ว แต่กล้องรับไม่ครบ (${failKeys.join(', ') || res.apply?.error || 'error'}) — เช็กโหมดกล้อง Manual/Aperture และ USB`,
+      );
+      await loadCameraSettings(setupToken);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ปรับค่ากล้องไม่สำเร็จ');
+    } finally {
+      setCameraSettingsBusy(false);
     }
   }
 
@@ -791,7 +934,7 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
                   />
                 </div>
                 <div>
-                  <label style={labelStyle}>โหมดกดชัตเตอร์ DSLR (ความเร็วชัตเตอร์)</label>
+                  <label style={labelStyle}>โหมดกดชัตเตอร์ (โฟกัสก่อนถ่าย / ถ่ายทันที)</label>
                   <select
                     value={dslrCaptureMode}
                     onChange={(e) => setDslrCaptureMode(e.target.value)}
@@ -825,6 +968,133 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
                     <DslrLiveViewCanvas mirror stopOnUnmount showMetricsOverlay />
                   </div>
                 )}
+
+                <div
+                  style={{
+                    gridColumn: '1 / -1',
+                    marginTop: 4,
+                    padding: 12,
+                    borderRadius: 10,
+                    background: 'rgba(15,23,42,0.55)',
+                    border: '1px solid rgba(56,189,248,0.25)',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      marginBottom: 10,
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 14, color: '#7dd3fc' }}>ปรับแสงกล้อง DSLR</div>
+                      <div style={{ fontSize: 12, opacity: 0.75, marginTop: 2 }}>
+                        ISO / ความเร็วชัตเตอร์ / รูรับแสง / EV / ไวท์บาลานซ์ — ตั้งบนตัวกล้องเป็น Manual หรือ A แล้วค่อยส่งค่า
+                        {cameraSettingsMeta?.provider
+                          ? ` · ช่องทาง: ${cameraSettingsMeta.provider}${
+                              cameraSettingsMeta.transport ? `/${cameraSettingsMeta.transport}` : ''
+                            }`
+                          : ''}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        disabled={busy || cameraSettingsBusy}
+                        onClick={() => void loadCameraSettings(setupToken)}
+                        style={{ padding: '8px 12px', minHeight: 'auto', fontSize: 12 }}
+                      >
+                        รีเฟรชค่าจากกล้อง
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy || cameraSettingsBusy}
+                        onClick={() => void handleApplyCameraSettings()}
+                        style={{ padding: '8px 12px', minHeight: 'auto', fontSize: 12 }}
+                      >
+                        {cameraSettingsBusy ? 'กำลังส่ง...' : 'ส่งค่าไปกล้อง + บันทึก'}
+                      </button>
+                    </div>
+                  </div>
+                  {cameraSettingsMeta && !cameraSettingsMeta.supported && (
+                    <div style={{ fontSize: 12, color: '#fbbf24', marginBottom: 8 }}>
+                      ยังอ่านค่าจากกล้องไม่ได้ตอนนี้
+                      {cameraSettingsMeta.error ? ` (${cameraSettingsMeta.error})` : ''} —
+                      ยังเลือกค่าสำรองและบันทึกได้ แล้วลองส่งใหม่เมื่อ USB พร้อม
+                    </div>
+                  )}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                    {(cameraSettingFields.length > 0
+                      ? cameraSettingFields
+                      : [
+                          {
+                            key: 'iso',
+                            labelTh: 'ISO ความไวแสง',
+                            hintTh: '',
+                            current: dslrIso,
+                            options: ['100', '200', '400', '800', '1600', '3200'],
+                          },
+                          {
+                            key: 'shutterSpeed',
+                            labelTh: 'ความเร็วชัตเตอร์',
+                            hintTh: '',
+                            current: dslrShutterSpeed,
+                            options: ['1/60', '1/100', '1/125', '1/160', '1/200', '1/250', '1/500'],
+                          },
+                          {
+                            key: 'aperture',
+                            labelTh: 'รูรับแสง (f-number)',
+                            hintTh: '',
+                            current: dslrAperture,
+                            options: ['f/3.5', 'f/4', 'f/5.6', 'f/8', 'f/11'],
+                          },
+                          {
+                            key: 'exposureComp',
+                            labelTh: 'ชดเชยแสง (EV)',
+                            hintTh: '',
+                            current: dslrExposureComp,
+                            options: ['-1', '-0.7', '-0.3', '0', '0.3', '0.7', '1'],
+                          },
+                          {
+                            key: 'whiteBalance',
+                            labelTh: 'ไวท์บาลานซ์',
+                            hintTh: '',
+                            current: dslrWhiteBalance,
+                            options: ['Auto', 'Daylight', 'Cloudy', 'Tungsten', 'Fluorescent', 'Flash'],
+                          },
+                        ]
+                    ).map((field) => {
+                      const value = cameraFieldValue(field.key);
+                      const options = Array.from(new Set([...(field.options || []), value].filter(Boolean)));
+                      return (
+                        <div key={field.key}>
+                          <label style={labelStyle}>{field.labelTh}</label>
+                          <select
+                            value={value}
+                            onChange={(e) => setCameraFieldValue(field.key, e.target.value)}
+                            style={inputStyle}
+                          >
+                            <option value="">— ไม่บังคับ / ใช้ค่าบนตัวกล้อง —</option>
+                            {options.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                          {field.hintTh ? (
+                            <div style={{ fontSize: 11, opacity: 0.65, marginTop: 4 }}>{field.hintTh}</div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div style={{ gridColumn: '1 / -1' }}>
                   <label style={labelStyle}>
                     DSLR_CAPTURE_CMD (คำสั่ง CLI เสริม — ใช้ {'{output}'} แทนพาธไฟล์)

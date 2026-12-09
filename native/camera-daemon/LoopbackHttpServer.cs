@@ -197,6 +197,35 @@ namespace PbCameraDaemon
                     return;
                 }
 
+                if (method == "GET" && path == "/settings")
+                {
+                    WriteJson(res, 200, _worker.GetExposureSettings());
+                    return;
+                }
+
+                if (method == "PUT" && path == "/settings")
+                {
+                    string bodyText = ReadBodyText(req);
+                    var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    try
+                    {
+                        // Minimal JSON object parser for string values: {"iso":"400","shutterSpeed":"1/125"}
+                        ParseFlatStringJson(bodyText, map);
+                    }
+                    catch (Exception ex)
+                    {
+                        WriteJson(res, 400, new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "error", "invalid_json: " + ex.Message },
+                        });
+                        return;
+                    }
+                    object applied = _worker.ApplyExposureSettings(map);
+                    WriteJson(res, 200, applied);
+                    return;
+                }
+
                 WriteJson(res, 404, new Dictionary<string, object>
                 {
                     { "ok", false },
@@ -217,6 +246,81 @@ namespace PbCameraDaemon
                 {
                     try { res.Abort(); } catch { }
                 }
+            }
+        }
+
+        private static string ReadBodyText(HttpListenerRequest req)
+        {
+            if (req == null || !req.HasEntityBody) return "{}";
+            using (var reader = new System.IO.StreamReader(req.InputStream, req.ContentEncoding ?? Encoding.UTF8))
+            {
+                return reader.ReadToEnd() ?? "{}";
+            }
+        }
+
+        /// <summary>
+        /// Tiny flat JSON object reader for exposure settings (string values only).
+        /// Avoids System.Web.Script / Newtonsoft dependency on .NET Framework booth builds.
+        /// </summary>
+        private static void ParseFlatStringJson(string json, IDictionary<string, string> into)
+        {
+            if (into == null) throw new ArgumentNullException("into");
+            string s = (json ?? "").Trim();
+            if (string.IsNullOrEmpty(s) || s == "{}") return;
+            if (!s.StartsWith("{") || !s.EndsWith("}")) throw new FormatException("expected_object");
+            s = s.Substring(1, s.Length - 2).Trim();
+            if (string.IsNullOrEmpty(s)) return;
+            int i = 0;
+            while (i < s.Length)
+            {
+                while (i < s.Length && (char.IsWhiteSpace(s[i]) || s[i] == ',')) i++;
+                if (i >= s.Length) break;
+                if (s[i] != '"') throw new FormatException("expected_key");
+                i++;
+                int keyStart = i;
+                while (i < s.Length && s[i] != '"') i++;
+                if (i >= s.Length) throw new FormatException("unterminated_key");
+                string key = s.Substring(keyStart, i - keyStart);
+                i++;
+                while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+                if (i >= s.Length || s[i] != ':') throw new FormatException("expected_colon");
+                i++;
+                while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+                if (i >= s.Length) throw new FormatException("expected_value");
+                string val;
+                if (s[i] == '"')
+                {
+                    i++;
+                    var sb = new StringBuilder();
+                    while (i < s.Length)
+                    {
+                        char c = s[i++];
+                        if (c == '\\' && i < s.Length)
+                        {
+                            char n = s[i++];
+                            if (n == 'n') sb.Append('\n');
+                            else if (n == 'r') sb.Append('\r');
+                            else if (n == 't') sb.Append('\t');
+                            else sb.Append(n);
+                            continue;
+                        }
+                        if (c == '"') break;
+                        sb.Append(c);
+                    }
+                    val = sb.ToString();
+                }
+                else if (s[i] == 'n' && s.Substring(i).StartsWith("null"))
+                {
+                    val = "";
+                    i += 4;
+                }
+                else
+                {
+                    int start = i;
+                    while (i < s.Length && s[i] != ',' && s[i] != '}') i++;
+                    val = s.Substring(start, i - start).Trim().Trim('"');
+                }
+                if (!string.IsNullOrEmpty(key)) into[key] = val ?? "";
             }
         }
 

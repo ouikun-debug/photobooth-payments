@@ -175,6 +175,30 @@ namespace PbCameraDaemon
             throw new InvalidOperationException(_gateReason);
         }
 
+        public object GetExposureSettings()
+        {
+            return new Dictionary<string, object>
+            {
+                { "ok", false },
+                { "supported", false },
+                { "transport", CameraBackendConfig.ToWireName(_kind) },
+                { "error", "exposure_settings_gated" },
+                { "fields", new List<object>() },
+            };
+        }
+
+        public object ApplyExposureSettings(IDictionary<string, string> values)
+        {
+            return new Dictionary<string, object>
+            {
+                { "ok", false },
+                { "supported", false },
+                { "transport", CameraBackendConfig.ToWireName(_kind) },
+                { "error", "exposure_settings_gated" },
+                { "results", new List<object>() },
+            };
+        }
+
         private static string FindFile(string dir, string fileName)
         {
             if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return "";

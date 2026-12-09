@@ -253,6 +253,31 @@ namespace PbCameraDaemon
             }, waitMs);
         }
 
+        public object GetExposureSettings()
+        {
+            return new Dictionary<string, object>
+            {
+                { "ok", false },
+                { "supported", false },
+                { "transport", "maid" },
+                { "error", "maid_exposure_settings_not_wired" },
+                { "fields", new List<object>() },
+                { "hint", "Use digicam_devices / digiCamControl Local Setup for ISO/shutter until MAID CapSet path ships." },
+            };
+        }
+
+        public object ApplyExposureSettings(System.Collections.Generic.IDictionary<string, string> values)
+        {
+            return new Dictionary<string, object>
+            {
+                { "ok", false },
+                { "supported", false },
+                { "transport", "maid" },
+                { "error", "maid_exposure_settings_not_wired" },
+                { "results", new List<object>() },
+            };
+        }
+
         private T InvokeOnSta<T>(Func<T> fn, int timeoutMs)
         {
             if (_disposed) throw new ObjectDisposedException("MaidCameraSession");

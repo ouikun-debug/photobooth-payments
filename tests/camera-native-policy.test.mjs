@@ -176,8 +176,20 @@ test('Phase A/B field soak kit ships with safety gates and OTA pack paths', () =
   assert.match(soak, /-Live/);
   assert.match(soak, /PB_CAMERA_ALLOW_HARD_CUT=0/);
   assert.doesNotMatch(soak, /PB_CAMERA_ALLOW_HARD_CUT\s*=\s*1/);
+  // PS 5.1: Start-Process uses -FilePath; empty -MaidBinDir must not be passed
+  assert.match(soak, /Start-Process\s+-FilePath/);
+  assert.doesNotMatch(soak, /Start-Process\s+-FileName/);
+  assert.match(soak, /Invoke-PhaseScript/);
+  assert.match(soak, /Test-MaidSdkPresent/);
+  assert.match(soak, /S-SDKD5000/);
   assert.match(pack, /smoke-nikon-maid-field-soak\.ps1/);
   assert.match(pack, /smoke-nikon-maid-phase-a\.ps1/);
   assert.match(pack, /smoke-nikon-maid-phase-b\.ps1/);
   assert.match(pack, /native\/maid-core/);
+});
+
+test('Phase A VC++ redistributable check accepts vcruntime140.dll fallback', () => {
+  const phaseA = fs.readFileSync(path.join(repoRoot, 'scripts/smoke-nikon-maid-phase-a.ps1'), 'utf8');
+  assert.match(phaseA, /vcruntime140\.dll/);
+  assert.match(phaseA, /WOW6432Node/);
 });

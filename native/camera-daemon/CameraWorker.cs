@@ -640,5 +640,158 @@ namespace PbCameraDaemon
             }
             return cur != null ? cur.Message : "unknown";
         }
+
+        private static readonly string[][] ExposurePropMap = new[]
+        {
+            new[] { "iso", "IsoNumber" },
+            new[] { "shutterSpeed", "ShutterSpeed" },
+            new[] { "aperture", "FNumber" },
+            new[] { "exposureComp", "ExposureCompensation" },
+            new[] { "whiteBalance", "WhiteBalance" },
+        };
+
+        public object GetExposureSettings()
+        {
+            lock (_gate)
+            {
+                EnsureSelectedCameraLocked();
+                if (_selectedCamera == null)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "supported", false },
+                        { "transport", _backendName },
+                        { "error", "no_camera" },
+                        { "fields", new List<object>() },
+                    };
+                }
+
+                var fields = new List<object>();
+                int readable = 0;
+                foreach (string[] map in ExposurePropMap)
+                {
+                    string key = map[0];
+                    string propName = map[1];
+                    string current = "";
+                    var options = new List<string>();
+                    try
+                    {
+                        object pv = GetProp(_selectedCamera, propName);
+                        if (pv != null)
+                        {
+                            object val = GetProp(pv, "Value");
+                            if (val == null) val = GetProp(pv, "ValueAsString");
+                            current = Str(val).Trim();
+                            object values = GetProp(pv, "Values") ?? GetProp(pv, "ValuesAsString");
+                            foreach (object item in Enumerate(values))
+                            {
+                                string s = Str(item).Trim();
+                                if (!string.IsNullOrEmpty(s) && !options.Contains(s)) options.Add(s);
+                            }
+                            if (!string.IsNullOrEmpty(current) || options.Count > 0) readable += 1;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _lastError = "GetExposure " + key + ": " + Unwrap(ex);
+                    }
+                    fields.Add(new Dictionary<string, object>
+                    {
+                        { "key", key },
+                        { "current", current },
+                        { "options", options },
+                    });
+                }
+
+                return new Dictionary<string, object>
+                {
+                    { "ok", readable > 0 },
+                    { "supported", readable > 0 },
+                    { "transport", _backendName },
+                    { "fields", fields },
+                };
+            }
+        }
+
+        public object ApplyExposureSettings(IDictionary<string, string> values)
+        {
+            lock (_gate)
+            {
+                EnsureSelectedCameraLocked();
+                var results = new List<object>();
+                if (_selectedCamera == null || values == null)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "supported", false },
+                        { "transport", _backendName },
+                        { "error", "no_camera" },
+                        { "results", results },
+                    };
+                }
+
+                foreach (string[] map in ExposurePropMap)
+                {
+                    string key = map[0];
+                    string propName = map[1];
+                    if (!values.ContainsKey(key)) continue;
+                    string desired = values[key] == null ? "" : values[key].Trim();
+                    if (string.IsNullOrEmpty(desired)) continue;
+                    bool ok = false;
+                    string error = "";
+                    try
+                    {
+                        object pv = GetProp(_selectedCamera, propName);
+                        if (pv == null) throw new MissingMemberException(propName);
+                        try
+                        {
+                            SetProp(pv, "Value", desired);
+                            ok = true;
+                        }
+                        catch
+                        {
+                            // Some PropertyValue setters want typed values — retry via Set method if present.
+                            try
+                            {
+                                Invoke(pv, "SetValue", desired);
+                                ok = true;
+                            }
+                            catch (Exception ex2)
+                            {
+                                error = Unwrap(ex2);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        error = Unwrap(ex);
+                    }
+                    results.Add(new Dictionary<string, object>
+                    {
+                        { "key", key },
+                        { "ok", ok },
+                        { "value", desired },
+                        { "error", error },
+                    });
+                }
+
+                bool allOk = results.Count > 0;
+                foreach (object row in results)
+                {
+                    var d = row as Dictionary<string, object>;
+                    if (d == null || !true.Equals(d["ok"])) allOk = false;
+                }
+
+                return new Dictionary<string, object>
+                {
+                    { "ok", allOk },
+                    { "supported", true },
+                    { "transport", _backendName },
+                    { "results", results },
+                };
+            }
+        }
     }
 }
