@@ -73,15 +73,37 @@ const filesToCopy = [
   'scripts/openssh-heal.ps1',
   'scripts/lib/openssh-policy.ps1',
   'scripts/start-kiosk.ps1',
+  'scripts/smoke-nikon-maid-phase-a.ps1',
+  'scripts/smoke-nikon-maid-phase-b.ps1',
+  'scripts/smoke-nikon-maid-field-soak.ps1',
   'dist/kiosk',
   'src/bridge',
   'native/camera-daemon',
+  // MAID Type0003 thin ABI sources + build.ps1 (booth builds PbMaidCore.dll against local S-SDK; no Nikon binaries in OTA)
+  'native/maid-core',
   'docs/DEPLOYMENT_AND_OPERATIONS_TH.md',
 ];
 
 for (const item of filesToCopy) {
   copySafe(item);
 }
+
+// Ensure every bundled .ps1 has UTF-8 BOM (directory copies skip per-file BOM in copySafe).
+function ensurePs1Bom(dir) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      ensurePs1Bom(full);
+      continue;
+    }
+    if (!ent.name.toLowerCase().endsWith('.ps1')) continue;
+    const raw = fs.readFileSync(full);
+    if (!(raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf)) {
+      fs.writeFileSync(full, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), raw]));
+    }
+  }
+}
+ensurePs1Bom(bundleDir);
 
 // Optional prebuilt headless daemon (gitignored *.exe). Booth bootstrap can also csc-build from sources.
 const prebuiltDaemon = path.join(repoRoot, 'native/camera-daemon/bin/pb-camera-daemon.exe');

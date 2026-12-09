@@ -81,8 +81,8 @@ Kiosk: QR + poll (provider-agnostic ส่วนใหญ่)
 
 - [ ] **Close `columboo` SSH evidence gate** — ได้ `Running+Port22` หรือ `sshdMode=managed_fallback` + Admin `[WARN]` + `last-sshd-heal.json`  
   อ้างอิง: `scripts/openssh-heal.ps1`, roadmap ใน `CHANGELOG_AND_ROADMAP_TH.md`
-- [ ] **Phase A field smoke** — `scripts/smoke-nikon-maid-phase-a.ps1` + Type0003 sample บน Windows+D5000
-- [ ] **Phase B field soak** — rebuild `native/maid-core` + daemon x64; `/health` `nativeReady` + `phase=B_maid_capture_harden`; `/liveview.jpg`; `POST /capture` JPEG; แล้วค่อย `PB_CAMERA_MAID_RUNTIME=1` (fallback ยัง ON)
+- [ ] **Phase A field smoke** — `scripts/smoke-nikon-maid-phase-a.ps1` + Type0003 sample บน Windows+D5000 (หรือรัน field-soak kit)
+- [ ] **Phase B field soak** — บนบูธ: `scripts/smoke-nikon-maid-field-soak.ps1 -Build -StartDaemon -Live` → `/health` `nativeReady` + capture JPEG → แล้วค่อย `PB_CAMERA_MAID_RUNTIME=1` (fallback ยัง ON); evidence ที่ `data/bridge/maid-soak-report.json`
 - [x] **Phase B capture harden (code)** — full MAID item/DRAM JPEG + preview fallback ใน `pb_maid_api.cpp` (ลบ `item acquire TODO` แล้ว; ค้าง field soak)
 - [ ] **อย่าเปิด hard-cut** จนกว่า soak + capture harden ผ่าน — `camera-native-policy.mjs` (`hardCutAllowed`)
 

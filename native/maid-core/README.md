@@ -30,8 +30,13 @@ PB_CAMERA_MAID_RUNTIME=0
 PB_CAMERA_DIGICAM_FALLBACK=1
 ```
 
-7. Smoke Phase A sample first (`scripts\smoke-nikon-maid-phase-a.ps1`), then Phase B (`scripts\smoke-nikon-maid-phase-b.ps1`).
-8. Confirm `/health` (`nativeReady`, `phase=B_maid_capture_harden`), `/liveview.jpg`, and `POST /capture` JPEG before setting `PB_CAMERA_MAID_RUNTIME=1` (keep `DIGICAM_FALLBACK=1`).
+7. One-shot field kit (preferred on booth):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-nikon-maid-field-soak.ps1 -Build -StartDaemon -Live
+```
+
+8. Confirm report `data\bridge\maid-soak-report.json` + `/health` (`nativeReady`, `phase=B_maid_capture_harden`) before setting `PB_CAMERA_MAID_RUNTIME=1` (keep `DIGICAM_FALLBACK=1`).
 
 ## Capture path
 

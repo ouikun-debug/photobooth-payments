@@ -16,18 +16,29 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.43`** / Booth OTA **`v1.2.44` (`4409bfa`)** | Central ไม่ต้อง redeploy รอบนี้ (booth-native MAID only) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.43`** / Booth OTA **`v1.2.45` publishing** | Central ไม่ redeploy (booth field-kit only) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
-| **Automated Test Suite** | 🟢 **`v1.2.44`** | 111 tests (+ MAID capture-harden source contract) |
+| **Automated Test Suite** | 🟢 **`v1.2.45`** | 112 tests (+ field soak kit contract) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.44` (`5f6141ce-…`)** | stable sha256 `7e4411d4…`; MAID capture harden |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.45` publishing** | field soak kit + maid-core in pack |
 | **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-09 — `v1.2.45` Phase A/B field soak kit (one-shot script + OTA pack)
+**บทบาท:** Software Manager + Senior Dev — ปิดช่องว่าง “รันบนบูธยังไง” โดยไม่ hard-cut digiCam
+- **ใหม่:** `scripts/smoke-nikon-maid-field-soak.ps1` (`-Build` / `-StartDaemon` / `-Live` / `-WriteEnvMaidBackend`) — ห้ามเปิด hard-cut; RUNTIME คง 0 จนกว่าจะแก้ `.env.agent` เองหลัง PASS
+- **Evidence:** `data/bridge/maid-soak-report.json`
+- **OTA pack:** รวม smoke A/B/field-soak + `native/maid-core` sources (ไม่ใส่ Nikon `.md3`/DLL จาก S-SDK)
+- **Docs:** `kiosk-and-hardware.md`, `ARCHITECTURAL_DEBT_TH.md`, daemon README, `.env.agent.example`
+- **Tests:** 112 (+ field-kit contract)
+- **Database Migration:** ไม่มี
+- **Central deploy:** ไม่รอบนี้
+- **OTA:** channel `stable` (รายละเอียดหลัง publish)
 
 ### 2026-12-09 — docs: mark `v1.2.44` Windows OTA published
 - **OTA Live:** `id=5f6141ce-0183-4cbb-997d-8e679f9ba770`, channel `stable`, commit `4409bfa`, sha256 `7e4411d450c0dcf48fed8c27adaecd377746763676aee82870311998c3e8c7df`
@@ -775,9 +786,10 @@
 - [x] **Beam Checkout QR PromptPay + Admin API key form (global stripe|beam)**: Charges `QR_PROMPT_PAY` + `/webhooks/beam` + migration v10 — Live `v1.2.39` (`5fddfdf`) + OTA `e741aa8d-…`
 - [x] **Headless `pb-camera-daemon` (Devices.dll) + digiCam `:5513` auto fallback**: zero WPF windows for Nikon/Canon; `S-SDKD5000` reference-only (`v1.2.38` local)
 - [x] **Native camera A→D scaffold (gated)**: `PB_CAMERA_BACKEND` + policy gates + Phase A smoke script; digiCam fallback default ON — LV port / hard-cut ยังไม่เปิด
-- [ ] **Phase A field smoke**: รัน `smoke-nikon-maid-phase-a.ps1` + Type0003 sample LV/capture บน Windows+D5000 จริง
+- [ ] **Phase A field smoke**: รัน `smoke-nikon-maid-phase-a.ps1` + Type0003 sample LV/capture บน Windows+D5000 จริง (หรือ field-soak kit)
 - [x] **Phase B MAID LV code in daemon**: `MaidCameraSession` + `PbMaidCore` (OTA `v1.2.42+`) — ยัง gated จน field soak
-- [ ] **Phase B field soak**: rebuild maid-core บนบูธ + `/liveview.jpg` + `POST /capture` JPEG; แล้วค่อย `PB_CAMERA_MAID_RUNTIME=1` (fallback ยัง ON)
+- [x] **Phase A/B field soak kit (code)**: `smoke-nikon-maid-field-soak.ps1` + pack maid-core/smokes — ค้างรัน `-Build -Live` บนฮาร์ดแวร์
+- [ ] **Phase B field soak (hardware)**: บนบูธ `field-soak.ps1 -Build -StartDaemon -Live` แล้วค่อย `PB_CAMERA_MAID_RUNTIME=1` (fallback ยัง ON)
 - [x] **Phase B capture harden (code)**: full MAID item/DRAM JPEG acquire + preview fallback ใน `pb_maid_api.cpp` (field soak ยังค้าง)
 - [ ] **Phase C Nikon digiCam cut**: หลัง soak + `PB_CAMERA_MAID_RUNTIME=1` + hard-cut flags เฉพาะตู้ Nikon
 - [ ] **Phase D Canon EDSDK + cut**: licensed EDSDK + soak แล้วค่อยตัด digiCam ฝั่ง Canon

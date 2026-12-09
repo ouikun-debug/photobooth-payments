@@ -161,3 +161,23 @@ test('Phase B capture harden: pb_maid_capture_jpeg does item Acquire + preview f
   assert.doesNotMatch(cpp, /item acquire TODO/);
   assert.match(cs, /B_maid_capture_harden/);
 });
+
+test('Phase A/B field soak kit ships with safety gates and OTA pack paths', () => {
+  const soakPath = path.join(repoRoot, 'scripts/smoke-nikon-maid-field-soak.ps1');
+  const packPath = path.join(repoRoot, 'scripts/pack-windows-booth.mjs');
+  const soak = fs.readFileSync(soakPath, 'utf8');
+  const pack = fs.readFileSync(packPath, 'utf8');
+
+  assert.match(soak, /NEVER enables hard-cut/i);
+  assert.match(soak, /PB_CAMERA_DIGICAM_FALLBACK/);
+  assert.match(soak, /PB_CAMERA_MAID_RUNTIME=0/);
+  assert.match(soak, /maid-soak-report\.json/);
+  assert.match(soak, /-Build/);
+  assert.match(soak, /-Live/);
+  assert.match(soak, /PB_CAMERA_ALLOW_HARD_CUT=0/);
+  assert.doesNotMatch(soak, /PB_CAMERA_ALLOW_HARD_CUT\s*=\s*1/);
+  assert.match(pack, /smoke-nikon-maid-field-soak\.ps1/);
+  assert.match(pack, /smoke-nikon-maid-phase-a\.ps1/);
+  assert.match(pack, /smoke-nikon-maid-phase-b\.ps1/);
+  assert.match(pack, /native\/maid-core/);
+});

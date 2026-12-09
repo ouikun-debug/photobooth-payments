@@ -61,7 +61,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\native\camera-daemon\build
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-nikon-maid-phase-b.ps1
 ```
 
-Set `PB_CAMERA_BACKEND=maid` and `PB_MAID_DIR=...\native\maid-core\bin`. Keep `PB_CAMERA_DIGICAM_FALLBACK=1`. Only after LV soak: `PB_CAMERA_MAID_RUNTIME=1`. Full still-JPEG item acquire may still fall back to digiCam until hardened.
+Or one-shot field kit (build + optional Live HTTP):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-nikon-maid-field-soak.ps1 -Build -StartDaemon -Live
+```
+
+Set `PB_CAMERA_BACKEND=maid` and `PB_MAID_DIR=...\native\maid-core\bin`. Keep `PB_CAMERA_DIGICAM_FALLBACK=1`. Only after LV+capture soak: `PB_CAMERA_MAID_RUNTIME=1`. Capture uses item/DRAM JPEG acquire (`v1.2.44+`); digiCam remains fallback until Phase C.
 
 ## Nikon `S-SDKD5000-011BF-ALLIN/`
 
