@@ -16,12 +16,12 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.43`** / Booth OTA **`v1.2.46` (pending publish)** | Central ไม่ redeploy (booth Local Setup + field-soak fix) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.43`** / Booth OTA **`v1.2.46` (`7a6e3a4`)** | Central ไม่ redeploy (booth Local Setup + field-soak fix) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
 | **Automated Test Suite** | 🟢 **`v1.2.46`** | 117 tests (camera settings + field-soak PS5.1) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.46` publishing** | Local Setup exposure + field-soak PS5.1 / S-SDK messaging |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.46` (`2111b973-…`)** | stable sha256 `af8be29a…`; Local Setup exposure + field-soak fix |
 | **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
@@ -39,7 +39,11 @@
 - **Tests:** `camera-settings.test.mjs` + `camera-native-policy.test.mjs`
 - **Database Migration:** ไม่มี
 - **Central deploy:** ไม่รอบนี้ (ยัง `v1.2.43`)
-- **Windows OTA:** `v1.2.46` stable (publish หลัง commit)
+- **Windows OTA:** `id=2111b973-7f82-4f0c-9098-23a290621d82`, channel `stable`, commit `7a6e3a4`, sha256 `af8be29a14d8c56d04f7fce89300388425496f6aad016a3acda2316a81506789`
+
+### 2026-12-09 — docs: mark `v1.2.46` Windows OTA published
+- **OTA Live:** `id=2111b973-7f82-4f0c-9098-23a290621d82`, channel `stable`, commit `7a6e3a4`, sha256 `af8be29a14d8c56d04f7fce89300388425496f6aad016a3acda2316a81506789`
+- **Central:** ไม่ redeploy (ยัง `v1.2.43`)
 
 ### 2026-12-09 — docs: mark `v1.2.45` Windows OTA published
 - **OTA Live:** `id=46108aaa-1988-4d70-bf28-52cc7f35836e`, channel `stable`, commit `66d52cc`, sha256 `94c2cbdbc9b39aa333845dd1032138fbb81d2ebd95ff767a8d6de0dad3fac405`
