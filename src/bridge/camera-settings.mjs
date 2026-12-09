@@ -118,6 +118,46 @@ export function readConfiguredCameraSettings(env = process.env) {
   return out;
 }
 
+export function hasAnyConfiguredCameraSettings(env = process.env) {
+  return Object.values(readConfiguredCameraSettings(env)).some(Boolean);
+}
+
+/**
+ * Best-effort apply of saved DSLR_* values (Local Setup) onto the live adapter.
+ * Safe to call on Bridge boot; skips when nothing saved or adapter missing.
+ */
+export async function applyConfiguredCameraSettingsBestEffort({
+  dslrAdapter,
+  env = process.env,
+  reason = 'manual',
+} = {}) {
+  const values = readConfiguredCameraSettings(env);
+  if (!Object.values(values).some(Boolean)) {
+    return { ok: true, skipped: true, reason: 'no_saved_settings', values };
+  }
+  if (!dslrAdapter || typeof dslrAdapter.applyCameraSettings !== 'function') {
+    return { ok: false, skipped: true, reason: 'no_adapter', values };
+  }
+  try {
+    const apply = await dslrAdapter.applyCameraSettings(values);
+    return {
+      ok: Boolean(apply?.ok),
+      skipped: false,
+      reason: String(reason || 'manual'),
+      values,
+      apply,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      skipped: false,
+      reason: String(reason || 'manual'),
+      values,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export function buildCameraSettingsPatchFromBody(body = {}) {
   const patch = {};
   for (const field of CAMERA_SETTING_FIELDS) {

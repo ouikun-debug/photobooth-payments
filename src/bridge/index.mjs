@@ -5,7 +5,12 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { assertSafeCentralUrl, createCentralClient } from './central-client.mjs';
 import { createPreferredDslrAdapter } from './camera-dslr.mjs';
-import { fieldByKey, mergeOptions, readConfiguredCameraSettings } from './camera-settings.mjs';
+import {
+  applyConfiguredCameraSettingsBestEffort,
+  fieldByKey,
+  mergeOptions,
+  readConfiguredCameraSettings,
+} from './camera-settings.mjs';
 import { attachLiveViewWebSocket } from './liveview-ws.mjs';
 import { createPrinter } from './printer.mjs';
 import { createAssetCache } from './asset-cache.mjs';
@@ -1959,6 +1964,34 @@ const server = app.listen(port, '127.0.0.1', () => {
         .catch(() => {});
     }
   }, 2500).unref();
+  // Re-apply Local Setup exposure (DSLR_*) after digiCam/daemon usually come up with Start-PhotoBooth.
+  setTimeout(() => {
+    if (stopped) return;
+    void applyConfiguredCameraSettingsBestEffort({
+      dslrAdapter,
+      env: runtimeEnv,
+      reason: 'bridge_startup',
+    })
+      .then((result) => {
+        if (stopped || result.skipped) return;
+        telemetry.record({
+          category: 'camera',
+          severity: result.ok ? 'info' : 'warn',
+          code: result.ok ? 'camera_settings_applied' : 'camera_settings_apply_failed',
+          message: result.ok
+            ? 'Applied saved DSLR exposure from .env.agent on Bridge start'
+            : `Could not apply saved DSLR exposure on start: ${
+                result.error || result.apply?.error || 'failed'
+              }`,
+          metadata: {
+            reason: result.reason,
+            values: result.values,
+            apply: result.apply || null,
+          },
+        });
+      })
+      .catch(() => {});
+  }, 4500).unref();
   setTimeout(() => {
     if (!stopped && centralClient) checkOtaManifest();
   }, 5000).unref();

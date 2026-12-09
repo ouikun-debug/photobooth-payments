@@ -3,7 +3,9 @@ import test from 'node:test';
 
 import {
   CAMERA_SETTING_FIELDS,
+  applyConfiguredCameraSettingsBestEffort,
   buildCameraSettingsPatchFromBody,
+  hasAnyConfiguredCameraSettings,
   mergeOptions,
   normalizePropertyValue,
   parsePropertyListText,
@@ -85,7 +87,47 @@ test('LocalSetupModal wires camera settings panel + bridge routes exist', () => 
   assert.match(modal, /\/api\/local\/camera\/settings/);
   assert.match(modal, /handleApplyCameraSettings/);
   assert.match(bridge, /\/api\/local\/camera\/settings/);
+  assert.match(bridge, /applyConfiguredCameraSettingsBestEffort/);
+  assert.match(bridge, /bridge_startup/);
   assert.match(digicam, /getCameraSettings/);
   assert.match(digicam, /applyCameraSettings/);
   assert.match(digicam, /CMD=Set/);
+});
+
+test('applyConfiguredCameraSettingsBestEffort skips empty env and applies when adapter present', async () => {
+  assert.equal(hasAnyConfiguredCameraSettings({}), false);
+  assert.equal(hasAnyConfiguredCameraSettings({ DSLR_ISO: '400' }), true);
+
+  const skipped = await applyConfiguredCameraSettingsBestEffort({
+    dslrAdapter: null,
+    env: { DSLR_ISO: '400' },
+    reason: 'unit',
+  });
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.reason, 'no_adapter');
+
+  const empty = await applyConfiguredCameraSettingsBestEffort({
+    dslrAdapter: { applyCameraSettings: async () => ({ ok: true }) },
+    env: {},
+    reason: 'unit',
+  });
+  assert.equal(empty.skipped, true);
+  assert.equal(empty.reason, 'no_saved_settings');
+
+  let seen = null;
+  const applied = await applyConfiguredCameraSettingsBestEffort({
+    dslrAdapter: {
+      applyCameraSettings: async (values) => {
+        seen = values;
+        return { ok: true, results: { iso: { ok: true } } };
+      },
+    },
+    env: { DSLR_ISO: '400', DSLR_SHUTTER_SPEED: '1/125' },
+    reason: 'bridge_startup',
+  });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.skipped, false);
+  assert.equal(applied.reason, 'bridge_startup');
+  assert.equal(seen.iso, '400');
+  assert.equal(seen.shutterSpeed, '1/125');
 });
