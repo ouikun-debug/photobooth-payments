@@ -16,26 +16,27 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.41` releasing** | LobFon prep Gen Z cues; อัปเดตหลัง OTA |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **OTA `v1.2.41` (`941d369`)** | LobFon prep Gen Z cues; Central ยัง `1.2.39` จนกว่า deploy |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
 | **Automated Test Suite** | 🟢 **`v1.2.41`** | + prepCues Gen Z (107 tests) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.41` publishing** | prep cue เตรียมตัว~/มองกล้อง!/ยิ้ม! |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.41` (`ef4a43fc-…`)** | stable sha256 `36daafdc…`; prep cue Gen Z |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
 
-### 2026-12-09 — `v1.2.41` LobFon prep cue Gen Z (releasing OTA)
+### 2026-12-09 — `v1.2.41` LobFon prep cue Gen Z (OTA Live)
 **บทบาท:** UX/UI — หน้าจอดำก่อน Live View ไม่ให้รู้สึกเย็น/เหมือนนาฬิกา
-- **Copy:** `เตรียมตัว~` → `มองกล้อง!` → `ยิ้ม!` (+ hint สั้น ๆ) ใน [`prepCues.ts`](../web/kiosk/src/lobfon/prepCues.ts) / [`LobfonCountdown.tsx`](../web/kiosk/src/lobfon/LobfonCountdown.tsx)
-- **CSS:** pill `.lf-prep-cue` + pop animation (ยังเป็นจังหวะ 3 วินาทีเดิมใน App)
-- **ไม่แตะ:** นับถอยหลังรายช็อตใน CaptureStudio (ยังเป็นตัวเลขเพื่อจังหวะชัตเตอร์)
-- **Tests:** `tests/ui-architecture.test.mjs` (107 tests)
+- **OTA:** `id=ef4a43fc-14e8-4064-9a04-16ed2009a65e`, channel `stable`, commit `941d369`, sha256 `36daafdcbcaefbcb832a94f2f402156b46061b4b8429ea495f11a5cbf4e466b9`
+- **Copy:** `เตรียมตัว~` → `มองกล้อง!` → `ยิ้ม!` (+ hint) ใน `prepCues.ts` / `LobfonCountdown.tsx`
+- **CSS:** pill `.lf-prep-cue` + pop animation (จังหวะ 3 วิเดิม)
+- **ไม่แตะ:** นับถอยหลังรายช็อตใน CaptureStudio
+- **Tests:** 107 tests
 - **Database Migration:** ไม่มี
-- **Deploy:** Windows Booth OTA `v1.2.41`
+- **Central deploy:** ยังไม่รอบนี้
 
 ### 2026-12-09 — `v1.2.40` Native camera A→D scaffold (OTA Live)
 **บทบาท:** Senior Dev + Software Manager — วางโครงสร้างถึง Phase D โดยไม่ตัดตาข่าย digiCam
