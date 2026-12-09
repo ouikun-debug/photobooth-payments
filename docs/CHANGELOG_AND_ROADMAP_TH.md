@@ -16,17 +16,28 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **OTA `v1.2.41` (`941d369`)** | LobFon prep Gen Z cues; Central ยัง `1.2.39` จนกว่า deploy |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **OTA `v1.2.42` (กำลัง publish)** | Phase B MAID runtime; Central ยัง `1.2.39` จนกว่า deploy |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
-| **Automated Test Suite** | 🟢 **`v1.2.41`** | + prepCues Gen Z (107 tests) |
+| **Automated Test Suite** | 🟢 **`v1.2.42`** | 108 tests (+ Phase B maid probe gate) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.41` (`ef4a43fc-…`)** | stable sha256 `36daafdc…`; prep cue Gen Z |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.42` publishing** | Phase B MAID + digiCam fallback; soak ก่อน `MAID_RUNTIME=1` |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-09 — `v1.2.42` Phase B Nikon MAID runtime (OTA)
+**บทบาท:** Senior Dev + Software Manager — LV path จริงใน daemon โดยไม่ตัด digiCam
+- **`native/maid-core/`**: `PbMaidCore.dll` C ABI (`pb_maid_init` / LV JPEG / capture preview) ลิงก์ `Function.cpp`+`CallBack.cpp` จาก S-SDK บนบูธ (ไม่ vendor ใน git)
+- **`MaidCameraSession.cs`**: STA marshal, `nativeReady=true` เฉพาะเมื่อต่อกล้องได้; soft-fail เก็บ `/health` ไว้ให้ Bridge fallback digiCam
+- **Daemon**: `PB_CAMERA_BACKEND=maid` ใช้ PbMaidCore เมื่อมี DLL+`Type0003.md3`; ไม่มี → `NativeGatedSession`
+- **Smokes**: `scripts/smoke-nikon-maid-phase-a.ps1` + **`phase-b.ps1`**
+- **Gates**: `PB_CAMERA_MAID_RUNTIME` ยัง default OFF; `DIGICAM_FALLBACK=1`; capture full item acquire อาจยัง TODO → digiCam
+- **Tests:** 108 (`tests/camera-native-policy.test.mjs` Phase B probe)
+- **Database Migration:** ไม่มี
+- **Central deploy:** ไม่รอบนี้ (health ยัง `1.2.39`)
 
 ### 2026-12-09 — `v1.2.41` LobFon prep cue Gen Z (OTA Live)
 **บทบาท:** UX/UI — หน้าจอดำก่อน Live View ไม่ให้รู้สึกเย็น/เหมือนนาฬิกา
@@ -725,7 +736,9 @@
 - [x] **Headless `pb-camera-daemon` (Devices.dll) + digiCam `:5513` auto fallback**: zero WPF windows for Nikon/Canon; `S-SDKD5000` reference-only (`v1.2.38` local)
 - [x] **Native camera A→D scaffold (gated)**: `PB_CAMERA_BACKEND` + policy gates + Phase A smoke script; digiCam fallback default ON — LV port / hard-cut ยังไม่เปิด
 - [ ] **Phase A field smoke**: รัน `smoke-nikon-maid-phase-a.ps1` + Type0003 sample LV/capture บน Windows+D5000 จริง
-- [ ] **Phase B MAID LV/capture in daemon**: หลัง A PASS — ยังคง digiCam fallback
+- [x] **Phase B MAID LV code in daemon (local)**: `MaidCameraSession` + `PbMaidCore` — ยัง gated; รอ field soak + confirm commit/OTA
+- [ ] **Phase B field soak**: build maid-core บนบูธ + `/liveview.jpg` + capture; แล้วค่อย `PB_CAMERA_MAID_RUNTIME=1` (fallback ยัง ON)
+- [ ] **Phase B capture harden**: full MAID item/DRAM JPEG acquire (ตอนนี้ preview path / digiCam fallback)
 - [ ] **Phase C Nikon digiCam cut**: หลัง soak + `PB_CAMERA_MAID_RUNTIME=1` + hard-cut flags เฉพาะตู้ Nikon
 - [ ] **Phase D Canon EDSDK + cut**: licensed EDSDK + soak แล้วค่อยตัด digiCam ฝั่ง Canon
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ

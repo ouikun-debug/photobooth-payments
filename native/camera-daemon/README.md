@@ -7,7 +7,7 @@ Loopback HTTP daemon (`http://127.0.0.1:5514`) that drives USB DSLRs **without**
 | `PB_CAMERA_BACKEND` | Status | Notes |
 |---|---|---|
 | **`digicam_devices` (default)** | Production | Loads digiCam `CameraControl.Devices.dll` via reflection (Nikon MAID + Canon EDSDK inside DCC). **x86** build. |
-| **`maid`** | Gated scaffold (Phase B) | Loads `Type0003.md3` if `PB_MAID_DIR` set; **`nativeReady=false`** until Phase A smoke + LV/capture port. Bridge **ignores** until `PB_CAMERA_MAID_RUNTIME=1`. |
+| **`maid`** | Phase B runtime (gated) | When `PbMaidCore.dll` + `Type0003.md3` are in `PB_MAID_DIR` (see `native/maid-core/`), uses `MaidCameraSession` (STA LV JPEG). **`nativeReady=true` only after USB connect**. Bridge **ignores** until `PB_CAMERA_MAID_RUNTIME=1`. Missing DLL → `NativeGatedSession` (`nativeReady=false`). |
 | **`edsdk`** | Gated scaffold (Phase D) | Looks for EDSDK under `PB_EDSDK_DIR`; **`nativeReady=false`** until licensed SDK + soak. Bridge ignores until `PB_CAMERA_EDSDK_RUNTIME=1`. |
 
 **Strict cutover:** keep `PB_CAMERA_DIGICAM_FALLBACK=1` (default). Do **not** set `PB_CAMERA_ALLOW_HARD_CUT=1` with fallback `0` until the matching brand has field soak (Phase C Nikon / Phase D Canon). Webcam (`cameraMode=webrtc`) never uses this daemon.
@@ -47,19 +47,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\native\camera-daemon\build
 
 Produces `native/camera-daemon/bin/pb-camera-daemon.exe` (gitignored `*.exe`). The Windows OTA pack ships **sources + `build.ps1`**; bootstrap compiles on first use when an exe is missing.
 
-## Phase A smoke (Nikon D5000)
+## Phase A → B (Nikon D5000)
 
 On the booth PC (not macOS):
 
 ```powershell
+# Phase A: official Type0003 sample
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-nikon-maid-phase-a.ps1
+
+# Phase B: build thin C ABI + x64 daemon, then field LV
+powershell -NoProfile -ExecutionPolicy Bypass -File .\native\maid-core\build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\native\camera-daemon\build.ps1 -Platform x64
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-nikon-maid-phase-b.ps1
 ```
 
-Then run Nikon’s `Type0003_CtrlSample_Win` for enum / Live View / capture. Only after PASS: implement real MAID LV in-daemon and soak before `PB_CAMERA_MAID_RUNTIME=1`.
+Set `PB_CAMERA_BACKEND=maid` and `PB_MAID_DIR=...\native\maid-core\bin`. Keep `PB_CAMERA_DIGICAM_FALLBACK=1`. Only after LV soak: `PB_CAMERA_MAID_RUNTIME=1`. Full still-JPEG item acquire may still fall back to digiCam until hardened.
 
 ## Nikon `S-SDKD5000-011BF-ALLIN/`
 
-Reference / field validation only (MAID Type0003 docs + x64 samples). **Do not** redistribute in OTA without license review. Point `PB_MAID_DIR` at `Module\Win\Binary Files\x64` locally.
+Reference / compile input for `native/maid-core` (MAID Type0003 docs + x64 binaries). **Do not** redistribute in OTA without license review. After `maid-core\build.ps1`, point `PB_MAID_DIR` at `native\maid-core\bin` (contains `PbMaidCore.dll` + copied `Type0003.md3`).
 
 ## Nikon Image SDK `SDK-252/` (NkImg)
 

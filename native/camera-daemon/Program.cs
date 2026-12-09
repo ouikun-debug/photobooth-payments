@@ -47,9 +47,28 @@ namespace PbCameraDaemon
             if (backend == CameraBackendKind.Maid)
             {
                 string maidDir = CameraBackendConfig.ResolveMaidModuleDir(args);
-                worker = new NativeGatedSession(CameraBackendKind.Maid, maidDir);
-                Console.WriteLine(
-                    "pb-camera-daemon backend=maid (GATED — nativeReady=false until Phase A smoke + MAID LV port). digiCam fallback required.");
+                string resolved;
+                if (MaidCameraSession.TryResolveModuleDir(maidDir, out resolved) &&
+                    File.Exists(Path.Combine(resolved, "PbMaidCore.dll")))
+                {
+                    try
+                    {
+                        SetDllDirectory(resolved);
+                    }
+                    catch
+                    {
+                        // best-effort
+                    }
+                    worker = new MaidCameraSession(resolved, idleStopMs);
+                    Console.WriteLine(
+                        "pb-camera-daemon backend=maid via PbMaidCore.dll (" + resolved + "). Keep digiCam fallback until soak; set PB_CAMERA_MAID_RUNTIME=1 to prefer.");
+                }
+                else
+                {
+                    worker = new NativeGatedSession(CameraBackendKind.Maid, maidDir);
+                    Console.WriteLine(
+                        "pb-camera-daemon backend=maid GATED (build native/maid-core on booth; PbMaidCore.dll + Type0003.md3 required). digiCam fallback required.");
+                }
             }
             else if (backend == CameraBackendKind.Edsdk)
             {

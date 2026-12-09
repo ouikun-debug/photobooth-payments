@@ -54,7 +54,7 @@ Write-Host "  1. Camera SETUP → USB → PTP (MTP/Mass Storage will FAIL contro
 Write-Host "  2. Close digiCamControl / pb-camera-daemon / Imaging Edge (exclusive USB)."
 Write-Host "  3. Build+run Type0003_CtrlSample_Win — confirm: enum camera, Live View, capture JPEG."
 Write-Host "  4. Acceptance: LV usable (>= ~5 fps), shutter→JPEG within Bridge capture timeout."
-Write-Host "  5. Only then: port LV/capture into MaidCameraBackend; still keep digiCam fallback."
+Write-Host "  5. Then run Phase B: .\scripts\smoke-nikon-maid-phase-b.ps1 (+ build maid-core + daemon x64)."
 Write-Host "  6. Soak LobFon before PB_CAMERA_MAID_RUNTIME=1 and any DIGICAM_FALLBACK=0 (Phase C)."
 Write-Host ""
 
@@ -63,5 +63,5 @@ if ($fail -gt 0) {
   exit 1
 }
 
-Write-Host "Phase A automated prechecks: PASS — complete MANUAL steps 1–4 on hardware, then Phase B LV port." -ForegroundColor Green
+Write-Host "Phase A automated prechecks: PASS — complete MANUAL steps 1–4 on hardware, then Phase B." -ForegroundColor Green
 exit 0

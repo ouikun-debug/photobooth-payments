@@ -314,7 +314,7 @@ Remote SSH จาก Admin: one-liner `irm https://<domain>/ssh.ps1 | iex` (ร�
 
 | โฟลเดอร์ (local, gitignored) | บทบาท | ใช้ใน runtime? |
 |---|---|---|
-| `S-SDKD5000-011BF-ALLIN/` | Camera / MAID Type0003 (D5000/D90) | Phase A smoke + future `PB_CAMERA_BACKEND=maid` — **ยัง gated** (`nativeReady=false`); production ยังผ่าน digiCam `Devices.dll` |
+| `S-SDKD5000-011BF-ALLIN/` | Camera / MAID Type0003 (D5000/D90) | Compile input สำหรับ `native/maid-core` (`PbMaidCore.dll`); `PB_CAMERA_BACKEND=maid` + `MaidCameraSession` — Bridge ยัง gated จนกว่า `PB_CAMERA_MAID_RUNTIME=1` และ `nativeReady`; production default ยัง digiCam `Devices.dll` |
 | `SDK-252/` | Nikon **Image** SDK (NkImg / File Library — NEF/สี) | **ไม่ใช้** tether |
 | Canon EDSDK (นอก repo) | Phase D | ตั้ง `PB_EDSDK_DIR` เมื่อมี license — gated จน soak |
 

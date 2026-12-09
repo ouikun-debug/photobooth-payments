@@ -40,7 +40,7 @@ namespace PbCameraDaemon
             {
                 _modulePath = FindFile(_sdkDir, "Type0003.md3");
                 _gateReason =
-                    "maid_gated: Phase A field smoke on D5000 required; LV/capture port from Type0003 sample not enabled. Keep digiCam fallback (PB_CAMERA_DIGICAM_FALLBACK=1). Set PB_CAMERA_MAID_RUNTIME=1 only after soak.";
+                    "maid_gated: build native/maid-core (PbMaidCore.dll + Type0003.md3) then set PB_MAID_DIR. Keep digiCam fallback (PB_CAMERA_DIGICAM_FALLBACK=1). Set PB_CAMERA_MAID_RUNTIME=1 only after Phase B field soak.";
             }
             else
             {

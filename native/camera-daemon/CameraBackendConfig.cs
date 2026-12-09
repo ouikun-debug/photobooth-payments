@@ -65,10 +65,27 @@ namespace PbCameraDaemon
             if (!string.IsNullOrWhiteSpace(fromArg)) return fromArg.Trim();
             string fromEnv = Environment.GetEnvironmentVariable("PB_MAID_DIR");
             if (!string.IsNullOrWhiteSpace(fromEnv)) return fromEnv.Trim();
+
+            // Prefer Phase B build output (PbMaidCore.dll + Type0003.md3) beside the daemon.
+            string besideDaemon = Path.GetFullPath(
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory ?? "", "..", "maid-core", "bin"));
+            if (Directory.Exists(besideDaemon) &&
+                File.Exists(Path.Combine(besideDaemon, "PbMaidCore.dll")) &&
+                File.Exists(Path.Combine(besideDaemon, "Type0003.md3")))
+            {
+                return besideDaemon;
+            }
+
             // Local gitignored SDK tree (dev / booth sidecar — not packed into OTA by default).
             string repoHint = Environment.GetEnvironmentVariable("PB_REPO_ROOT");
             if (!string.IsNullOrWhiteSpace(repoHint))
             {
+                string maidBin = Path.Combine(repoHint.Trim(), "native", "maid-core", "bin");
+                if (Directory.Exists(maidBin) &&
+                    File.Exists(Path.Combine(maidBin, "PbMaidCore.dll")))
+                {
+                    return maidBin;
+                }
                 string candidate = Path.Combine(
                     repoHint.Trim(),
                     "S-SDKD5000-011BF-ALLIN",

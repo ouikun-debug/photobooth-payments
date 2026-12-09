@@ -111,3 +111,33 @@ test('probeHeadlessDaemon rejects gated maid health even when HTTP 200', async (
   assert.equal(probe.ok, false);
   assert.equal(probe.body?.backend, 'maid');
 });
+
+test('probeHeadlessDaemon accepts Phase B maid only with MAID_RUNTIME=1 and nativeReady', async () => {
+  const body = {
+    ok: true,
+    daemon: 'pb-camera-daemon',
+    backend: 'maid',
+    nativeReady: true,
+    phase: 'B_maid_runtime',
+    cutoverGate: 'digicam_fallback_required_until_field_soak',
+  };
+  const fetchImpl = async () => ({
+    ok: true,
+    async json() {
+      return body;
+    },
+  });
+
+  const blocked = await probeHeadlessDaemon('http://127.0.0.1:5514', {
+    fetchImpl,
+    policy: resolveNativeCameraPolicy({ PB_CAMERA_MAID_RUNTIME: '0' }),
+  });
+  assert.equal(blocked.ok, false);
+
+  const allowed = await probeHeadlessDaemon('http://127.0.0.1:5514', {
+    fetchImpl,
+    policy: resolveNativeCameraPolicy({ PB_CAMERA_MAID_RUNTIME: '1' }),
+  });
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.body?.nativeReady, true);
+});

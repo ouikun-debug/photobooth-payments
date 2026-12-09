@@ -44,6 +44,7 @@ $sources = @(
   (Join-Path $ScriptDir "ICameraSession.cs"),
   (Join-Path $ScriptDir "CameraBackendConfig.cs"),
   (Join-Path $ScriptDir "NativeGatedSession.cs"),
+  (Join-Path $ScriptDir "MaidCameraSession.cs"),
   (Join-Path $ScriptDir "Program.cs"),
   (Join-Path $ScriptDir "CameraWorker.cs"),
   (Join-Path $ScriptDir "LoopbackHttpServer.cs")
@@ -59,5 +60,6 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outExe)) {
 }
 
 Write-Host "Built: $outExe"
-Write-Host "Default backend=digicam_devices. Gated: PB_CAMERA_BACKEND=maid|edsdk (nativeReady=false until field soak)."
+Write-Host "Default backend=digicam_devices. maid needs x64 + native/maid-core PbMaidCore.dll; edsdk still gated."
+Write-Host "Bridge prefers maid only when PB_CAMERA_MAID_RUNTIME=1 and /health nativeReady=true."
 return $outExe

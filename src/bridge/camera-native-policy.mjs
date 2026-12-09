@@ -40,7 +40,7 @@ export function resolveNativeCameraPolicy(env = process.env) {
     hardCutAllowed: hardCutRequested && digicamFallback === false,
     phaseNotes: {
       A: 'smoke Type0003 sample on Windows+D5000',
-      B: 'maid scaffold in daemon; Bridge ignores unless MAID_RUNTIME=1 and nativeReady',
+      B: 'MaidCameraSession + PbMaidCore LV; Bridge ignores unless MAID_RUNTIME=1 and nativeReady',
       C: 'Nikon cut digiCam only after soak + DIGICAM_FALLBACK=0 + HARD_CUT',
       D: 'edsdk scaffold; Canon cut only after EDSDK_RUNTIME soak',
     },

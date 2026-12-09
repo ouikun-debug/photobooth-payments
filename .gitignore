@@ -15,6 +15,7 @@ dist/
 release/
 coverage/
 native/camera-daemon/bin/
+native/maid-core/bin/
 
 # Nikon Module SDK (MAID Type0003) — reference / field validation only; do NOT redistribute in OTA
 S-SDKD5000-011BF-ALLIN/
