@@ -16,12 +16,13 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.43` deploying** | BETWEEN TAKES theme + Central deploy รอบนี้ |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **`v1.2.43` (`c6afe90`)** | BETWEEN TAKES theme live on Central + OTA |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
 | **Automated Test Suite** | 🟢 **`v1.2.43`** | 110 tests (+ between-takes theme/assets) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.43` publishing** | BETWEEN TAKES theme + strip assets |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.43` (`ad51d23a-…`)** | stable sha256 `75c017ae…`; BETWEEN TAKES |
+| **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
 ---
