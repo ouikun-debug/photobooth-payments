@@ -16,12 +16,12 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.43`** / Booth OTA **`v1.2.44`** | Central ไม่ต้อง redeploy รอบนี้ (booth-native MAID only) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.43`** / Booth OTA **`v1.2.44` (`4409bfa`)** | Central ไม่ต้อง redeploy รอบนี้ (booth-native MAID only) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
 | **Automated Test Suite** | 🟢 **`v1.2.44`** | 111 tests (+ MAID capture-harden source contract) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.44` publishing** | Phase B MAID capture harden; digiCam fallback ยัง ON |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.44` (`5f6141ce-…`)** | stable sha256 `7e4411d4…`; MAID capture harden |
 | **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
@@ -29,8 +29,13 @@
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
 
+### 2026-12-09 — docs: mark `v1.2.44` Windows OTA published
+- **OTA Live:** `id=5f6141ce-0183-4cbb-997d-8e679f9ba770`, channel `stable`, commit `4409bfa`, sha256 `7e4411d450c0dcf48fed8c27adaecd377746763676aee82870311998c3e8c7df`
+- **Central:** ไม่ redeploy (ยัง `v1.2.43` / `c6afe90`)
+
 ### 2026-12-09 — `v1.2.44` Phase B capture harden (MAID item/DRAM JPEG)
 **บทบาท:** Senior Dev — ปิด `item acquire TODO` ใน `PbMaidCore` โดยไม่ hard-cut digiCam
+- **OTA:** `id=5f6141ce-0183-4cbb-997d-8e679f9ba770`, channel `stable`, commit `4409bfa`, sha256 `7e4411d450c0dcf48fed8c27adaecd377746763676aee82870311998c3e8c7df`
 - **`native/maid-core/pb_maid_api.cpp`**: หลัง `CapStart(Capture)` → poll Children → `AddChild` item → `DataProc`+`Acquire` (JPEG ในหน่วยความจำ) → fallback `CurrentPreviewID`+`GetPreviewImageNormal` (ตัด header 32 ไบต์) → `DeleteDramImage`
 - **Daemon health:** `phase=B_maid_capture_harden` ใน `MaidCameraSession`
 - **Smokes/tests:** `smoke-nikon-maid-phase-b.ps1` ตรวจ source contract; `tests/camera-native-policy.test.mjs` (+1 → 111)
@@ -38,7 +43,6 @@
 - **Docs:** `ARCHITECTURAL_DEBT_TH.md` (park refactor จนกว่ากล้องปิด)
 - **Database Migration:** ไม่มี
 - **Central deploy:** ไม่รอบนี้ (health ยัง `1.2.43`)
-- **OTA:** channel `stable` (รายละเอียดหลัง publish)
 
 ### 2026-12-09 — จดหนี้สถาปัตย์ไว้ทำหลังกล้อง (`ARCHITECTURAL_DEBT_TH.md`)
 **บทบาท:** Software Manager — park งาน refactor/เงิน/docs จนกว่างานกล้องปิด
