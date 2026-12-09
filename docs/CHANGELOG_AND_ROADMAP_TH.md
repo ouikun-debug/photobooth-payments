@@ -16,12 +16,12 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.43`** / Booth OTA **`v1.2.45` publishing** | Central ไม่ redeploy (booth field-kit only) |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.43`** / Booth OTA **`v1.2.45` (`66d52cc`)** | Central ไม่ redeploy (booth field-kit only) |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
 | **Automated Test Suite** | 🟢 **`v1.2.45`** | 112 tests (+ field soak kit contract) |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.45` publishing** | field soak kit + maid-core in pack |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.45` (`46108aaa-…`)** | stable sha256 `94c2cbdb…`; field soak kit |
 | **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
@@ -29,8 +29,13 @@
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
 
+### 2026-12-09 — docs: mark `v1.2.45` Windows OTA published
+- **OTA Live:** `id=46108aaa-1988-4d70-bf28-52cc7f35836e`, channel `stable`, commit `66d52cc`, sha256 `94c2cbdbc9b39aa333845dd1032138fbb81d2ebd95ff767a8d6de0dad3fac405`
+- **Central:** ไม่ redeploy (ยัง `v1.2.43`)
+
 ### 2026-12-09 — `v1.2.45` Phase A/B field soak kit (one-shot script + OTA pack)
 **บทบาท:** Software Manager + Senior Dev — ปิดช่องว่าง “รันบนบูธยังไง” โดยไม่ hard-cut digiCam
+- **OTA:** `id=46108aaa-1988-4d70-bf28-52cc7f35836e`, channel `stable`, commit `66d52cc`, sha256 `94c2cbdbc9b39aa333845dd1032138fbb81d2ebd95ff767a8d6de0dad3fac405`
 - **ใหม่:** `scripts/smoke-nikon-maid-field-soak.ps1` (`-Build` / `-StartDaemon` / `-Live` / `-WriteEnvMaidBackend`) — ห้ามเปิด hard-cut; RUNTIME คง 0 จนกว่าจะแก้ `.env.agent` เองหลัง PASS
 - **Evidence:** `data/bridge/maid-soak-report.json`
 - **OTA pack:** รวม smoke A/B/field-soak + `native/maid-core` sources (ไม่ใส่ Nikon `.md3`/DLL จาก S-SDK)
@@ -38,7 +43,6 @@
 - **Tests:** 112 (+ field-kit contract)
 - **Database Migration:** ไม่มี
 - **Central deploy:** ไม่รอบนี้
-- **OTA:** channel `stable` (รายละเอียดหลัง publish)
 
 ### 2026-12-09 — docs: mark `v1.2.44` Windows OTA published
 - **OTA Live:** `id=5f6141ce-0183-4cbb-997d-8e679f9ba770`, channel `stable`, commit `4409bfa`, sha256 `7e4411d450c0dcf48fed8c27adaecd377746763676aee82870311998c3e8c7df`
