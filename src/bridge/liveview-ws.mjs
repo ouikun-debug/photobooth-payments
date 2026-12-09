@@ -46,7 +46,10 @@ function isLoopbackRemoteAddress(addr) {
  * Drops intermediate frames whenever the socket has queued bytes (`writableLength > 0`)
  * so display latency stays locked to a single frame with zero stutter/queue buildup.
  */
-export function attachLiveViewWebSocket(server, { getDslrAdapter, pathPrefix = '/ws/camera/liveview' }) {
+export function attachLiveViewWebSocket(
+  server,
+  { getDslrAdapter, beforeSubscribe = null, pathPrefix = '/ws/camera/liveview' },
+) {
   const activeSockets = new Set();
 
   function onUpgrade(req, socket) {
@@ -110,20 +113,33 @@ export function attachLiveViewWebSocket(server, { getDslrAdapter, pathPrefix = '
 
     let closed = false;
     let droppedFrames = 0;
+    let unsubscribe = () => {};
 
-    const unsubscribe = adapter.subscribeLiveView((jpegBuffer) => {
-      if (closed || socket.destroyed || !socket.writable) return;
-      // Backpressure drop-oldest: never queue frames behind an un-flushed TCP write
-      if (socket.writableLength > 0) {
-        droppedFrames += 1;
-        return;
-      }
-      try {
-        socket.write(encodeWsBinaryFrame(jpegBuffer));
-      } catch {
-        cleanup();
-      }
-    });
+    const startFanout = () => {
+      if (closed || socket.destroyed) return;
+      unsubscribe = adapter.subscribeLiveView((jpegBuffer) => {
+        if (closed || socket.destroyed || !socket.writable) return;
+        // Backpressure drop-oldest: never queue frames behind an un-flushed TCP write
+        if (socket.writableLength > 0) {
+          droppedFrames += 1;
+          return;
+        }
+        try {
+          socket.write(encodeWsBinaryFrame(jpegBuffer));
+        } catch {
+          cleanup();
+        }
+      });
+    };
+
+    if (typeof beforeSubscribe === 'function') {
+      Promise.resolve()
+        .then(() => beforeSubscribe())
+        .catch(() => {})
+        .finally(() => startFanout());
+    } else {
+      startFanout();
+    }
 
     const pingTimer = setInterval(() => {
       if (closed || socket.destroyed) return;

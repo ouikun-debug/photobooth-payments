@@ -931,6 +931,7 @@ test('createPreferredDslrAdapter auto re-probes: upgrades digicam→headless and
     headless = await startMockHeadlessDaemon();
     // Rebuild preferred adapter against the live headless URL (simulates daemon appearing after Bridge boot).
     adapter.destroy();
+    const providerChanges = [];
     const adapter2 = createPreferredDslrAdapter({
       dslrProvider: 'auto',
       dslrHeadlessUrl: headless.url,
@@ -939,15 +940,20 @@ test('createPreferredDslrAdapter auto re-probes: upgrades digicam→headless and
       providerProbeCacheMsHeadless: 0,
       minFrameIntervalMs: 20,
       idleHideMs: 400,
+      onProviderChange: (info) => providerChanges.push(info),
     });
     try {
       assert.equal((await adapter2.checkReady()).dslrProvider, 'headless');
+      // First selection is null → headless — must not notify (startup retries own that path).
+      assert.equal(providerChanges.length, 0);
 
       await headless.close();
       headless = null;
       const afterDeath = await adapter2.checkReady();
       assert.equal(afterDeath.dslrProvider, 'digicamcontrol');
       assert.equal(adapter2.getProvider(), 'digicamcontrol');
+      assert.equal(providerChanges.length, 1);
+      assert.deepEqual(providerChanges[0], { previous: 'headless', next: 'digicamcontrol' });
     } finally {
       adapter2.destroy();
     }

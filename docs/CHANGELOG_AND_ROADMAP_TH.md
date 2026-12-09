@@ -16,18 +16,28 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.49` (`e92de3a`)** / Booth OTA **`v1.2.49`** | apply DSLR_* on Bridge start |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.50` pending deploy** | exposure retry + provider-switch + session preflight |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
-| **Automated Test Suite** | 🟢 **`v1.2.49`** | + applyConfiguredCameraSettingsBestEffort |
+| **Automated Test Suite** | 🟢 **`v1.2.50`** | + ensureSessionApply / lastApply |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟢 **`v1.2.49` (`07279fa5-…`)** | stable sha256 `ce3a4f73…`; exposure apply-on-boot |
+| **Windows Booth OTA Release** | 🟡 **`v1.2.50` pending publish** | exposure reliability |
 | **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
 ---
 
 ## 2. ประวัติการแก้ไข (Change History / Changelog)
+
+### 2026-12-09 — `v1.2.50` Exposure apply retry + provider-switch + session preflight
+**บทบาท:** Senior Dev + UX — ปิดช่องว่าง one-shot 4.5s, failover หัวกล้อง, และรีเซ็ตค่าระหว่างรอบแขก (ยังไม่ hard-cut digiCam)
+- **`createCameraSettingsApplyScheduler`:** retry 4.5s→12s→25s→45s→60s; debounce re-apply หลัง digiCam↔headless; `ensureSessionApply` ก่อน LV/capture ครั้งแรกของรอบ
+- **`createPreferredDslrAdapter`:** `onProviderChange` เมื่อสลับ provider จริง
+- **Bridge:** mark session ตอนสร้าง/start ออเดอร์; MJPEG + WS `beforeSubscribe` + `POST /api/camera/capture`
+- **API/UI:** `lastApply` บน `GET|PUT /api/local/camera/settings` + แจ้ง drift ใน Local Setup
+- **Tests:** scheduler + session once-per-window + provider-change hook
+- **Database Migration:** ไม่มี
+- **Central / OTA:** กำลัง deploy + publish `v1.2.50`
 
 ### 2026-12-09 — `v1.2.49` Apply saved DSLR exposure on Bridge start
 **บทบาท:** UX/UI + Senior Dev — ค่า Local Setup ไม่หายหลังรีบูตตู้ (ยังไม่ hard-cut digiCam)
@@ -855,6 +865,7 @@
 - [x] **Phase B capture harden (code)**: full MAID item/DRAM JPEG acquire + preview fallback ใน `pb_maid_api.cpp` (field soak ยังค้าง)
 - [x] **Diagnostics SSOT (code)**: scorecard/Doctor/heartbeat/Admin+Local Setup แสดง `dslrProvider` headless :5514 vs digiCam :5513 (ไม่ hard-cut)
 - [x] **Local Setup DSLR exposure apply-on-boot (`v1.2.49`)**: `applyConfiguredCameraSettingsBestEffort` ~4.5s หลัง Bridge listen
+- [x] **Exposure apply retry + provider-switch + session preflight (`v1.2.50`)**: scheduler + `onProviderChange` + `ensureSessionApply` + Local Setup `lastApply`/drift
 - [ ] **Phase C Nikon digiCam cut**: หลัง soak + `PB_CAMERA_MAID_RUNTIME=1` + hard-cut flags เฉพาะตู้ Nikon
 - [ ] **Phase D Canon EDSDK + cut**: licensed EDSDK + soak แล้วค่อยตัด digiCam ฝั่ง Canon
 - [x] **Admin lobfon brand skin (1a)**: สี/ฟอนต์/topbar/tabs/ปุ่ม — ไม่ redesign โครงสร้างแท็บ

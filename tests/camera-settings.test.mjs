@@ -5,6 +5,7 @@ import {
   CAMERA_SETTING_FIELDS,
   applyConfiguredCameraSettingsBestEffort,
   buildCameraSettingsPatchFromBody,
+  createCameraSettingsApplyScheduler,
   hasAnyConfiguredCameraSettings,
   mergeOptions,
   normalizePropertyValue,
@@ -86,12 +87,20 @@ test('LocalSetupModal wires camera settings panel + bridge routes exist', () => 
   assert.match(modal, /ปรับแสงกล้อง DSLR/);
   assert.match(modal, /\/api\/local\/camera\/settings/);
   assert.match(modal, /handleApplyCameraSettings/);
+  assert.match(modal, /lastApply/);
+  assert.match(modal, /ค่าที่บันทึก ≠ ค่าบนกล้อง/);
   assert.match(bridge, /\/api\/local\/camera\/settings/);
-  assert.match(bridge, /applyConfiguredCameraSettingsBestEffort/);
-  assert.match(bridge, /bridge_startup/);
+  assert.match(bridge, /createCameraSettingsApplyScheduler/);
+  assert.match(bridge, /scheduleStartupRetries/);
+  assert.match(bridge, /ensureSessionApply|ensureCameraSettingsForSession/);
+  assert.match(bridge, /markSessionNeedsApply/);
+  assert.match(bridge, /lastApply/);
   assert.match(digicam, /getCameraSettings/);
   assert.match(digicam, /applyCameraSettings/);
+  assert.match(digicam, /onProviderChange/);
   assert.match(digicam, /CMD=Set/);
+  const liveWs = fs.readFileSync(path.resolve('src/bridge/liveview-ws.mjs'), 'utf8');
+  assert.match(liveWs, /beforeSubscribe/);
 });
 
 test('applyConfiguredCameraSettingsBestEffort skips empty env and applies when adapter present', async () => {
@@ -130,4 +139,166 @@ test('applyConfiguredCameraSettingsBestEffort skips empty env and applies when a
   assert.equal(applied.reason, 'bridge_startup');
   assert.equal(seen.iso, '400');
   assert.equal(seen.shutterSpeed, '1/125');
+});
+
+test('camera settings apply scheduler retries until success then stops', async () => {
+  const timers = [];
+  const setTimeoutFn = (fn, ms) => {
+    const handle = { ms, fn, cleared: false };
+    timers.push(handle);
+    return handle;
+  };
+  const clearTimeoutFn = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+
+  let attempts = 0;
+  const scheduler = createCameraSettingsApplyScheduler({
+    delaysMs: [10, 20, 30],
+    providerDebounceMs: 5,
+    setTimeoutFn,
+    clearTimeoutFn,
+    now: () => 1_700_000_000_000,
+    applyFn: async () => {
+      attempts += 1;
+      return {
+        ok: attempts >= 2,
+        skipped: false,
+        reason: 'bridge_startup',
+        values: { iso: '400' },
+        apply: { ok: attempts >= 2 },
+      };
+    },
+  });
+
+  const outcomes = [];
+  scheduler.scheduleStartupRetries({
+    getAdapter: () => ({ getProvider: () => 'digicamcontrol' }),
+    getEnv: () => ({ DSLR_ISO: '400' }),
+    onResult: (o) => outcomes.push(o),
+  });
+  assert.equal(timers.length, 3);
+
+  await timers[0].fn();
+  assert.equal(attempts, 1);
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].result.ok, false);
+  assert.equal(outcomes[0].snapshot.attempt, 1);
+
+  await timers[1].fn();
+  assert.equal(attempts, 2);
+  assert.equal(outcomes[1].result.ok, true);
+  assert.equal(scheduler.getLastApply()?.ok, true);
+
+  await timers[2].fn();
+  assert.equal(attempts, 2, 'third delay must not re-apply after success');
+  scheduler.stop();
+});
+
+test('camera settings apply scheduler re-applies after provider switch (debounced)', async () => {
+  const timers = [];
+  const setTimeoutFn = (fn, ms) => {
+    const handle = { ms, fn, cleared: false };
+    timers.push(handle);
+    return handle;
+  };
+  const clearTimeoutFn = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+
+  let applies = 0;
+  const scheduler = createCameraSettingsApplyScheduler({
+    delaysMs: [],
+    providerDebounceMs: 15,
+    setTimeoutFn,
+    clearTimeoutFn,
+    now: () => 1_700_000_000_100,
+    applyFn: async ({ reason }) => {
+      applies += 1;
+      return {
+        ok: true,
+        skipped: false,
+        reason,
+        values: { iso: '400' },
+        apply: { ok: true },
+      };
+    },
+  });
+
+  const outcomes = [];
+  scheduler.notifyProviderChanged({
+    previous: 'digicamcontrol',
+    next: 'headless',
+    getAdapter: () => ({ getProvider: () => 'headless' }),
+    getEnv: () => ({ DSLR_ISO: '400' }),
+    onResult: (o) => outcomes.push(o),
+  });
+  assert.equal(applies, 0);
+  const debounce = timers.find((t) => t.ms === 15);
+  assert.ok(debounce);
+  await debounce.fn();
+  assert.equal(applies, 1);
+  assert.equal(outcomes[0].result.reason, 'provider_switch');
+  assert.equal(scheduler.getLastApply()?.provider, 'headless');
+
+  scheduler.notifyProviderChanged({
+    previous: null,
+    next: 'headless',
+    getAdapter: () => ({ getProvider: () => 'headless' }),
+    getEnv: () => ({ DSLR_ISO: '400' }),
+    onResult: (o) => outcomes.push(o),
+  });
+  assert.equal(applies, 1, 'first selection must not re-apply');
+  scheduler.stop();
+});
+
+test('ensureSessionApply runs once per guest window then skips until markSessionNeedsApply', async () => {
+  let applies = 0;
+  const scheduler = createCameraSettingsApplyScheduler({
+    delaysMs: [],
+    providerDebounceMs: 0,
+    now: () => 1_700_000_000_200,
+    applyFn: async ({ reason }) => {
+      applies += 1;
+      return {
+        ok: true,
+        skipped: false,
+        reason,
+        values: { iso: '400' },
+        apply: { ok: true },
+      };
+    },
+  });
+
+  const adapter = { getProvider: () => 'digicamcontrol' };
+  const env = { DSLR_ISO: '400' };
+
+  const first = await scheduler.ensureSessionApply({
+    getAdapter: () => adapter,
+    getEnv: () => env,
+    reason: 'session_capture',
+  });
+  assert.equal(first.result.ok, true);
+  assert.equal(first.result.reason, 'session_capture');
+  assert.equal(applies, 1);
+
+  const second = await scheduler.ensureSessionApply({
+    getAdapter: () => adapter,
+    getEnv: () => env,
+    reason: 'session_capture',
+  });
+  assert.equal(second.result.skipped, true);
+  assert.equal(second.result.reason, 'already_applied_this_session');
+  assert.equal(applies, 1);
+
+  scheduler.markSessionNeedsApply();
+  const third = await scheduler.ensureSessionApply({
+    getAdapter: () => adapter,
+    getEnv: () => env,
+    reason: 'session_liveview',
+  });
+  assert.equal(third.result.ok, true);
+  assert.equal(third.result.reason, 'session_liveview');
+  assert.equal(applies, 2);
+  scheduler.stop();
 });

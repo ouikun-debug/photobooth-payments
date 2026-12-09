@@ -141,6 +141,16 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
     transport?: string | null;
     provider?: string | null;
     error?: string | null;
+    lastApply?: {
+      at?: string | null;
+      ok?: boolean;
+      skipped?: boolean;
+      reason?: string | null;
+      attempt?: number | null;
+      provider?: string | null;
+      error?: string | null;
+    } | null;
+    driftCount?: number;
   } | null>(null);
   const [cameraSettingsBusy, setCameraSettingsBusy] = useState(false);
   const [showDslrLiveTest, setShowDslrLiveTest] = useState(false);
@@ -302,14 +312,31 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
           exposureComp?: string;
           whiteBalance?: string;
         };
+        lastApply?: {
+          at?: string | null;
+          ok?: boolean;
+          skipped?: boolean;
+          reason?: string | null;
+          attempt?: number | null;
+          provider?: string | null;
+          error?: string | null;
+        } | null;
       }>('/api/local/camera/settings', tok);
+      const fields = Array.isArray(res.fields) ? res.fields : [];
+      const driftCount = fields.filter((f) => {
+        const saved = String(f.saved || '').trim();
+        const current = String(f.current || '').trim();
+        return Boolean(saved && current && saved !== current);
+      }).length;
       setCameraSettingsMeta({
         supported: Boolean(res.supported),
         transport: res.transport,
         provider: res.provider,
         error: res.error,
+        lastApply: res.lastApply || null,
+        driftCount,
       });
-      setCameraSettingFields(Array.isArray(res.fields) ? res.fields : []);
+      setCameraSettingFields(fields);
       if (res.saved) {
         if (res.saved.iso) setDslrIso(res.saved.iso);
         if (res.saved.shutterSpeed) setDslrShutterSpeed(res.saved.shutterSpeed);
@@ -317,7 +344,7 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
         if (res.saved.exposureComp) setDslrExposureComp(res.saved.exposureComp);
         if (res.saved.whiteBalance) setDslrWhiteBalance(res.saved.whiteBalance);
       }
-      for (const f of res.fields || []) {
+      for (const f of fields) {
         const cur = f.current || f.saved || '';
         if (!cur) continue;
         if (f.key === 'iso') setDslrIso(cur);
@@ -1037,6 +1064,28 @@ export function LocalSetupModal({ open, onClose, onSaved }: Props) {
                       ยังอ่านค่าจากกล้องไม่ได้ตอนนี้
                       {cameraSettingsMeta.error ? ` (${cameraSettingsMeta.error})` : ''} —
                       ยังเลือกค่าสำรองและบันทึกได้ แล้วลองส่งใหม่เมื่อ USB พร้อม
+                    </div>
+                  )}
+                  {cameraSettingsMeta?.lastApply && !cameraSettingsMeta.lastApply.skipped && (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: cameraSettingsMeta.lastApply.ok ? '#86efac' : '#fbbf24',
+                        marginBottom: 8,
+                      }}
+                    >
+                      ผลส่งค่าล่าสุด: {cameraSettingsMeta.lastApply.ok ? 'สำเร็จ' : 'ยังไม่ติด'}
+                      {cameraSettingsMeta.lastApply.reason ? ` · ${cameraSettingsMeta.lastApply.reason}` : ''}
+                      {cameraSettingsMeta.lastApply.attempt
+                        ? ` · ครั้งที่ ${cameraSettingsMeta.lastApply.attempt}`
+                        : ''}
+                      {cameraSettingsMeta.lastApply.error ? ` · ${cameraSettingsMeta.lastApply.error}` : ''}
+                    </div>
+                  )}
+                  {(cameraSettingsMeta?.driftCount || 0) > 0 && (
+                    <div style={{ fontSize: 12, color: '#fcd34d', marginBottom: 8 }}>
+                      ค่าที่บันทึก ≠ ค่าบนกล้อง {cameraSettingsMeta?.driftCount} ช่อง — กด «ส่งค่าไปกล้อง + บันทึก» หรือรอ
+                      Bridge retry หลังสตาร์ท/สลับหัวกล้อง
                     </div>
                   )}
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>

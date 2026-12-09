@@ -6,7 +6,7 @@ import express from 'express';
 import { assertSafeCentralUrl, createCentralClient } from './central-client.mjs';
 import { createPreferredDslrAdapter } from './camera-dslr.mjs';
 import {
-  applyConfiguredCameraSettingsBestEffort,
+  createCameraSettingsApplyScheduler,
   fieldByKey,
   mergeOptions,
   readConfiguredCameraSettings,
@@ -75,6 +75,49 @@ let hardwareDiag = null;
 let cfTunnel = null;
 let lastCfConfigKey = '';
 
+function emitCameraSettingsApplyTelemetry(outcome) {
+  const result = outcome?.result;
+  if (!result || result.skipped) return;
+  telemetry.record({
+    category: 'camera',
+    severity: result.ok ? 'info' : 'warn',
+    code: result.ok ? 'camera_settings_applied' : 'camera_settings_apply_failed',
+    message: result.ok
+      ? `Applied saved DSLR exposure (${result.reason || 'manual'})`
+      : `Could not apply saved DSLR exposure (${result.reason || 'manual'}): ${
+          result.error || result.apply?.error || 'failed'
+        }`,
+    metadata: {
+      reason: result.reason,
+      attempt: outcome.snapshot?.attempt ?? null,
+      provider: outcome.snapshot?.provider ?? null,
+      values: result.values,
+      apply: result.apply || null,
+    },
+  });
+}
+
+const cameraSettingsApply = createCameraSettingsApplyScheduler();
+
+function wireCameraSettingsProviderHook(previous, next) {
+  cameraSettingsApply.notifyProviderChanged({
+    previous,
+    next,
+    getAdapter: () => dslrAdapter,
+    getEnv: () => runtimeEnv,
+    onResult: emitCameraSettingsApplyTelemetry,
+  });
+}
+
+function ensureCameraSettingsForSession(reason = 'session_preflight') {
+  return cameraSettingsApply.ensureSessionApply({
+    getAdapter: () => dslrAdapter,
+    getEnv: () => runtimeEnv,
+    reason,
+    onResult: emitCameraSettingsApplyTelemetry,
+  });
+}
+
 function cfConfigKey(envObj) {
   return JSON.stringify([
     envObj.CF_TUNNEL_AUTO !== 'false',
@@ -133,12 +176,14 @@ function reloadRuntimeAdapters(envObj) {
       dslrCaptureDir: envObj.DSLR_CAPTURE_DIR || '',
       dslrCaptureCmd: envObj.DSLR_CAPTURE_CMD || '',
       dslrCaptureMode: envObj.DSLR_CAPTURE_MODE || 'Capture',
+      onProviderChange: ({ previous, next }) => wireCameraSettingsProviderHook(previous, next),
     });
   } catch (err) {
     console.error('DSLR adapter config warning:', err.message);
     dslrAdapter = createPreferredDslrAdapter({
       dslrProvider: 'digicamcontrol',
       dslrApiUrl: 'http://127.0.0.1:5513',
+      onProviderChange: ({ previous, next }) => wireCameraSettingsProviderHook(previous, next),
     });
   }
   hardwareDiag = createHardwareDiagnostics({ dslrAdapter, printer });
@@ -943,6 +988,7 @@ app.get('/api/local/camera/settings', requireSetupUnlock, async (_req, res) => {
       error: live.error || null,
       saved,
       fields,
+      lastApply: cameraSettingsApply.getLastApply(),
     });
   } catch (err) {
     return res.status(500).json({ ok: false, supported: false, error: err.message, fields: [] });
@@ -982,6 +1028,17 @@ app.put('/api/local/camera/settings', requireSetupUnlock, async (req, res) => {
         if (body[key] !== undefined) values[key] = String(body[key] || '').trim();
       }
       applyResult = await dslrAdapter.applyCameraSettings(values);
+      cameraSettingsApply.recordManualApply(
+        {
+          ok: Boolean(applyResult?.ok),
+          skipped: false,
+          reason: 'manual',
+          values,
+          apply: applyResult,
+          error: applyResult?.error || null,
+        },
+        typeof dslrAdapter.getProvider === 'function' ? dslrAdapter.getProvider() : null,
+      );
     }
 
     return res.json({
@@ -989,6 +1046,7 @@ app.put('/api/local/camera/settings', requireSetupUnlock, async (req, res) => {
       persisted: persist,
       config: envStore.toPublicConfig(savedEnv),
       apply: applyResult,
+      lastApply: cameraSettingsApply.getLastApply(),
     });
   } catch (err) {
     return res.status(err.status || 500).json({ ok: false, error: err.message });
@@ -1342,6 +1400,7 @@ app.post('/api/orders', async (req, res) => {
     });
     activeOrderId = data.orderId;
     activeOrderStartedAt = Date.now();
+    cameraSettingsApply.markSessionNeedsApply();
     touchKioskActivity();
     return res.status(201).json(data);
   } catch (err) {
@@ -1388,6 +1447,7 @@ app.post('/api/orders/:orderId/start', async (req, res) => {
     );
     activeOrderId = req.params.orderId;
     activeOrderStartedAt = Date.now();
+    cameraSettingsApply.markSessionNeedsApply();
     touchKioskActivity();
     return res.json(data);
   } catch (err) {
@@ -1444,7 +1504,7 @@ app.post('/api/orders/:orderId/status', async (req, res) => {
 });
 
 // Real-time DSLR Live View MJPEG fallback (loopback only; primary low-latency transport is /ws/camera/liveview)
-app.get('/api/camera/liveview.mjpg', (req, res) => {
+app.get('/api/camera/liveview.mjpg', async (req, res) => {
   res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
   res.setHeader('Pragma', 'no-cache');
@@ -1456,6 +1516,12 @@ app.get('/api/camera/liveview.mjpg', (req, res) => {
     // ignore
   }
   res.flushHeaders?.();
+
+  try {
+    await ensureCameraSettingsForSession('session_liveview');
+  } catch {
+    // never block Live View on exposure apply
+  }
 
   let closed = false;
   const unsubscribe = dslrAdapter.subscribeLiveView((jpegBuffer) => {
@@ -1503,6 +1569,11 @@ app.post('/api/camera/liveview/stop', async (_req, res) => {
 app.post('/api/camera/capture', async (_req, res) => {
   touchKioskActivity();
   try {
+    try {
+      await ensureCameraSettingsForSession('session_capture');
+    } catch {
+      // never block shutter on exposure apply
+    }
     const result = await dslrAdapter.capturePhoto();
     return res.json(result);
   } catch (err) {
@@ -1964,34 +2035,15 @@ const server = app.listen(port, '127.0.0.1', () => {
         .catch(() => {});
     }
   }, 2500).unref();
-  // Re-apply Local Setup exposure (DSLR_*) after digiCam/daemon usually come up with Start-PhotoBooth.
-  setTimeout(() => {
-    if (stopped) return;
-    void applyConfiguredCameraSettingsBestEffort({
-      dslrAdapter,
-      env: runtimeEnv,
-      reason: 'bridge_startup',
-    })
-      .then((result) => {
-        if (stopped || result.skipped) return;
-        telemetry.record({
-          category: 'camera',
-          severity: result.ok ? 'info' : 'warn',
-          code: result.ok ? 'camera_settings_applied' : 'camera_settings_apply_failed',
-          message: result.ok
-            ? 'Applied saved DSLR exposure from .env.agent on Bridge start'
-            : `Could not apply saved DSLR exposure on start: ${
-                result.error || result.apply?.error || 'failed'
-              }`,
-          metadata: {
-            reason: result.reason,
-            values: result.values,
-            apply: result.apply || null,
-          },
-        });
-      })
-      .catch(() => {});
-  }, 4500).unref();
+  // Re-apply Local Setup exposure (DSLR_*) with retries — digiCam/daemon may still be warming.
+  cameraSettingsApply.scheduleStartupRetries({
+    getAdapter: () => dslrAdapter,
+    getEnv: () => runtimeEnv,
+    onResult: (outcome) => {
+      if (stopped) return;
+      emitCameraSettingsApplyTelemetry(outcome);
+    },
+  });
   setTimeout(() => {
     if (!stopped && centralClient) checkOtaManifest();
   }, 5000).unref();
@@ -1999,11 +2051,13 @@ const server = app.listen(port, '127.0.0.1', () => {
 
 const liveViewWs = attachLiveViewWebSocket(server, {
   getDslrAdapter: () => dslrAdapter,
+  beforeSubscribe: () => ensureCameraSettingsForSession('session_liveview_ws'),
 });
 
 function shutdown(signal) {
   if (stopped) return;
   stopped = true;
+  cameraSettingsApply.stop();
   clearInterval(heartbeatTimer);
   clearInterval(otaCheckTimer);
   clearInterval(hardwareScanTimer);

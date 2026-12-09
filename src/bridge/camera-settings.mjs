@@ -158,6 +158,245 @@ export async function applyConfiguredCameraSettingsBestEffort({
   }
 }
 
+/** Absolute delays from Bridge listen (ms). Covers digiCam warm-up and daemon /health ~12s. */
+export const DEFAULT_CAMERA_SETTINGS_STARTUP_DELAYS_MS = [4500, 12000, 25000, 45000, 60000];
+
+/**
+ * Retries saved DSLR_* apply on boot + re-applies after digiCam↔headless provider switches.
+ * Keeps an in-memory lastApply snapshot for Local Setup / telemetry.
+ */
+export function createCameraSettingsApplyScheduler({
+  delaysMs = DEFAULT_CAMERA_SETTINGS_STARTUP_DELAYS_MS,
+  providerDebounceMs = 5000,
+  applyFn = applyConfiguredCameraSettingsBestEffort,
+  now = () => Date.now(),
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+} = {}) {
+  let lastApply = null;
+  let stopped = false;
+  let startupSucceeded = false;
+  let sessionNeedsApply = true;
+  let startupTimers = [];
+  let providerDebounceTimer = null;
+  let applyChain = Promise.resolve();
+
+  function snapshotFromResult(result, { attempt = null, provider = null } = {}) {
+    lastApply = {
+      at: new Date(now()).toISOString(),
+      ok: Boolean(result?.ok),
+      skipped: Boolean(result?.skipped),
+      reason: result?.reason || null,
+      attempt: attempt == null ? null : Number(attempt),
+      provider: provider || null,
+      error: result?.error || result?.apply?.error || null,
+      values: result?.values || null,
+    };
+    return lastApply;
+  }
+
+  function getLastApply() {
+    return lastApply;
+  }
+
+  function recordManualApply(result, provider = null) {
+    const snap = snapshotFromResult(result, { attempt: null, provider });
+    if (result?.ok && !result?.skipped) {
+      sessionNeedsApply = false;
+    }
+    return snap;
+  }
+
+  /** Request another one-shot apply before the next Live View / capture (new guest, welcome, etc.). */
+  function markSessionNeedsApply() {
+    sessionNeedsApply = true;
+  }
+
+  function clearStartupTimers() {
+    for (const id of startupTimers) clearTimeoutFn(id);
+    startupTimers = [];
+  }
+
+  function stop() {
+    stopped = true;
+    clearStartupTimers();
+    if (providerDebounceTimer != null) {
+      clearTimeoutFn(providerDebounceTimer);
+      providerDebounceTimer = null;
+    }
+  }
+
+  function enqueue(job) {
+    applyChain = applyChain.then(job, job);
+    return applyChain;
+  }
+
+  async function runOnce({ getAdapter, getEnv, reason, attempt }) {
+    if (stopped) return null;
+    const dslrAdapter = typeof getAdapter === 'function' ? getAdapter() : getAdapter;
+    const env = typeof getEnv === 'function' ? getEnv() : getEnv;
+    const result = await applyFn({ dslrAdapter, env, reason });
+    const provider = typeof dslrAdapter?.getProvider === 'function' ? dslrAdapter.getProvider() : null;
+    const snapshot = snapshotFromResult(result, { attempt, provider });
+    if (result.ok && !result.skipped) {
+      startupSucceeded = true;
+      sessionNeedsApply = false;
+    }
+    return { result, snapshot };
+  }
+
+  /**
+   * One-shot apply before first LV/capture in a guest window.
+   * Skips when nothing saved or already applied since the last markSessionNeedsApply().
+   */
+  function ensureSessionApply({ getAdapter, getEnv, onResult, reason = 'session_preflight' } = {}) {
+    if (stopped) return Promise.resolve(null);
+    return enqueue(async () => {
+      if (stopped) return null;
+      const env = typeof getEnv === 'function' ? getEnv() : getEnv;
+      if (!hasAnyConfiguredCameraSettings(env || {})) {
+        sessionNeedsApply = false;
+        return {
+          result: { ok: true, skipped: true, reason: 'no_saved_settings', values: {} },
+          snapshot: lastApply,
+        };
+      }
+      if (!sessionNeedsApply) {
+        return {
+          result: {
+            ok: true,
+            skipped: true,
+            reason: 'already_applied_this_session',
+            values: readConfiguredCameraSettings(env || {}),
+          },
+          snapshot: lastApply,
+        };
+      }
+      // Claim before await so parallel LV+capture do not double-apply.
+      sessionNeedsApply = false;
+      const outcome = await runOnce({
+        getAdapter,
+        getEnv,
+        reason: String(reason || 'session_preflight'),
+        attempt: null,
+      });
+      if (
+        outcome &&
+        ((!outcome.result.ok && !outcome.result.skipped) || outcome.result.reason === 'no_adapter')
+      ) {
+        // Allow another try later in the same guest window after failure / missing adapter.
+        sessionNeedsApply = true;
+      }
+      if (outcome && typeof onResult === 'function' && !outcome.result.skipped) {
+        try {
+          onResult(outcome);
+        } catch {
+          // ignore
+        }
+      }
+      return outcome;
+    });
+  }
+
+  function scheduleStartupRetries({ getAdapter, getEnv, onResult } = {}) {
+    if (stopped) return;
+    clearStartupTimers();
+    startupSucceeded = false;
+    const delays = (Array.isArray(delaysMs) ? delaysMs : DEFAULT_CAMERA_SETTINGS_STARTUP_DELAYS_MS)
+      .map((n) => Math.max(0, Number(n) || 0))
+      .filter((n, i, arr) => arr.indexOf(n) === i)
+      .sort((a, b) => a - b);
+    delays.forEach((delay, index) => {
+      const attempt = index + 1;
+      const id = setTimeoutFn(() =>
+        enqueue(async () => {
+          if (stopped || startupSucceeded) return;
+          const env = typeof getEnv === 'function' ? getEnv() : getEnv;
+          if (!hasAnyConfiguredCameraSettings(env || {})) {
+            startupSucceeded = true;
+            if (attempt === 1) {
+              snapshotFromResult(
+                { ok: true, skipped: true, reason: 'no_saved_settings', values: {} },
+                { attempt, provider: null },
+              );
+            }
+            return;
+          }
+          const outcome = await runOnce({
+            getAdapter,
+            getEnv,
+            reason: 'bridge_startup',
+            attempt,
+          });
+          if (!outcome) return;
+          if (typeof onResult === 'function') {
+            try {
+              onResult(outcome);
+            } catch {
+              // ignore listener errors
+            }
+          }
+          // Permanent skip (no adapter yet) keeps retrying; no_saved handled above.
+          if (outcome.result.skipped && outcome.result.reason === 'no_saved_settings') {
+            startupSucceeded = true;
+          }
+        }),
+      );
+      if (id && typeof id.unref === 'function') id.unref();
+      startupTimers.push(id);
+    });
+  }
+
+  function notifyProviderChanged({ previous, next, getAdapter, getEnv, onResult } = {}) {
+    if (stopped) return;
+    if (!previous || !next || previous === next) return;
+    sessionNeedsApply = true;
+    const env = typeof getEnv === 'function' ? getEnv() : getEnv;
+    if (!hasAnyConfiguredCameraSettings(env || {})) return;
+
+    if (providerDebounceTimer != null) {
+      clearTimeoutFn(providerDebounceTimer);
+      providerDebounceTimer = null;
+    }
+    providerDebounceTimer = setTimeoutFn(
+      () => {
+        providerDebounceTimer = null;
+        return enqueue(async () => {
+          if (stopped) return;
+          const outcome = await runOnce({
+            getAdapter,
+            getEnv,
+            reason: 'provider_switch',
+            attempt: null,
+          });
+          if (!outcome || outcome.result.skipped) return;
+          if (typeof onResult === 'function') {
+            try {
+              onResult(outcome);
+            } catch {
+              // ignore
+            }
+          }
+        });
+      },
+      Math.max(0, Number(providerDebounceMs) || 0),
+    );
+    if (providerDebounceTimer && typeof providerDebounceTimer.unref === 'function') {
+      providerDebounceTimer.unref();
+    }
+  }
+
+  return {
+    getLastApply,
+    recordManualApply,
+    markSessionNeedsApply,
+    ensureSessionApply,
+    scheduleStartupRetries,
+    notifyProviderChanged,
+    stop,
+  };
+}
+
 export function buildCameraSettingsPatchFromBody(body = {}) {
   const patch = {};
   for (const field of CAMERA_SETTING_FIELDS) {

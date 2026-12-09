@@ -1310,6 +1310,8 @@ export function createPreferredDslrAdapter({
   providerProbeCacheMsDigicam = 5_000,
   /** Cache TTL while on headless before re-checking health (ms). Dead daemon fails over immediately. */
   providerProbeCacheMsHeadless = 2_500,
+  /** Fired when auto mode switches digicamcontrol ↔ headless (not on first selection). */
+  onProviderChange = null,
   ...rest
 } = {}) {
   const preference = normalizeDslrProvider(dslrProvider);
@@ -1367,6 +1369,13 @@ export function createPreferredDslrAdapter({
     selectedAt = Date.now();
     if (prev && prev !== next && liveSubscribers.size > 0) {
       remountLiveViewFanout();
+    }
+    if (prev && prev !== next && typeof onProviderChange === 'function') {
+      try {
+        onProviderChange({ previous: prev, next });
+      } catch {
+        // ignore listener errors — never break capture path
+      }
     }
   }
 
