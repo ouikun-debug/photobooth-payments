@@ -16,12 +16,12 @@
 |---|---|---|
 | **Production URL (Central & Admin)** | 🟢 **Live & Healthy** | `https://photobooth.betweensunandmoon.coffee/` (`HTTP/2 200`, `{"ok":true,"db":"ok"}`) |
 | **VPS Host & Container** | 🟢 **Running** | Host `bsm` (`2.31.148.2`), Docker container `photobooth-payments-payments-1` หลัง `bsm-costing-nginx-1` + Cloudflare Full (Strict) |
-| **เวอร์ชันแอป / Git Commit บน Production** | 🟡 **`v1.2.49` pending deploy** | apply DSLR_* on Bridge start |
+| **เวอร์ชันแอป / Git Commit บน Production** | 🟢 **Central `v1.2.49` (`e92de3a`)** / Booth OTA **`v1.2.49`** | apply DSLR_* on Bridge start |
 | **SQLite Schema Version** | **`PRAGMA user_version = 10`** | v10: `orders.payment_provider` + `beam_events` + `payment_provider` settings |
 | **Automated Test Suite** | 🟢 **`v1.2.49`** | + applyConfiguredCameraSettingsBestEffort |
 | **Admin SPA Performance (Live Verified)** | 🟢 **Verified on Production** | ตรวจสดบน `https://photobooth.betweensunandmoon.coffee/` แล้ว: Nginx (`photobooth.conf`) + Cloudflare ส่ง `content-encoding: br` (ไฟล์แรก `index-*.js` เหลือ **12.3 KB over the wire**), `cache-control: public, max-age=31536000, immutable` บน `/assets/*`, `no-cache` บน `/`, `cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` |
 | **Mobile / iPhone UX (`390×844`)** | 🟢 **Hybrid Native-feel** | iOS Bottom Tab Bar + More Sheet, 3-Step Frame Wizard Stepper, Booths Sub-tabs + Sticky Save Bar, ความยาวหน้าลดลง 58–78%, ไม่มี horizontal overflow |
-| **Windows Booth OTA Release** | 🟡 **`v1.2.49` pending publish** | exposure apply-on-boot |
+| **Windows Booth OTA Release** | 🟢 **`v1.2.49` (`07279fa5-…`)** | stable sha256 `ce3a4f73…`; exposure apply-on-boot |
 | **B2B theme `between-takes`** | 🟢 **`v1.2.43`** | ครีมฟิล์ม + หมึก + cobalt cobalt บน Gen Z flow |
 | **B2B หลบฝน Kiosk Theme (`lobfon`)** | 🟢 **`v1.2.41` prep cues** | ก่อนเปิดกล้องใช้ข้อความ Gen Z แทนเลข 3-2-1 |
 
@@ -35,7 +35,12 @@
 - **Bridge:** หลัง listen ~4.5s apply `DSLR_*` จาก `.env.agent` → digiCam/headless; telemetry `camera_settings_applied` / `_failed`
 - **Tests:** `camera-settings.test.mjs`
 - **Database Migration:** ไม่มี
-- **Central / OTA:** กำลัง deploy + publish `v1.2.49`
+- **Central:** Live `v1.2.49` / `e92de3a`
+- **Windows OTA:** `id=07279fa5-7f5b-4255-b743-46a9ed879c19`, channel `stable`, commit `e92de3a`, sha256 `ce3a4f733c9832d6f041fea9a8b7c0ed96de47d6c8d926b0480a82acd6c070c0`
+
+### 2026-12-09 — docs: mark `v1.2.49` Central + Windows OTA published
+- **Central:** `v1.2.49` / commit `e92de3a` (`/health` ok)
+- **OTA Live:** `id=07279fa5-7f5b-4255-b743-46a9ed879c19`, channel `stable`, sha256 `ce3a4f733c9832d6f041fea9a8b7c0ed96de47d6c8d926b0480a82acd6c070c0`
 
 ### 2026-12-09 — `v1.2.48` Diagnostics SSOT: `dslrProvider` headless :5514 vs digiCam :5513
 **บทบาท:** Senior Dev + Software Manager — triage หน้างานไม่เข้าใจผิดว่ามีแค่ digiCam (ไม่ hard-cut)
